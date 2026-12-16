@@ -170,7 +170,7 @@ Command names and the listed request/response field names are stable across bran
 | 1 | `list_sites` | `{}` -> `SiteSummary[]` |
 | 1 | `save_site` | `SiteInput` -> `SiteSummary` |
 | 1 | `delete_site` | `{site_id}` -> `null`; rejects when a non-terminal run uses the site. |
-| 1 | `start_run` | `{site_id, per_site_concurrency?, global_concurrency?, output_root?}` -> `StartRunResult`; supplied overrides update saved site values or app-wide gate/setting. |
+| 1 | `start_run` | `{site_id, per_site_concurrency?, global_concurrency?, output_root?}` -> `StartRunResult`; `per_site_concurrency` and `output_root` override only this batch's snapshot/output root, while a supplied `global_concurrency` updates the app-wide setting and gate. |
 | 1 | `get_run` | `{run_id}` -> `RunSummary`, including `progress` and `pending_verification`. |
 | 1 | `get_run_config` | `{run_id}` -> `RunConfigSnapshot` |
 | 1 | `open_run_folder` | `{run_id, subpath?}` where `subpath` is `links`, `flags`, `saved`, `mirror`, or `logs` -> `null`; opens only inside that run directory. |
@@ -185,7 +185,7 @@ Command names and the listed request/response field names are stable across bran
 | 3 | `delete_pattern_set` | `{pattern_set_id}` -> `null`; rejects while any saved site references the set, with a displayable error. |
 | 3 | `list_run_matches` | `{run_id, pattern_set?, search?, cursor?, limit?}` -> `MatchPage` |
 | 3 | `list_run_files` | `{run_id, directory?}` -> `FileListing`; `directory` is a whitelisted relative path under `saved` or `mirror`. |
-| 4 | `start_batch` | `{site_ids, global_concurrency?, output_root?}` -> `StartBatchResult`; supplied values update the app-wide gate/setting and default output root. |
+| 4 | `start_batch` | `{site_ids, global_concurrency?, output_root?}` -> `StartBatchResult`; `output_root` overrides only this batch's output root, while a supplied `global_concurrency` updates the app-wide setting and gate. |
 | 4 | `get_batch` | `{batch_id}` -> `BatchSummary`, including member run summaries. |
 | 4 | `pause_run` / `resume_run` | `{run_id}` -> `RunSummary`; resume rejects cancelled, completed, completed_with_errors, and failed runs. |
 | 4 | `begin_verification` | `{run_id}` -> `null`; opens one visible browser window with the site's persistent profile for the pending host; never called automatically. |
