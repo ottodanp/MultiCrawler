@@ -161,62 +161,107 @@ stateDiagram-v2
 
 ### Commands
 
-Command names and the listed payload and DTO field names are stable across branches and use `snake_case` verbatim on both sides: Tauri commands declare `rename_all = "snake_case"` and response/event structs serialize with `snake_case` fields. Types live in the client crate and are mirrored by frontend types; a change requires a contract update on `main`. Queries that return lists are paginated.
+Command names and the listed request/response field names are stable across branches and use `snake_case` verbatim on both sides: Tauri commands declare `rename_all = "snake_case"` and response/event structs serialize with `snake_case` fields. Types live in the client crate and are mirrored by frontend types; a change requires a contract update on `main`. Requests with no response payload return `null`. Command failures return `CmdError`.
 
-| Stage | Command | Purpose and required payload fields |
+| Stage | Command | Request -> response |
 |---|---|---|
-| 0 | `get_app_info` | `{}` -> app version, contract version, schema version. |
-| 1 | `subscribe_events` | Takes the frontend's single `Channel<AppEvent>`; stored in app state and replaced on resubscribe. |
-| 1 | `list_sites` | `{}` -> saved site summaries. |
-| 1 | `save_site` | Site config fields -> saved site with `site_id`. |
-| 1 | `delete_site` | `site_id`; rejects when an active run uses the site. |
-| 1 | `start_run` | `site_id`, optional `per_site_concurrency`, `global_concurrency`, `output_root` -> `batch_id`, run summary; a supplied `global_concurrency` updates the app-wide setting and gate. |
-| 1 | `get_run` | `run_id` -> manifest summary and live counters. |
-| 1 | `get_run_config` | `run_id` -> immutable config snapshot. |
-| 1 | `open_run_folder` | `run_id`, optional relative subpath (`links`, `flags`, `saved`, `mirror`, `logs`) -> opens only inside that run directory. |
-| 1 | `get_app_settings` | `{}` -> current default output root and global concurrency; missing rows return contract defaults. |
-| 2 | `list_run_subdomains` | `run_id` -> active and excluded host records with counts and `is_root`. |
-| 2 | `exclude_subdomain` | `run_id`, `host` -> updated host record; rejects the root host. |
-| 2 | `list_run_links` | `run_id`, `classification` (`internal`/`external`/`excluded`), optional search, cursor, limit -> rows with the matching classification from committed run state, including active runs whose CSVs are not yet exported. |
-| 2 | `cancel_run` | `run_id` -> updated run state. |
-| 3 | `list_pattern_sets` | `{}` -> saved pattern sets. |
-| 3 | `save_pattern_set` | Name and patterns -> validated saved set with `pattern_set_id`; invalid regex rejected with field error. |
-| 3 | `delete_pattern_set` | `pattern_set_id`. |
-| 3 | `list_run_matches` | `run_id`, optional pattern-set filter, search, cursor, limit -> flag matches. |
-| 3 | `list_run_files` | `run_id`, optional relative directory -> saved/mirror tree entries, sizes, and totals. |
-| 4 | `start_batch` | `site_ids`, optional `global_concurrency`, optional `output_root` -> `batch_id`, per-site run summaries; a supplied `global_concurrency` updates the app-wide setting and gate. |
-| 4 | `pause_run` / `resume_run` | `run_id` -> updated state; resume rejects cancelled, completed, or failed runs. |
-| 4 | `begin_verification` | `run_id` -> opens one visible browser window using that site's persistent profile for the pending host; never called automatically. |
-| 4 | `complete_verification` | `run_id` -> user confirms verification is finished and the visible browser is closed; crawler harvests cookies and user agent, retries the triggering URL, and resumes if it succeeds. |
-| 4 | `skip_verification` | `run_id` -> closes the visible browser, marks the pending origin challenge-blocked for this run, and resumes remaining work. |
-| 4 | `set_cookie_header` | `site_id`, raw Cookie header value -> stores in Windows-protected secret storage; never echoed. |
-| 4 | `clear_cookie_header` | `site_id` -> removes stored secret. |
-| 4 | `get_session_status` | `site_id` -> whether an imported Cookie header exists, profile path existence, no secret value. |
-| 4 | `list_runs` | Optional state/host filter, cursor, limit -> run history summaries. |
-| 5 | `save_app_settings` | Default output root, default global concurrency, and UI preferences -> saved settings; validates ranges and absolute root. |
-| 5 | `pick_output_root` | `{}` -> chosen directory path or null when cancelled; uses a native folder dialog in Rust and never exposes arbitrary filesystem browsing. |
+| 0 | `get_app_info` | `{}` -> `AppInfo` |
+| 1 | `subscribe_events` | Tauri `Channel<AppEvent>` -> `null`; stored in app state and replaced on resubscribe. |
+| 1 | `list_sites` | `{}` -> `SiteSummary[]` |
+| 1 | `save_site` | `SiteInput` -> `SiteSummary` |
+| 1 | `delete_site` | `{site_id}` -> `null`; rejects when a non-terminal run uses the site. |
+| 1 | `start_run` | `{site_id, per_site_concurrency?, global_concurrency?, output_root?}` -> `StartRunResult`; supplied overrides update saved site values or app-wide gate/setting. |
+| 1 | `get_run` | `{run_id}` -> `RunSummary`, including `progress` and `pending_verification`. |
+| 1 | `get_run_config` | `{run_id}` -> `RunConfigSnapshot` |
+| 1 | `open_run_folder` | `{run_id, subpath?}` where `subpath` is `links`, `flags`, `saved`, `mirror`, or `logs` -> `null`; opens only inside that run directory. |
+| 1 | `get_app_settings` | `{}` -> `AppSettings`; missing rows return contract defaults. |
+| 1 | `list_run_logs` | `{run_id, cursor?, limit?}` -> `LogPage`; omitting `cursor` returns the newest page, and `next_cursor` fetches older entries. |
+| 2 | `list_run_subdomains` | `{run_id}` -> `SubdomainList` |
+| 2 | `exclude_subdomain` | `{run_id, host}` -> `SubdomainRecord`; rejects the root host. |
+| 2 | `list_run_links` | `{run_id, classification, search?, cursor?, limit?}` where `classification` is `internal`, `external`, or `excluded` -> `LinkPage`; reads committed run state, including active runs whose CSVs are not yet exported. |
+| 2 | `cancel_run` | `{run_id}` -> `RunSummary` |
+| 3 | `list_pattern_sets` | `{}` -> `PatternSet[]` |
+| 3 | `save_pattern_set` | `PatternSetInput` -> `PatternSet`; invalid regex rejected with `CmdError.field`. |
+| 3 | `delete_pattern_set` | `{pattern_set_id}` -> `null`; rejects while any saved site references the set, with a displayable error. |
+| 3 | `list_run_matches` | `{run_id, pattern_set?, search?, cursor?, limit?}` -> `MatchPage` |
+| 3 | `list_run_files` | `{run_id, directory?}` -> `FileListing`; `directory` is a whitelisted relative path under `saved` or `mirror`. |
+| 4 | `start_batch` | `{site_ids, global_concurrency?, output_root?}` -> `StartBatchResult`; supplied values update the app-wide gate/setting and default output root. |
+| 4 | `get_batch` | `{batch_id}` -> `BatchSummary`, including member run summaries. |
+| 4 | `pause_run` / `resume_run` | `{run_id}` -> `RunSummary`; resume rejects cancelled, completed, completed_with_errors, and failed runs. |
+| 4 | `begin_verification` | `{run_id}` -> `null`; opens one visible browser window with the site's persistent profile for the pending host; never called automatically. |
+| 4 | `complete_verification` | `{run_id}` -> `null`; closes the visible browser, harvests cookies and user agent, retries the triggering URL, and resumes if it succeeds. |
+| 4 | `skip_verification` | `{run_id}` -> `null`; closes the visible browser, blocks the pending origin for this run, and resumes remaining work. |
+| 4 | `set_cookie_header` | `{site_id, cookie_header}` -> `SessionStatus`; stores encrypted and never echoes the value. |
+| 4 | `clear_cookie_header` | `{site_id}` -> `SessionStatus` |
+| 4 | `get_session_status` | `{site_id}` -> `SessionStatus`; never returns the secret value. |
+| 4 | `list_runs` | `{state?, host?, cursor?, limit?}` -> `RunPage` |
+| 5 | `save_app_settings` | `AppSettings` -> `AppSettings`; validates ranges and absolute output root. |
+| 5 | `pick_output_root` | `{}` -> `OutputRootChoice`; uses a native folder dialog in Rust. |
+
+### DTO Reference (v1)
+
+JSON field names are `snake_case`. IDs are strings, timestamps are ISO-8601 UTC strings, and optional fields are `null` when absent. `Page<T>` is `{items: T[], next_cursor: string|null}`. Stream event fields below are carried in an object with `type` set to the event name.
+
+| DTO | Fields |
+|---|---|
+| `AppInfo` | `app_version`, `contract_version`, `schema_version` |
+| `AppSettings` | `output_root`, `global_concurrency` |
+| `SiteSummary` | `site_id`, `name`, `root_url`, `registrable_domain`, `slug`, `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_set_ids`, `created_at`, `updated_at` |
+| `SiteInput` | optional `site_id`, `name`, `root_url`, plus every per-run config field in `SiteSummary` except the IDs, `registrable_domain`, `slug`, and timestamps |
+| `Pattern` | `kind` (`literal` or `regex`), `pattern`, `case_sensitive` (honored for literal rows; regex rows send `false` and use inline flags) |
+| `PatternSet` | `pattern_set_id`, `name`, `patterns: Pattern[]`, `created_at`, `updated_at` |
+| `PatternSetInput` | optional `pattern_set_id`, `name`, `patterns: Pattern[]` |
+| `RunProgress` | `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (number or `null`), `active_hosts` |
+| `PendingVerification` | `host`, `origin`, `attempt` (1 or 2), `reason` (`challenge` or `login`) |
+| `RunSummary` | `run_id`, `batch_id`, `site_id`, `site_name`, `root_url`, `registrable_domain`, `output_dir`, `state`, `pause_reason` (`user`, `storage_error`, `app_close`, or `null`), `error_summary`, `created_at`, `started_at`, `finished_at`, `progress: RunProgress`, `pending_verification: PendingVerification|null` |
+| `RunConfigSnapshot` | `root_url`, `registrable_domain`, `scope`, `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_sets: PatternSet[]`, `psl_snapshot_date`, `snapshot_hash` |
+| `StartRunResult` | `batch_id`, `run: RunSummary` |
+| `StartBatchResult` | `batch_id`, `runs: RunSummary[]` |
+| `BatchSummary` | `batch_id`, `created_at`, `global_concurrency`, `total_runs`, `active_runs`, `queued_runs`, `completed_runs`, `failed_runs`, `runs: RunSummary[]` |
+| `SubdomainRecord` | `host`, `is_root`, `discovered_urls`, `crawled_urls`, `excluded_at` (string or `null`) |
+| `SubdomainList` | `active: SubdomainRecord[]`, `excluded: SubdomainRecord[]` |
+| `LinkRow` | `source_url`, `target_url`, `anchor_text`, `kind` (`link` or `redirect`), `source_host`, `target_host`, `source_depth`, `exclusion_reason` (`source_host_excluded`, `target_host_excluded`, `both_hosts_excluded`, or `null`) |
+| `LinkPage` | `items: LinkRow[]`, `next_cursor` |
+| `ScanCoverage` | `pages_scanned`, `pages_partial`, `non_text_skipped`, `scan_failed`, `matches_truncated` |
+| `MatchRow` | `pattern_set`, `pattern`, `kind`, `url`, `host`, `match`, `context` |
+| `MatchPage` | `items: MatchRow[]`, `next_cursor`, `coverage: ScanCoverage` |
+| `FileEntry` | `name`, `kind` (`file` or `directory`), `size_bytes` (number or `null`), `excluded` (boolean) |
+| `FileListing` | `directory`, `entries: FileEntry[]`, `total_files`, `total_bytes`, `missing` (boolean) |
+| `LogEntry` | `seq`, `at`, `level` (`debug`, `info`, `warn`, or `error`), `message` |
+| `LogPage` | `items: LogEntry[]`, `next_cursor` |
+| `SessionStatus` | `cookie_header_present` (boolean), `cookie_header_length` (number), `profile_exists` (boolean) |
+| `RunPage` | `items: RunSummary[]`, `next_cursor` |
+| `OutputRootChoice` | `path` (string or `null`) |
+| `CmdError` | `code`, `message`, `field` (string or `null`) |
+
+`list_run_logs` returns each page's entries oldest-to-newest, with `next_cursor` fetching the next older page. `list_runs` and all other `Page` results use opaque cursors; clients pass the previous `next_cursor` unchanged.
 
 ### Stream Events
 
-Stream events are typed, ordered payloads sent over the single Tauri `Channel<AppEvent>` opened by `subscribe_events`, not Tauri's broadcast event system. Events are hints to refresh or render state; every event can be reconstructed by re-querying commands, and the frontend resubscribes and resyncs after a WebView reload. High-frequency progress and data-change events are coalesced per run to at most four updates per second, and log lines are batched.
+Stream events are typed, ordered payloads sent over the single Tauri `Channel<AppEvent>` opened by `subscribe_events`, not Tauri's broadcast event system. Events are hints to refresh or render state; every event can be reconstructed by re-querying commands, and the frontend resubscribes and resyncs after a WebView reload. High-frequency progress and data-change events are coalesced per run to at most four updates per second, and log lines are batched into one `run_log` entry list.
+
+Every run-scoped event carries a per-run monotonic `seq` assigned by the client/crawler event bridge; a frontend discards a run-scoped event whose `seq` is not greater than the highest `seq` already applied for that run. `batch_progress` is not run-scoped and is resynced with `get_batch`.
 
 | Stage | Event | Required payload fields |
 |---|---|---|
-| 1 | `run_state_changed` | `run_id`, `state`, `at`, optional `error_summary`. |
-| 1 | `run_progress` | `run_id`, `state`, `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (optional), `active_hosts`. |
-| 1 | `run_log` | `run_id`, `at`, `level`, `message`; secret-redacted. |
-| 1 | `run_finished` | `run_id`, terminal `state`, summary counts, `output_dir`. |
-| 2 | `run_data_changed` | `run_id`, `kinds` subset of `subdomains`, `links`, `matches`, `files`. |
-| 4 | `verification_required` | `run_id`, `host`, `origin`, `attempt` (1 or 2), `reason` (`challenge` or `login`). No browser opens automatically. |
-| 4 | `verification_resolved` | `run_id`, `host`, `outcome` (`resumed`, `browser_only`, `blocked`, `skipped`, `failed`). |
-| 4 | `batch_progress` | `batch_id`, `active_runs`, `queued_runs`, `completed_runs`, `failed_runs`. |
+| 1 | `run_state_changed` | `run_id`, `seq`, `state`, `at`, `pause_reason` (string or `null`), `error_summary` (string or `null`). |
+| 1 | `run_progress` | `run_id`, `seq`, `state`, `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (optional/nullable), `active_hosts`. |
+| 1 | `run_log` | `run_id`, `seq`, `entries: LogEntry[]`; messages are secret-redacted. |
+| 1 | `run_finished` | `run_id`, `seq`, terminal `state`, `output_dir`, `progress: RunProgress`. |
+| 2 | `run_data_changed` | `run_id`, `seq`, `kinds` subset of `subdomains`, `links`, `matches`, `files`. |
+| 4 | `verification_required` | `run_id`, `seq`, `host`, `origin`, `attempt` (1 or 2), `reason` (`challenge` or `login`). No browser opens automatically. |
+| 4 | `verification_resolved` | `run_id`, `seq`, `host`, `outcome` (`resumed`, `browser_only`, `blocked`, `skipped`, `failed`). |
+| 4 | `batch_progress` | `batch_id`, `total_runs`, `active_runs`, `queued_runs`, `completed_runs`, `failed_runs`. |
 
 ### Challenge and Session Rules
 
 - Detection covers login-required responses (401) and 403, 429, or 503 responses carrying challenge markers or Cloudflare-style mitigation signals. The triggering URL and signal are logged.
-- A challenge stops only the affected run; other runs in the batch continue. The run enters `awaiting_verification`, and the UI lists it for user action.
-- Verification is user-driven: `begin_verification` opens one visible browser (Chromium via CDP using a dedicated per-site profile dir) for the site's persistent profile, the user completes verification or login, and `complete_verification` harvests domain- and path-matched cookies plus the profile user agent into the run's HTTP session and retries the triggering URL.
-- If the HTTP retry is challenged again, the run allows one more user verification attempt (two total). If HTTP is still challenged after the second completed verification, the origin enters `browser_only` mode for the rest of the run: remaining fetches for that origin use the site's persistent browser session instead of reqwest. If browser-only fetching is also challenged, the origin is marked challenge-blocked, its queued URLs are skipped, and the run continues with other origins. `skip_verification` blocks the origin early.
+- A challenge stops only the affected run; other runs in the batch continue. The run enters `awaiting_verification`, its `pending_verification` record is persisted, and the UI lists it for user action. When a run is paused while a verification is pending, `pending_verification` stays present in `get_run` and run summaries.
+- If `browser_fallback_enabled` is false for the site, detected challenges do not enter `awaiting_verification`: the affected URLs are skipped with reason `blocked_challenge` and the run finishes `completed_with_errors` once remaining work drains.
+- Verification is user-driven: `begin_verification` opens one visible browser (Chromium via CDP using a dedicated per-site profile dir) for the site's persistent profile, the user completes verification or login, and `complete_verification` closes the browser, harvests domain- and path-matched cookies plus the profile user agent into the run's HTTP session, and retries the triggering URL.
+- If browser launch, cookie harvest, or browser close fails during verification, the run emits `verification_resolved` with outcome `failed`, keeps `awaiting_verification` and the existing `pending_verification` attempt count, and leaves the user able to retry, skip, pause, or cancel.
+- If the HTTP retry is challenged again, the run allows one more user verification attempt (two total). If HTTP is still challenged after the second completed verification, the origin enters `browser_only` mode for the rest of the run: remaining fetches for that origin use the site's persistent browser session instead of reqwest. If browser-only fetching is also challenged, the origin is marked challenge-blocked, its queued URLs are skipped with reason `blocked_challenge`, and the run continues with other origins. `skip_verification` blocks the origin early.
+- Excluding a host closes any verification browser opened for it and clears its pending verification record; excluding the last active work lets the run finalize normally and emit the matching resolution.
 - Imported Cookie headers are host-only for the normalized start host, take precedence on name collision for that host, and are never written to logs, manifests, CSVs, saved files, or the browser profile. Profile cookies follow normal browser domain, path, and expiry rules. The persistent profile disables browser password storage and autofill.
 
 ## Change Rule
