@@ -74,7 +74,7 @@ A run snapshots the resolved site configuration at start. Later edits to a saved
 | `root_url` | required | `http` or `https` only; credentials, fragments, and bare public suffixes are rejected. Redirects inside the registrable domain are followed; targets outside it are never fetched. |
 | `scope` | registrable domain | Every hostname under the start URL's registrable domain using the Public Suffix List, including private suffixes. IP addresses and `localhost` use exact-host scope. |
 | `per_site_concurrency` | `4` | Integer 1-32; maximum in-flight HTTP page/asset requests for one run. |
-| `global_concurrency` | `8` | Integer 1-128; batch-wide maximum across all active runs, set at batch launch. |
+| `global_concurrency` | `8` | Integer 1-128; app-wide maximum across all active runs, set at batch launch or app settings and applied to new acquisitions. |
 | `request_delay_ms` | `0` | Integer 0-60000; minimum spacing between request starts to the same origin `(scheme, host, port)`. With robots on, the larger of this and Crawl-delay applies. |
 | `max_depth` | `5` | Integer 0-50; source-page link depth to follow from the root (root is depth 0); 0 means unlimited with a UI warning. |
 | `max_pages` | `10000` | Integer 0-1000000; unique in-scope page URLs eligible for fetch or render; 0 means unlimited with a UI warning. |
@@ -87,7 +87,7 @@ A run snapshots the resolved site configuration at start. Later edits to a saved
 | `browser_fallback_enabled` | `true` | Allows the challenge detection and visible-browser verification flow. |
 | `pattern_set_ids` | `[]` | References to saved named pattern sets, resolved into the snapshot at run start. |
 
-Per-site concurrency caps in-flight HTTP **page and asset** requests; browser rendering is serialized to one active render per run so Chromium does not compete with itself. The global cap counts HTTP requests across runs; an active browser render also holds one global slot.
+Per-site concurrency caps in-flight HTTP **page and asset** requests; browser rendering is serialized to one active render per run so Chromium does not compete with itself. The single app-wide cap is shared by every active run in every batch; it counts in-flight HTTP requests, and an active browser render also holds one slot. Lowering the cap takes effect as in-flight work releases slots; raising it admits new work immediately.
 
 Browser rendering intercepts network requests. Requests outside the registrable domain, to excluded or pattern-excluded hosts, or blocked by robots when robots is on are stopped before leaving the machine and counted in the log; only in-scope resources needed to render the page may load. Hyperlinks in the final DOM still feed the normal link classifier.
 
@@ -166,7 +166,7 @@ Command names and the listed payload fields are stable across branches. Types li
 | 1 | `list_sites` | `{}` -> saved site summaries. |
 | 1 | `save_site` | Site config fields -> saved site with `site_id`. |
 | 1 | `delete_site` | `site_id`; rejects when an active run uses the site. |
-| 1 | `start_run` | `site_id`, optional `per_site_concurrency`, `global_concurrency`, `output_root` -> `batch_id`, run summary. |
+| 1 | `start_run` | `site_id`, optional `per_site_concurrency`, `global_concurrency`, `output_root` -> `batch_id`, run summary; a supplied `global_concurrency` updates the app-wide setting and gate. |
 | 1 | `get_run` | `run_id` -> manifest summary and live counters. |
 | 1 | `get_run_config` | `run_id` -> immutable config snapshot. |
 | 1 | `open_run_folder` | `run_id`, optional relative subpath (`links`, `flags`, `saved`, `mirror`, `logs`) -> opens only inside that run directory. |
@@ -179,7 +179,7 @@ Command names and the listed payload fields are stable across branches. Types li
 | 3 | `delete_pattern_set` | `pattern_set_id`. |
 | 3 | `list_run_matches` | `run_id`, optional pattern-set filter, search, cursor, limit -> flag matches. |
 | 3 | `list_run_files` | `run_id`, optional relative directory -> saved/mirror tree entries, sizes, and totals. |
-| 4 | `start_batch` | `site_ids`, `global_concurrency`, optional `output_root` -> `batch_id`, per-site run summaries. |
+| 4 | `start_batch` | `site_ids`, optional `global_concurrency`, optional `output_root` -> `batch_id`, per-site run summaries; a supplied `global_concurrency` updates the app-wide setting and gate. |
 | 4 | `pause_run` / `resume_run` | `run_id` -> updated state; resume rejects cancelled, completed, or failed runs. |
 | 4 | `begin_verification` | `run_id` -> opens one visible browser window using that site's persistent profile for the pending host; never called automatically. |
 | 4 | `complete_verification` | `run_id` -> user confirms verification is finished and the visible browser is closed; crawler harvests cookies and user agent, retries the triggering URL, and resumes if it succeeds. |
@@ -188,7 +188,8 @@ Command names and the listed payload fields are stable across branches. Types li
 | 4 | `clear_cookie_header` | `site_id` -> removes stored secret. |
 | 4 | `get_session_status` | `site_id` -> whether an imported Cookie header exists, profile path existence, no secret value. |
 | 4 | `list_runs` | Optional state/host filter, cursor, limit -> run history summaries. |
-| 5 | `get_app_settings` / `save_app_settings` | Default output root and UI preferences. |
+| 5 | `get_app_settings` / `save_app_settings` | Default output root, default global concurrency, and UI preferences. |
+| 5 | `pick_output_root` | `{}` -> chosen directory path or null when cancelled; uses a native folder dialog in Rust and never exposes arbitrary filesystem browsing. |
 
 ### Stream Events
 
