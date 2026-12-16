@@ -67,7 +67,7 @@ Each branch ships one PR per stage into `main`: `PR1` is Stage 0, `PR2` is Stage
 
 ### Configuration Snapshot and Defaults
 
-A run snapshots the resolved site configuration at start. Later edits to a saved site affect only future runs. Secrets (Cookie header, harvested cookies) are never part of the snapshot.
+A run snapshots the resolved site configuration at start. Later edits to a saved site affect only future runs. Secrets (Cookie header, harvested cookies) are never part of the snapshot. `global_concurrency` is an app-wide setting enforced by the client's shared gate and is not frozen into a run snapshot; every other field is.
 
 | Field | Default | Rule |
 |---|---|---|
@@ -137,13 +137,17 @@ stateDiagram-v2
   awaiting_verification --> paused: user pauses
   running --> paused: user pauses
   paused --> running: user resumes
-  running --> interrupted: app exits or crashes
-  awaiting_verification --> interrupted: app exits or crashes
+  queued --> paused: app close before start
+  queued --> interrupted: crash before start
+  running --> interrupted: crash
+  awaiting_verification --> interrupted: crash
+  paused --> interrupted: crash
   interrupted --> running: user resumes
   queued --> cancelled: user cancels
   running --> cancelled: user cancels
   paused --> cancelled: user cancels
   awaiting_verification --> cancelled: user cancels
+  interrupted --> cancelled: user cancels
   running --> completed
   running --> completed_with_errors
   running --> failed
@@ -153,11 +157,11 @@ stateDiagram-v2
 - `paused` carries an optional `pause_reason` of `user`, `storage_error`, or `app_close`. A storage write failure stops dispatch and pauses the run with `storage_error`; the UI shows the failing path and error, and Resume retries after the user fixes it. Finalization failure never produces `completed`.
 - A clean app exit pauses active runs with `app_close`. On startup the client marks any run left in `queued`, `running`, or `awaiting_verification` as `interrupted`; `paused` stays `paused`. Nothing resumes automatically. `run.db` is the source of truth for resumable work.
 - Cancelling keeps committed results, finalizes partial CSVs and manifest as `cancelled` when storage is writable, and cannot be resumed. Completed, failed, and cancelled runs cannot be resumed.
-- Only terminal transitions write final CSVs and manifest, from committed rows. A crash may leave them absent or outdated; the viewer reads SQLite, and resuming or cancelling regenerates them.
+- CSVs and manifest are exported from committed rows at terminal transitions and after exclusion changes. A crash may leave them absent or outdated; the viewer reads SQLite, and resuming, cancelling, or completing regenerates them.
 
 ### Commands
 
-Command names and the listed payload fields are stable across branches. Types live in the client crate and are mirrored by frontend types; a change requires a contract update on `main`. Queries that return lists are paginated.
+Command names and the listed payload and DTO field names are stable across branches and use `snake_case` verbatim on both sides: Tauri commands declare `rename_all = "snake_case"` and response/event structs serialize with `snake_case` fields. Types live in the client crate and are mirrored by frontend types; a change requires a contract update on `main`. Queries that return lists are paginated.
 
 | Stage | Command | Purpose and required payload fields |
 |---|---|---|
@@ -170,9 +174,10 @@ Command names and the listed payload fields are stable across branches. Types li
 | 1 | `get_run` | `run_id` -> manifest summary and live counters. |
 | 1 | `get_run_config` | `run_id` -> immutable config snapshot. |
 | 1 | `open_run_folder` | `run_id`, optional relative subpath (`links`, `flags`, `saved`, `mirror`, `logs`) -> opens only inside that run directory. |
+| 1 | `get_app_settings` | `{}` -> current default output root and global concurrency; missing rows return contract defaults. |
 | 2 | `list_run_subdomains` | `run_id` -> active and excluded host records with counts and `is_root`. |
 | 2 | `exclude_subdomain` | `run_id`, `host` -> updated host record; rejects the root host. |
-| 2 | `list_run_links` | `run_id`, `classification` (`internal`/`external`/`excluded`), optional search, cursor, limit -> rows from the matching CSV. |
+| 2 | `list_run_links` | `run_id`, `classification` (`internal`/`external`/`excluded`), optional search, cursor, limit -> rows with the matching classification from committed run state, including active runs whose CSVs are not yet exported. |
 | 2 | `cancel_run` | `run_id` -> updated run state. |
 | 3 | `list_pattern_sets` | `{}` -> saved pattern sets. |
 | 3 | `save_pattern_set` | Name and patterns -> validated saved set with `pattern_set_id`; invalid regex rejected with field error. |
@@ -188,7 +193,7 @@ Command names and the listed payload fields are stable across branches. Types li
 | 4 | `clear_cookie_header` | `site_id` -> removes stored secret. |
 | 4 | `get_session_status` | `site_id` -> whether an imported Cookie header exists, profile path existence, no secret value. |
 | 4 | `list_runs` | Optional state/host filter, cursor, limit -> run history summaries. |
-| 5 | `get_app_settings` / `save_app_settings` | Default output root, default global concurrency, and UI preferences. |
+| 5 | `save_app_settings` | Default output root, default global concurrency, and UI preferences -> saved settings; validates ranges and absolute root. |
 | 5 | `pick_output_root` | `{}` -> chosen directory path or null when cancelled; uses a native folder dialog in Rust and never exposes arbitrary filesystem browsing. |
 
 ### Stream Events
