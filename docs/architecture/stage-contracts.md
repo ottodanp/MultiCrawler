@@ -81,7 +81,7 @@ A run snapshots the resolved site configuration at start. Later edits to a saved
 | `url_include_patterns` | `[]` | Rust-regex strings tested against the normalized URL; empty means include all in-scope URLs. |
 | `url_exclude_patterns` | `[]` | Rust-regex strings tested against the normalized URL; matching URLs are skipped and recorded. |
 | `respect_robots_txt` | `false` | When off, `robots.txt` is never fetched. When on, disallow rules and Crawl-delay are honored. |
-| `js_mode` | `auto` | `auto` renders pages detected as empty app shells; `never` uses HTTP only; `always` renders every page. |
+| `js_mode` | `auto` | `auto` renders pages detected as empty app shells and falls back to HTTP with a warning if no browser is installed; `never` uses HTTP only; `always` renders every page and requires an installed browser, so a run started with `always` on a machine without Chrome, Edge, or Chromium fails with a browser-unavailable error. |
 | `save_raw_responses` | `false` | Independent raw-response output toggle. |
 | `mirror_site` | `false` | Independent URL-path mirror toggle; no link rewriting. |
 | `browser_fallback_enabled` | `true` | Allows the challenge detection and visible-browser verification flow. |
@@ -89,7 +89,7 @@ A run snapshots the resolved site configuration at start. Later edits to a saved
 
 Per-site concurrency caps in-flight HTTP **page and asset** requests; browser rendering is serialized to one active render per run so Chromium does not compete with itself. The single app-wide cap is shared by every active run in every batch; it counts in-flight HTTP requests, and an active browser render also holds one slot. Lowering the cap takes effect as in-flight work releases slots; raising it admits new work immediately.
 
-Browser rendering intercepts network requests. Requests outside the registrable domain, to excluded or pattern-excluded hosts, or blocked by robots when robots is on are stopped before leaving the machine and counted in the log; only in-scope resources needed to render the page may load. Hyperlinks in the final DOM still feed the normal link classifier.
+Browser rendering intercepts network requests. Requests outside the registrable domain, to excluded or pattern-excluded hosts, or blocked by robots when robots is on are stopped before leaving the machine and counted in the log; only in-scope resources needed to render the page may load. Allowed browser subresource requests pass through the same per-origin pacing gate as HTTP fetches, and the render settle deadline pauses or extends while requests wait on pacing. Hyperlinks in the final DOM and out-of-scope or excluded redirect targets observed during browser navigation feed the normal link classifier. `raw` saving stores the initial HTTP response body when one exists; pages fetched without an HTTP response (for example `js_mode=always` or a `browser_only` origin) are skipped for raw saving and counted as raw-skipped in `run.json`.
 
 ### Pattern Sets and Flag Matches
 
@@ -102,7 +102,7 @@ Browser rendering intercepts network requests. Requests outside the registrable 
 
 ### Link Outputs
 
-Links are navigable hyperlinks from `<a href>` and `<area href>` in the final page HTML, resolved against the document base URL. Fragments are dropped; non-HTTP(S) schemes are ignored. A source page contributes at most one row per normalized target URL, keeping the first non-empty anchor text with whitespace collapsed. Out-of-scope redirect targets from active page fetches are recorded as rows with `kind = redirect` and empty anchor text. External targets are never requested.
+Links are navigable hyperlinks from `<a href>` and `<area href>` in the final page HTML, resolved against the document base URL. Fragments are dropped; non-HTTP(S) schemes are ignored. A source page contributes at most one row per normalized target URL, keeping the first non-empty anchor text with whitespace collapsed. Out-of-scope or excluded redirect targets from active page fetches and from browser navigations are recorded as rows with `kind = redirect` and empty anchor text. External targets are never requested.
 
 All three CSV files use the header:
 
@@ -189,7 +189,7 @@ Command names and the listed request/response field names are stable across bran
 | 4 | `get_batch` | `{batch_id}` -> `BatchSummary`, including member run summaries. |
 | 4 | `pause_run` / `resume_run` | `{run_id}` -> `RunSummary`; resume rejects cancelled, completed, completed_with_errors, and failed runs. |
 | 4 | `begin_verification` | `{run_id}` -> `null`; opens one visible browser window with the site's persistent profile for the pending host; never called automatically. |
-| 4 | `complete_verification` | `{run_id}` -> `null`; closes the visible browser, harvests cookies and user agent, retries the triggering URL, and resumes if it succeeds. |
+| 4 | `complete_verification` | `{run_id}` -> `null`; harvests cookies and user agent over CDP from the still-open visible browser, closes it, updates the session, retries the triggering URL, and resumes if it succeeds. |
 | 4 | `skip_verification` | `{run_id}` -> `null`; closes the visible browser, blocks the pending origin for this run, and resumes remaining work. |
 | 4 | `set_cookie_header` | `{site_id, cookie_header}` -> `SessionStatus`; stores encrypted and never echoes the value. |
 | 4 | `clear_cookie_header` | `{site_id}` -> `SessionStatus` |
@@ -258,12 +258,12 @@ Every run-scoped event carries a per-run monotonic `seq` assigned by the client/
 - Detection covers login-required responses (401) and 403, 429, or 503 responses carrying challenge markers or Cloudflare-style mitigation signals. The triggering URL and signal are logged.
 - A challenge stops only the affected run; other runs in the batch continue. The run enters `awaiting_verification`, its `pending_verification` record is persisted, and the UI lists it for user action. When a run is paused while a verification is pending, `pending_verification` stays present in `get_run` and run summaries.
 - If `browser_fallback_enabled` is false for the site, detected challenges do not enter `awaiting_verification`: the affected URLs are skipped with reason `blocked_challenge` and the run finishes `completed_with_errors` once remaining work drains.
-- Browser automation uses an installed Chromium browser detected by the crawler crate in preference order Chrome, Edge, then Chromium, records the detected browser version in `run.json`, and reports browser features unavailable with an actionable warning when none is installed; HTTP-only crawling still works. Each site gets a dedicated persistent profile directory outside run directories.
-- Verification is user-driven: `begin_verification` opens one visible browser (Chromium via CDP using a dedicated per-site profile dir) for the site's persistent profile, the user completes verification or login, and `complete_verification` closes the browser, harvests domain- and path-matched cookies plus the profile user agent into the run's HTTP session, and retries the triggering URL.
+- Browser automation uses an installed Chromium browser detected by the crawler crate in preference order Chrome, Edge, then Chromium, records the detected browser version in `run.json`, and reports browser features unavailable with an actionable warning when none is installed; HTTP-only crawling still works. Each site gets a dedicated persistent profile directory outside run directories at `%LOCALAPPDATA%\MultiCrawler\browser-profiles\<site-key>\`, where `<site-key>` is the lowercase hex SHA-256 of the normalized registrable domain (or exact start host for IP-address and `localhost` starts).
+- Verification is user-driven: `begin_verification` opens one visible browser (Chromium via CDP using the dedicated per-site profile dir) for the site's persistent profile, the user completes verification or login, and `complete_verification` harvests cookies and user agent over CDP from the still-open browser, closes it, applies domain- and path-matched cookies plus the profile user agent to the run's HTTP session, and retries the triggering URL.
 - If browser launch, cookie harvest, or browser close fails during verification, the run emits `verification_resolved` with outcome `failed`, keeps `awaiting_verification` and the existing `pending_verification` attempt count, and leaves the user able to retry, skip, pause, or cancel.
-- If the HTTP retry is challenged again, the run allows one more user verification attempt (two total). If HTTP is still challenged after the second completed verification, the origin enters `browser_only` mode for the rest of the run: remaining fetches for that origin use the site's persistent browser session instead of reqwest. If browser-only fetching is also challenged, the origin is marked challenge-blocked, its queued URLs are skipped with reason `blocked_challenge`, and the run continues with other origins. `skip_verification` blocks the origin early.
-- Excluding a host closes any verification browser opened for it and clears its pending verification record; excluding the last active work lets the run finalize normally and emit the matching resolution.
-- Imported Cookie headers are host-only for the normalized start host, take precedence on name collision for that host, and are never written to logs, manifests, CSVs, saved files, or the browser profile. Profile cookies follow normal browser domain, path, and expiry rules. The persistent profile disables browser password storage and autofill.
+- Each origin's `attempt` counts consecutive challenged retries and resets to 1 after a retry succeeds. When the 15-minute harvested-session TTL lapses, the crawler re-harvests cookies from the persistent profile in a headless browser before sending further HTTP requests for that origin; if that session is still challenged, verification starts again at attempt 1. After two failed HTTP retries in one consecutive streak, the origin enters `browser_only` mode for the rest of the run: remaining fetches for that origin use the site's persistent browser session instead of reqwest. If browser-only fetching is also challenged, the origin is marked challenge-blocked, its queued URLs are skipped with reason `blocked_challenge`, and the run continues with other origins. `skip_verification` blocks the origin early.
+- Pausing a run or closing the app cleanly closes any visible verification browser owned by the run and releases the profile lock; a paused run keeps its persisted `pending_verification` record so resume can re-open the queue. Cancelling also closes every run-owned verification browser. Excluding a host closes any verification browser opened for it and clears its pending verification record; excluding the last active work lets the run finalize normally and emit the matching resolution.
+- Imported Cookie headers are host-only for the normalized start host, are marked Secure when the start URL is HTTPS (never attached to plain-HTTP requests on that host), and take precedence on name collision for that host only until verification harvests a fresh cookie with the same name, after which the harvested cookie wins for the rest of the run. Imported and harvested values are never written to logs, manifests, CSVs, saved files, or the browser profile. Profile cookies follow normal browser domain, path, and expiry rules. The persistent profile disables browser password storage and autofill.
 
 ## Crawler Crate API (v1)
 
@@ -313,6 +313,12 @@ impl CrawlHandle {
     pub async fn skip_verification(&self) -> Result<(), CrawlError>;
     pub async fn snapshot(&self) -> Result<RunSnapshot, CrawlError>;
     pub async fn wait(&self) -> Result<RunSnapshot, CrawlError>;
+    pub async fn config(&self) -> Result<RunConfigSnapshot, CrawlError>;
+    pub async fn subdomains(&self) -> Result<SubdomainList, CrawlError>;
+    pub async fn links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError>;
+    pub async fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError>;
+    pub async fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError>;
+    pub async fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage, CrawlError>;
 }
 
 pub struct RunReader; // read-only access to run.db without an active supervisor
