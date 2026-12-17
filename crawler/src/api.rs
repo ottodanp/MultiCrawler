@@ -1,0 +1,418 @@
+//! Frozen `Crawler Crate API (v1)` surface and query DTOs.
+//!
+//! Entry points whose behavior arrives in later stages validate their inputs
+//! and return a typed [`CrawlError::NotImplemented`] until wired.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::Timestamp;
+use crate::config::{CrawlRunSpec, PatternKind, RunConfigSnapshot, RunSecrets};
+use crate::error::CrawlError;
+use crate::events::{LogPage, RunEvent, RunSnapshot};
+use crate::gate::RequestGate;
+
+/// One subdomain row for a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubdomainRecord {
+    /// Hostname under the registrable domain.
+    pub host: String,
+    /// Whether this is the start host; the root host cannot be excluded.
+    pub is_root: bool,
+    /// Unique normalized in-scope URLs seen for this host.
+    pub discovered_urls: u64,
+    /// URLs whose page fetch or render completed.
+    pub crawled_urls: u64,
+    /// ISO-8601 UTC exclusion timestamp, or `null` while active.
+    pub excluded_at: Option<Timestamp>,
+}
+
+/// Active and excluded subdomains for a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubdomainList {
+    /// Active subdomain records.
+    pub active: Vec<SubdomainRecord>,
+    /// Excluded subdomain records.
+    pub excluded: Vec<SubdomainRecord>,
+}
+
+/// Kind of a recorded link edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// A navigable hyperlink extracted from a page.
+    Link,
+    /// An out-of-scope or excluded redirect target.
+    Redirect,
+}
+
+/// Why an edge belongs to the excluded output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionReason {
+    /// The source host is excluded.
+    SourceHostExcluded,
+    /// An in-domain target host is excluded.
+    TargetHostExcluded,
+    /// Both the source and target hosts are excluded.
+    BothHostsExcluded,
+}
+
+/// Link output classification queried for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkClassification {
+    /// Active source and active in-domain target.
+    #[default]
+    Internal,
+    /// Active source and target outside the registrable domain.
+    External,
+    /// Source or in-domain target host is excluded.
+    Excluded,
+}
+
+/// One link edge row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRow {
+    /// Source page URL.
+    pub source_url: String,
+    /// Normalized target URL.
+    pub target_url: String,
+    /// Collapsed anchor text, or empty for redirects.
+    pub anchor_text: String,
+    /// Link or redirect edge.
+    pub kind: LinkKind,
+    /// Source hostname.
+    pub source_host: String,
+    /// Target hostname.
+    pub target_host: String,
+    /// Source page depth from the root.
+    pub source_depth: u32,
+    /// Exclusion reason for excluded rows, otherwise `null`.
+    pub exclusion_reason: Option<ExclusionReason>,
+}
+
+/// One cursor page of link rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LinkPage {
+    /// Link rows for this page.
+    pub items: Vec<LinkRow>,
+    /// Opaque cursor for the next page, or `None`.
+    pub next_cursor: Option<String>,
+}
+
+/// Query for a run's link rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkQuery {
+    /// Output classification to query.
+    pub classification: LinkClassification,
+    /// Optional search text over source, target, and anchor text.
+    pub search: Option<String>,
+    /// Opaque cursor from a previous page.
+    pub cursor: Option<String>,
+    /// Maximum rows to return.
+    pub limit: usize,
+}
+
+impl LinkQuery {
+    /// Default page size used when a caller does not choose one.
+    pub const DEFAULT_LIMIT: usize = 100;
+
+    /// Create a query for one link classification with default empty filters.
+    #[must_use]
+    pub fn new(classification: LinkClassification) -> Self {
+        Self {
+            classification,
+            search: None,
+            cursor: None,
+            limit: Self::DEFAULT_LIMIT,
+        }
+    }
+}
+
+/// Scan coverage counters for flag matching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ScanCoverage {
+    /// Pages scanned.
+    pub pages_scanned: u64,
+    /// Pages scanned on a prefix because they exceeded the scan cap.
+    pub pages_partial: u64,
+    /// Binary or non-text pages skipped.
+    pub non_text_skipped: u64,
+    /// Pages whose scan failed.
+    pub scan_failed: u64,
+    /// Pages where matches exceeded a cap and were truncated.
+    pub matches_truncated: u64,
+}
+
+/// One flag match row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchRow {
+    /// Pattern set display name.
+    pub pattern_set: String,
+    /// Pattern string that matched.
+    pub pattern: String,
+    /// Pattern kind.
+    pub kind: PatternKind,
+    /// Page URL where the match was found.
+    pub url: String,
+    /// Host of the matched page.
+    pub host: String,
+    /// Raw matched text.
+    #[serde(rename = "match")]
+    pub r#match: String,
+    /// Snippet with collapsed whitespace around the match.
+    pub context: String,
+}
+
+/// One cursor page of flag matches with scan coverage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MatchPage {
+    /// Match rows for this page.
+    pub items: Vec<MatchRow>,
+    /// Opaque cursor for the next page, or `None`.
+    pub next_cursor: Option<String>,
+    /// Scan coverage counters for the run.
+    pub coverage: ScanCoverage,
+}
+
+/// Query for a run's flag matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchQuery {
+    /// Optional pattern set name filter.
+    pub pattern_set: Option<String>,
+    /// Optional search text.
+    pub search: Option<String>,
+    /// Opaque cursor from a previous page.
+    pub cursor: Option<String>,
+    /// Maximum rows to return.
+    pub limit: usize,
+}
+
+impl MatchQuery {
+    /// Default page size used when a caller does not choose one.
+    pub const DEFAULT_LIMIT: usize = 100;
+}
+
+impl Default for MatchQuery {
+    fn default() -> Self {
+        Self {
+            pattern_set: None,
+            search: None,
+            cursor: None,
+            limit: Self::DEFAULT_LIMIT,
+        }
+    }
+}
+
+/// Kind of a filesystem entry under `saved/` or `mirror/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Directory,
+}
+
+/// One file or directory entry in a run's output tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Entry name relative to the listed directory.
+    pub name: String,
+    /// File or directory kind.
+    pub kind: FileKind,
+    /// Size in bytes for files, `null` for directories.
+    pub size_bytes: Option<u64>,
+    /// Whether the entry belongs to an excluded host.
+    pub excluded: bool,
+}
+
+/// Listing of one directory under `saved/` or `mirror/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FileListing {
+    /// Listed directory relative to the run root.
+    pub directory: String,
+    /// Entries in the directory.
+    pub entries: Vec<FileEntry>,
+    /// Total committed files in the listing scope.
+    pub total_files: u64,
+    /// Total committed bytes in the listing scope.
+    pub total_bytes: u64,
+    /// Whether the requested directory is missing.
+    pub missing: bool,
+}
+
+/// Crawler run entry points.
+pub struct CrawlRun;
+
+impl CrawlRun {
+    /// Start a new run in an existing run directory.
+    pub async fn start(
+        run_dir: &Path,
+        spec: CrawlRunSpec,
+        secrets: RunSecrets,
+        gate: Arc<RequestGate>,
+        events: mpsc::Sender<RunEvent>,
+    ) -> Result<CrawlHandle, CrawlError> {
+        spec.validate()?;
+        let _ = (run_dir, secrets, gate, events);
+        Err(stub("CrawlRun::start"))
+    }
+
+    /// Resume a paused or interrupted run from durable state.
+    pub async fn resume(
+        run_dir: &Path,
+        spec: CrawlRunSpec,
+        secrets: RunSecrets,
+        gate: Arc<RequestGate>,
+        events: mpsc::Sender<RunEvent>,
+    ) -> Result<CrawlHandle, CrawlError> {
+        spec.validate()?;
+        let _ = (run_dir, secrets, gate, events);
+        Err(stub("CrawlRun::resume"))
+    }
+}
+
+/// Clonable control and live-query handle for an active run.
+#[derive(Debug, Clone)]
+pub struct CrawlHandle {
+    _private: (),
+}
+
+impl CrawlHandle {
+    /// Pause the run and return its updated snapshot.
+    pub async fn pause(&self) -> Result<RunSnapshot, CrawlError> {
+        Err(stub("CrawlHandle::pause"))
+    }
+
+    /// Cancel the run and return its updated snapshot.
+    pub async fn cancel(&self) -> Result<RunSnapshot, CrawlError> {
+        Err(stub("CrawlHandle::cancel"))
+    }
+
+    /// Exclude one exact non-root host from the run.
+    pub async fn exclude_subdomain(&self, host: &str) -> Result<SubdomainRecord, CrawlError> {
+        let _ = host;
+        Err(stub("CrawlHandle::exclude_subdomain"))
+    }
+
+    /// Open the visible verification browser for the pending origin.
+    pub async fn begin_verification(&self) -> Result<(), CrawlError> {
+        Err(stub("CrawlHandle::begin_verification"))
+    }
+
+    /// Harvest cookies and user agent, close the browser, and retry the URL.
+    pub async fn complete_verification(&self) -> Result<(), CrawlError> {
+        Err(stub("CrawlHandle::complete_verification"))
+    }
+
+    /// Close the visible browser and block the pending origin for this run.
+    pub async fn skip_verification(&self) -> Result<(), CrawlError> {
+        Err(stub("CrawlHandle::skip_verification"))
+    }
+
+    /// Return the current run snapshot.
+    pub async fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
+        Err(stub("CrawlHandle::snapshot"))
+    }
+
+    /// Wait for the run to reach a terminal state and return its snapshot.
+    pub async fn wait(&self) -> Result<RunSnapshot, CrawlError> {
+        Err(stub("CrawlHandle::wait"))
+    }
+
+    /// Return the run's configuration snapshot.
+    pub async fn config(&self) -> Result<RunConfigSnapshot, CrawlError> {
+        Err(stub("CrawlHandle::config"))
+    }
+
+    /// Return active and excluded subdomain records.
+    pub async fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
+        Err(stub("CrawlHandle::subdomains"))
+    }
+
+    /// Query link rows for a classification.
+    pub async fn links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
+        let _ = query;
+        Err(stub("CrawlHandle::links"))
+    }
+
+    /// Query flag matches and scan coverage.
+    pub async fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
+        let _ = query;
+        Err(stub("CrawlHandle::matches"))
+    }
+
+    /// List committed files under `saved/` or `mirror/`.
+    pub async fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
+        let _ = directory;
+        Err(stub("CrawlHandle::files"))
+    }
+
+    /// Query persisted run logs oldest-to-newest within a cursor page.
+    pub async fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage, CrawlError> {
+        let _ = (cursor, limit);
+        Err(stub("CrawlHandle::logs"))
+    }
+}
+
+/// Read-only access to a run directory's `run.db` without an active supervisor.
+#[derive(Debug)]
+pub struct RunReader {
+    _private: (),
+}
+
+impl RunReader {
+    /// Open a run directory for read-only queries.
+    pub fn open(run_dir: &Path) -> Result<Self, CrawlError> {
+        let _ = run_dir;
+        Err(stub("RunReader::open"))
+    }
+
+    /// Return the persisted run snapshot.
+    pub fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
+        Err(stub("RunReader::snapshot"))
+    }
+
+    /// Return the persisted configuration snapshot.
+    pub fn config(&self) -> Result<RunConfigSnapshot, CrawlError> {
+        Err(stub("RunReader::config"))
+    }
+
+    /// Return persisted active and excluded subdomain records.
+    pub fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
+        Err(stub("RunReader::subdomains"))
+    }
+
+    /// Query persisted link rows.
+    pub fn links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
+        let _ = query;
+        Err(stub("RunReader::links"))
+    }
+
+    /// Query persisted flag matches and scan coverage.
+    pub fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
+        let _ = query;
+        Err(stub("RunReader::matches"))
+    }
+
+    /// List committed files under `saved/` or `mirror/`.
+    pub fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
+        let _ = directory;
+        Err(stub("RunReader::files"))
+    }
+
+    /// Query persisted run logs oldest-to-newest within a cursor page.
+    pub fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage, CrawlError> {
+        let _ = (cursor, limit);
+        Err(stub("RunReader::logs"))
+    }
+}
+
+fn stub(method: &'static str) -> CrawlError {
+    CrawlError::NotImplemented { method }
+}
