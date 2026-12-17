@@ -7,7 +7,7 @@ import { MockApi } from "@/lib/ipc/mock-api";
 import type { BatchSummary, RunSummary } from "@/lib/ipc/types";
 
 function tileValue(label: string): string {
-  const labelNode = screen.getByText(label);
+  const labelNode = within(screen.getByRole("main")).getByText(label);
   const tile = labelNode.parentElement;
   if (!tile) {
     throw new Error(`No tile for ${label}`);

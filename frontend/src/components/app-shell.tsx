@@ -31,6 +31,7 @@ import { PatternSetList } from "@/features/patterns/PatternSetList";
 import { SettingsView } from "@/features/settings/SettingsView";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import { SiteList } from "@/features/sites/SiteList";
+import { ActiveRunsView } from "@/features/runs/ActiveRunsView";
 import { RunDetail } from "@/features/runs/RunDetail";
 import { VerificationAlert } from "@/features/verification/VerificationAlert";
 import {
@@ -47,7 +48,7 @@ import {
 import { useAppStore } from "@/lib/store/app-store";
 
 type NavDefinition = {
-  key: "dashboard" | "sites" | "patterns" | "history" | "settings";
+  key: "dashboard" | "active" | "sites" | "patterns" | "history" | "settings";
   label: string;
   icon: IconName;
   route: Route;
@@ -55,6 +56,7 @@ type NavDefinition = {
 
 const NAV_ITEMS: readonly NavDefinition[] = [
   { key: "dashboard", label: "Dashboard", icon: "home", route: { view: "dashboard" } },
+  { key: "active", label: "Active runs", icon: "play", route: { view: "active" } },
   { key: "sites", label: "Sites", icon: "globe", route: { view: "sites" } },
   { key: "patterns", label: "Pattern Sets", icon: "flag", route: { view: "patterns" } },
   { key: "history", label: "History", icon: "time", route: { view: "history" } },
@@ -124,6 +126,8 @@ function RouteView({
   switch (route.view) {
     case "dashboard":
       return <Dashboard navigate={navigate} />;
+    case "active":
+      return <ActiveRunsView navigate={navigate} />;
     case "sites":
       return <SiteList navigate={navigate} />;
     case "site-new":
@@ -226,7 +230,15 @@ export function AppShell() {
                   LOCAL WORKSPACE
                 </Text>
                 <Row gap="8" vertical="center" wrap>
-                  <Tag size="s" label="Offline" dot tone="success" />
+                  <span title="Local workspace: no cloud connection">
+                    <Tag
+                      size="s"
+                      label="Local only"
+                      dot
+                      tone="success"
+                      aria-label="Local only workspace: no cloud connection"
+                    />
+                  </span>
                   {state.appInfo ? (
                     <Text textVariant="body-default-xs" onBackground="neutral-weak">
                       v{state.appInfo.app_version}
@@ -273,11 +285,13 @@ export function AppShell() {
                 buttonRef={alertButtonRef}
                 onOpen={() => setVerificationOpen(true)}
               />
-              <Tag
+              <Button
+                type="button"
+                variant="secondary"
                 size="s"
-                dot
-                tone={activeRunCount > 0 ? "info" : "neutral"}
                 label={`${activeRunCount} active ${activeRunCount === 1 ? "run" : "runs"}`}
+                title="Open Active runs"
+                onClick={() => navigate({ view: "active" })}
               />
               <ThemeSwitcher collapsed direction="column" />
             </Row>

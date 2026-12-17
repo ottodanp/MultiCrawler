@@ -126,7 +126,7 @@ describe("AppShell", () => {
       expect(screen.getByRole("button", { name: label })).toBeTruthy();
     }
     expect(screen.getByRole("main")).toBeTruthy();
-    expect(screen.getByText("Offline")).toBeTruthy();
+    expect(screen.getByText("Local only")).toBeTruthy();
     expect(screen.getByText("Verification: 0 pending")).toBeTruthy();
     expect(container.textContent).toContain("MultiCrawler");
 

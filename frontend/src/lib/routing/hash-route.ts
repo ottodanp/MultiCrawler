@@ -14,6 +14,7 @@ export type RunTab = (typeof RUN_TABS)[number];
 
 export type Route =
   | { view: "dashboard" }
+  | { view: "active" }
   | { view: "sites" }
   | { view: "site-new" }
   | { view: "site"; siteId: string }
@@ -51,6 +52,8 @@ export function parseHash(hash: string): Route {
 
   if (parts.length === 1) {
     switch (parts[0]) {
+      case "active":
+        return { view: "active" };
       case "sites":
         return { view: "sites" };
       case "history":
@@ -93,6 +96,8 @@ export function routeToHash(route: Route): string {
   switch (route.view) {
     case "dashboard":
       return "#/";
+    case "active":
+      return "#/active";
     case "sites":
       return "#/sites";
     case "site-new":
@@ -112,12 +117,20 @@ export function routeToHash(route: Route): string {
   }
 }
 
-export type TopLevelNavKey = "dashboard" | "sites" | "patterns" | "history" | "settings";
+export type TopLevelNavKey =
+  | "dashboard"
+  | "active"
+  | "sites"
+  | "patterns"
+  | "history"
+  | "settings";
 
 export function routeNavKey(route: Route): TopLevelNavKey | null {
   switch (route.view) {
     case "dashboard":
       return "dashboard";
+    case "active":
+      return "active";
     case "sites":
     case "site":
     case "site-new":
@@ -138,6 +151,8 @@ export function routeTitle(route: Route): string {
   switch (route.view) {
     case "dashboard":
       return "Dashboard";
+    case "active":
+      return "Active runs";
     case "sites":
       return "Sites";
     case "site-new":

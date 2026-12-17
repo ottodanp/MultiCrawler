@@ -182,6 +182,16 @@ export function NoLinksEmptyState({
   );
 }
 
+export function NoActiveRunsEmptyState() {
+  return (
+    <EmptyState
+      title="No active runs"
+      description="Queued, running, awaiting verification, paused, and interrupted runs from every batch appear here with live progress and run controls."
+      nextAction="Next: start a run or batch from the Dashboard or a site page, or open History for completed, failed, and cancelled runs."
+    />
+  );
+}
+
 export function NoChartLinksEmptyState({ isTerminal }: { isTerminal: boolean }) {
   return (
     <EmptyState

@@ -84,6 +84,12 @@ export interface AppStoreState extends EventReducerState {
   runsRefreshApplied: number;
   /** Per-request epoch baselines captured when a list_runs refresh starts. */
   runsRefreshBaseEpochs: Record<number, Record<string, number>>;
+  /** Highest applied active-runs query generation; older responses are ignored. */
+  activeRunsRefreshApplied: number;
+  /** Per-query epoch baselines captured when an active-runs query starts. */
+  activeRunsQueryBases: Record<number, Record<string, number>>;
+  /** Incremented after each successful event subscription/resubscription. */
+  subscriptionRevision: number;
   /** Per-query run epoch baselines captured when a get_run snapshot starts. */
   runSnapshotQueryBases: Record<number, { runId: string; epoch: number }>;
   /** Bounded live ring of `run_log` event entries (newest 500). */
@@ -110,6 +116,14 @@ let batchRequestSequence = 0;
 export function nextBatchRequestId(): number {
   batchRequestSequence += 1;
   return batchRequestSequence;
+}
+
+let activeRunsRequestSequence = 0;
+
+/** Monotonic request id used to fence active-runs list queries. */
+export function nextActiveRunsRequestId(): number {
+  activeRunsRequestSequence += 1;
+  return activeRunsRequestSequence;
 }
 
 export const initialAppStoreState: AppStoreState = {
@@ -140,6 +154,9 @@ export const initialAppStoreState: AppStoreState = {
   runEpochs: {},
   runsRefreshApplied: 0,
   runsRefreshBaseEpochs: {},
+  activeRunsRefreshApplied: 0,
+  activeRunsQueryBases: {},
+  subscriptionRevision: 0,
   runSnapshotQueryBases: {},
   runLogs: {},
   runFetchedLogs: {},
@@ -215,6 +232,16 @@ export type AppStoreAction =
       /** Monotonic request generation; stale overlapping responses are ignored. */
       requestId?: number;
       /** Per-run local epochs captured when the list request started. */
+      baseEpochs?: Record<string, number>;
+    }
+  | { type: "active_runs_query_started"; requestId: number }
+  | { type: "active_runs_query_failed"; requestId: number }
+  | {
+      type: "active_runs_loaded";
+      runs: RunSummary[];
+      /** Monotonic request generation; stale overlapping responses are ignored. */
+      requestId: number;
+      /** Per-run local epochs captured when the active-runs query started. */
       baseEpochs?: Record<string, number>;
     }
   | { type: "run_config_loaded"; runId: string; config: RunConfigSnapshot }
@@ -614,9 +641,12 @@ export function appStoreReducer(
         subscriptionRetained: action.retained,
       };
     case "subscription_succeeded":
-      return state.subscriptionError === null && !state.subscriptionRetained
-        ? state
-        : { ...state, subscriptionError: null, subscriptionRetained: false };
+      return {
+        ...state,
+        subscriptionError: null,
+        subscriptionRetained: false,
+        subscriptionRevision: state.subscriptionRevision + 1,
+      };
     case "event_received": {
       if (
         (action.event.type === "verification_required" ||
@@ -1137,6 +1167,88 @@ export function appStoreReducer(
         runsRefreshBaseEpochs: nextBaseEpochs,
         batches,
         activeBatchId,
+      };
+    }
+    case "active_runs_query_started":
+      return {
+        ...state,
+        activeRunsQueryBases: {
+          ...state.activeRunsQueryBases,
+          [action.requestId]: state.runEpochs,
+        },
+      };
+    case "active_runs_query_failed": {
+      if (!(action.requestId in state.activeRunsQueryBases)) {
+        return state;
+      }
+      const nextBases = { ...state.activeRunsQueryBases };
+      delete nextBases[action.requestId];
+      return { ...state, activeRunsQueryBases: nextBases };
+    }
+    case "active_runs_loaded": {
+      const requestId = action.requestId;
+      let nextBases = state.activeRunsQueryBases;
+      if (requestId in nextBases) {
+        nextBases = { ...nextBases };
+        delete nextBases[requestId];
+      }
+      if (requestId <= state.activeRunsRefreshApplied) {
+        return nextBases === state.activeRunsQueryBases
+          ? state
+          : { ...state, activeRunsQueryBases: nextBases };
+      }
+      const baseEpochs =
+        action.baseEpochs ?? state.activeRunsQueryBases[requestId] ?? state.runEpochs;
+      let runs = state.runs;
+      let runEpochs = state.runEpochs;
+      const seen = new Set<string>();
+      let changed = false;
+      for (const incomingRaw of action.runs) {
+        if (seen.has(incomingRaw.run_id)) {
+          continue;
+        }
+        seen.add(incomingRaw.run_id);
+        const localEpoch = state.runEpochs[incomingRaw.run_id] ?? 0;
+        const baseEpoch = baseEpochs[incomingRaw.run_id] ?? 0;
+        if (localEpoch > baseEpoch) {
+          // A newer event/snapshot/command arrived after this query started;
+          // keep the newer state instead of overwriting it with the stale list.
+          continue;
+        }
+        const incoming = sanitizeIncomingRun(
+          incomingRaw,
+          state.excludedHosts[incomingRaw.run_id] ?? [],
+        );
+        const existing = runs.find(
+          (candidate) => candidate.run_id === incoming.run_id,
+        );
+        if (existing) {
+          const merged = mergeAuthoritativeRun(existing, incoming);
+          if (!sameRunSummary(existing, merged)) {
+            runs = upsertById(runs, "run_id", merged);
+            runEpochs = bumpRunEpoch(runEpochs, incoming.run_id);
+            changed = true;
+          }
+        } else {
+          runs = upsertById(runs, "run_id", incoming);
+          runEpochs = bumpRunEpoch(runEpochs, incoming.run_id);
+          changed = true;
+        }
+      }
+      const batches = changed ? syncBatchesWithRuns(state.batches, runs) : state.batches;
+      const activeBatchId = deriveActiveBatchId(
+        batches,
+        runs,
+        state.activeBatchId,
+      );
+      return {
+        ...state,
+        runs,
+        runEpochs,
+        batches,
+        activeBatchId,
+        activeRunsRefreshApplied: requestId,
+        activeRunsQueryBases: nextBases,
       };
     }
     case "run_config_loaded":
