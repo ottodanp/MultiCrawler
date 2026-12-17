@@ -5,7 +5,9 @@ use multicrawler_crawler::api::{ExclusionReason, LinkKind, LinkRow};
 use multicrawler_crawler::events::{LogLevel, RunState};
 use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::outputs::csv::{EXCLUDED_LINK_CSV_HEADER, LINK_CSV_HEADER};
-use multicrawler_crawler::store::queries::{AttemptRecord, NewRun};
+use multicrawler_crawler::store::queries::{
+    AttemptRecord, CommitOutcome, FinalPageAccount, NewRun, PageCommitData,
+};
 use multicrawler_crawler::store::{Store, UrlCompletion};
 use multicrawler_crawler::{CrawlError, CrawlRunSpec, RunConfigSnapshot, Scope};
 use rusqlite::params;
@@ -457,6 +459,108 @@ async fn upgrading_v2_and_v3_databases_applies_v4_migration_preserving_rows_and_
             .await
             .expect("v4 schema defaults and preserved rows");
     }
+}
+
+#[tokio::test]
+async fn final_page_upsert_promotes_existing_asset_row_and_clears_skip_metadata() {
+    let temp = TempDir::new("store-final-page-upsert");
+    let run_dir = temp.run_dir();
+    let store = initialized_store(&run_dir, "https://example.com/").await;
+    let claim = store
+        .claim_next_url(
+            "root-lease",
+            "2026-12-16T00:00:01.000Z",
+            "2026-12-16T00:05:01.000Z",
+        )
+        .await
+        .expect("claim root")
+        .expect("root queued");
+    let final_host = "blog.example.com";
+    let final_url = "https://blog.example.com/landing";
+    let final_key = multicrawler_crawler::store::queries::url_key_for(final_url);
+    let insert_key = final_key.clone();
+    store
+        .write(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO urls (
+                        url_key, original_url, canonical_url, host, kind, depth, state,
+                        skip_reason, excluded_at, created_at, updated_at, completed_at
+                     ) VALUES (?1, ?2, ?2, ?3, 'asset', 9, 'skipped',
+                               'url_exclude_pattern', '2026-12-16T00:00:01.000Z',
+                               '2026-12-16T00:00:01.000Z', '2026-12-16T00:00:01.000Z',
+                               '2026-12-16T00:00:01.000Z')",
+                    params![insert_key, final_url, final_host],
+                )
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .expect("insert asset row");
+    let result = store
+        .commit_page_result(PageCommitData {
+            url_key: claim.url_key.clone(),
+            lease_token: claim.lease_token.clone(),
+            host: claim.host.clone(),
+            completion: UrlCompletion {
+                http_status: Some(200),
+                content_type: Some("text/html; charset=utf-8".to_owned()),
+                body_size: Some(42),
+                final_url: Some(final_url.to_owned()),
+            },
+            links: Vec::new(),
+            discovered: Vec::new(),
+            max_pages: 0,
+            matches: Vec::new(),
+            scan: None,
+            raw_skipped: false,
+            completed_artifacts: Vec::new(),
+            final_page: Some(FinalPageAccount {
+                url_key: final_key.clone(),
+                url: final_url.to_owned(),
+                host: final_host.to_owned(),
+                depth: 1,
+            }),
+            now: "2026-12-16T00:00:02.000Z".to_owned(),
+        })
+        .await
+        .expect("commit page result");
+    assert_eq!(result.outcome, CommitOutcome::Committed);
+    let query_key = final_key.clone();
+    let row = store
+        .read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT kind, state, skip_reason, excluded_at, host, depth, http_status
+                     FROM urls WHERE url_key = ?1",
+                    params![query_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    },
+                )
+                .map_err(db_err)
+        })
+        .expect("query final page row");
+    assert_eq!(
+        row,
+        (
+            "page".to_owned(),
+            "done".to_owned(),
+            None,
+            None,
+            final_host.to_owned(),
+            1,
+            Some(200),
+        )
+    );
 }
 
 #[tokio::test]

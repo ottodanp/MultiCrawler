@@ -1137,7 +1137,8 @@ async fn exclusion_racing_artifact_publish_discards_late_result_without_storage_
                 }
             })
         });
-    multicrawler_crawler::outputs::publish::set_test_after_pending_artifact_hook(Some(hook));
+    let _hook_guard =
+        multicrawler_crawler::outputs::publish::install_test_after_pending_artifact_hook(hook);
     let mut spec = spec_for(&root);
     spec.mirror_site = true;
     let temp = TempDir::new("stage3-output-artifact-race");
@@ -1153,7 +1154,6 @@ async fn exclusion_racing_artifact_publish_discards_late_result_without_storage_
     assert!(excluded.excluded_at.is_some());
     proceed.notify_one();
     let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
-    multicrawler_crawler::outputs::publish::set_test_after_pending_artifact_hook(None);
     assert_eq!(snapshot.state, RunState::Completed);
     assert!(snapshot.pause_reason.is_none());
     let expected_path = run_dir

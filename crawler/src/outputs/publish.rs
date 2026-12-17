@@ -35,6 +35,26 @@ pub fn set_test_after_pending_artifact_hook(hook: Option<AfterPendingArtifactHoo
     }
 }
 
+/// RAII guard that clears the pending-artifact hook on drop, including panics.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct AfterPendingArtifactHookGuard;
+
+impl Drop for AfterPendingArtifactHookGuard {
+    fn drop(&mut self) {
+        set_test_after_pending_artifact_hook(None);
+    }
+}
+
+/// Install the pending-artifact hook and return a guard that resets it on drop.
+#[doc(hidden)]
+pub fn install_test_after_pending_artifact_hook(
+    hook: AfterPendingArtifactHook,
+) -> AfterPendingArtifactHookGuard {
+    set_test_after_pending_artifact_hook(Some(hook));
+    AfterPendingArtifactHookGuard
+}
+
 fn test_after_pending_artifact_hook() -> Option<AfterPendingArtifactHook> {
     AFTER_PENDING_ARTIFACT_HOOK
         .get()

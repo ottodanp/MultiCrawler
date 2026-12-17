@@ -9,6 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -139,13 +140,61 @@ pub enum InterceptDecision {
     },
 }
 
+/// Per-request pacing plan returned by a policy's quick decision.
+#[derive(Debug, Clone)]
+pub struct RequestPacingPlan {
+    /// Request URL being paced.
+    pub url: Url,
+    /// Normalized host used for cancellation and exclusion checks.
+    pub host: String,
+    /// Origin key used for the per-origin pacing clock.
+    pub origin: String,
+    /// Required spacing before this request may start.
+    pub delay: Duration,
+    /// Whether this request is a document navigation.
+    pub is_navigation: bool,
+    /// Whether this navigation is a redirect target.
+    pub is_redirect: bool,
+}
+
+/// Result of the bounded, non-pacing portion of browser request policy.
+#[derive(Debug, Clone)]
+pub enum RequestPolicyDecision {
+    /// Final interception decision; no pacing wait is required.
+    Decided(InterceptDecision),
+    /// Request is allowed subject to the supplied per-origin pacing plan.
+    Pace(RequestPacingPlan),
+}
+
 /// Policy callback used by browser gateways for request interception.
 pub trait BrowserRequestPolicy: Send + Sync {
-    /// Decide whether one request may leave the machine, pacing allowed requests.
+    /// Decide whether one request may leave the machine, including any pacing
+    /// wait. Simple gateways may use this single-call path.
     fn decide<'a>(&'a self, request: BrowserRequest) -> BoxFuture<'a, InterceptDecision>;
 
-    /// Cumulative milliseconds spent waiting on pacing/gates; the settle
-    /// deadline extends by this amount.
+    /// Perform only bounded interception, scope, pattern, and robots work.
+    ///
+    /// Returning [`RequestPolicyDecision::Pace`] lets the gateway await pacing
+    /// outside its non-pacing render budget.
+    fn quick_decision<'a>(
+        &'a self,
+        request: BrowserRequest,
+    ) -> BoxFuture<'a, RequestPolicyDecision> {
+        Box::pin(async move { RequestPolicyDecision::Decided(self.decide(request).await) })
+    }
+
+    /// Await the per-origin pacing plan from [`Self::quick_decision`], honoring
+    /// cancellation and host exclusion. Configured request delay/Crawl-delay
+    /// bounds the wait.
+    fn await_pacing<'a>(&'a self, plan: RequestPacingPlan) -> BoxFuture<'a, InterceptDecision> {
+        Box::pin(async move {
+            let _ = plan;
+            InterceptDecision::Allow
+        })
+    }
+
+    /// Cumulative milliseconds spent waiting on actual pacing; the render
+    /// settle deadline pauses/extends by this amount.
     fn settle_extension_ms(&self) -> u64 {
         0
     }
@@ -230,24 +279,11 @@ pub trait BrowserGateway: Send + Sync {
     }
 }
 
-/// Hard settle cap in milliseconds (KTD7 8-12 second window).
+/// Hard non-pacing settle cap in milliseconds (KTD7 8-12 second window).
+/// Pacing waits pause/remove time from this cap rather than consuming it.
 pub const SETTLE_HARD_CAP_MS: u64 = 10_000;
 /// Quiet window in milliseconds after DOMContentLoaded and last DOM change.
 pub const SETTLE_QUIET_WINDOW_MS: u64 = 500;
-/// Maximum cumulative pacing-wait extension credited to one render.
-pub const MAX_RENDER_SETTLE_EXTENSION_MS: u64 = 30_000;
-/// Maximum total wall-clock budget for one render, including bounded pacing waits.
-pub const MAX_RENDER_TOTAL_MS: u64 = SETTLE_HARD_CAP_MS + MAX_RENDER_SETTLE_EXTENSION_MS;
-
-/// Clamp reported pacing-wait milliseconds to the per-render extension budget.
-#[must_use]
-pub const fn bounded_settle_extension_ms(reported_ms: u64) -> u64 {
-    if reported_ms > MAX_RENDER_SETTLE_EXTENSION_MS {
-        MAX_RENDER_SETTLE_EXTENSION_MS
-    } else {
-        reported_ms
-    }
-}
 
 /// Detect an installed browser in preference order Chrome, Edge, Chromium.
 #[must_use]
@@ -529,10 +565,7 @@ pub(crate) fn test_launch_args() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_RENDER_SETTLE_EXTENSION_MS, MAX_RENDER_TOTAL_MS, SETTLE_HARD_CAP_MS,
-        bounded_settle_extension_ms, browser_site_key, profile_directory_under,
-    };
+    use super::{browser_site_key, profile_directory_under};
     use std::path::Path;
 
     #[test]
@@ -552,19 +585,6 @@ mod tests {
                 .join("MultiCrawler")
                 .join("browser-profiles")
                 .join(&key)
-        );
-    }
-
-    #[test]
-    fn render_budgets_are_bounded() {
-        assert_eq!(
-            MAX_RENDER_TOTAL_MS,
-            SETTLE_HARD_CAP_MS + MAX_RENDER_SETTLE_EXTENSION_MS
-        );
-        assert_eq!(bounded_settle_extension_ms(0), 0);
-        assert_eq!(
-            bounded_settle_extension_ms(MAX_RENDER_SETTLE_EXTENSION_MS + 1),
-            MAX_RENDER_SETTLE_EXTENSION_MS
         );
     }
 }

@@ -1269,6 +1269,51 @@ async fn cancelling_during_render_robots_wait_is_prompt() {
 }
 
 #[tokio::test]
+async fn cancelling_during_render_pacing_wait_is_prompt() {
+    let fixture = FixtureServer::start().await;
+    let host = "render-cancel-pacing.test";
+    let root = base_url(&fixture, host, "/page");
+    let asset = base_url(&fixture, host, "/pace.png");
+    let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+    gateway.set_page(
+        &root,
+        FakePage::dom("<html><body>cancel pacing</body></html>").with_subresources(vec![
+            FakeSubresource::new(&asset, BrowserResourceType::Image, false),
+        ]),
+    );
+    register_fake(host, &gateway);
+    let mut spec = spec_for(&root, JsMode::Always);
+    spec.request_delay_ms = 5_000;
+    let temp = TempDir::new("stage3-render-cancel-pacing");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while gateway.render_calls().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(gateway.render_calls().len(), 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        gateway.performed_subresources().is_empty(),
+        "subresource should still be waiting on per-origin pacing"
+    );
+    let started = Instant::now();
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), handle.cancel())
+        .await
+        .expect("cancel should abort pacing wait promptly")
+        .expect("cancel result");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "cancel took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    assert_eq!(snapshot.progress.done, 0);
+    assert_eq!(fixture.request_count("/pace.png"), 0);
+    assert!(gateway.performed_subresources().is_empty());
+}
+
+#[tokio::test]
 async fn always_cancellation_during_render_does_not_commit_partial_page() {
     let fixture = FixtureServer::start().await;
     let host = "render-cancel-always.test";
@@ -1391,6 +1436,34 @@ fn profile_preferences_disable_password_storage_and_autofill() {
     assert_eq!(value["autofill"]["profile_enabled"], false);
     multicrawler_crawler::browser::chromium::prepare_profile_preferences(&profile)
         .expect("idempotent preferences");
+    assert!(
+        fs::read_dir(profile.join("Default"))
+            .expect("default dir")
+            .flatten()
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".Preferences.tmp-")),
+        "no temporary preference file should remain"
+    );
+}
+
+#[test]
+fn profile_preferences_corrupt_file_is_reset_atomically() {
+    let temp = TempDir::new("profile-prefs-corrupt");
+    let profile = temp.path.join("profile");
+    fs::create_dir_all(profile.join("Default")).expect("default dir");
+    fs::write(profile.join("Default/Preferences"), b"{not valid json").expect("seed corrupt prefs");
+    multicrawler_crawler::browser::chromium::prepare_profile_preferences(&profile)
+        .expect("corrupt preferences should reset safely");
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.join("Default/Preferences")).expect("read prefs"))
+            .expect("resanitized preferences json");
+    assert_eq!(value["credentials_enable_service"], false);
+    assert_eq!(value["credentials_enable_autofill"], false);
+    assert_eq!(value["profile"]["password_manager_enabled"], false);
+    assert_eq!(value["autofill"]["enabled"], false);
+    assert_eq!(value["autofill"]["profile_enabled"], false);
 }
 
 #[tokio::test]

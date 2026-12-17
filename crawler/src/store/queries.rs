@@ -1109,7 +1109,11 @@ pub fn commit_page_result(
                  ) VALUES (?1, ?2, ?2, ?3, 'page', ?4, 'done', ?5, ?6, ?7, ?2,
                            NULL, NULL, 0, ?8, ?8, ?8)
                  ON CONFLICT(url_key) DO UPDATE SET
+                    kind = 'page',
+                    skip_reason = NULL,
+                    excluded_at = NULL,
                     host = excluded.host,
+                    depth = excluded.depth,
                     state = 'done',
                     lease_token = NULL,
                     lease_expires_at = NULL,

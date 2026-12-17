@@ -1638,6 +1638,11 @@ impl<'a> RunContext<'a> {
             }
             CommitOutcome::ExcludedHost => {
                 self.abandon_staged(&staged_for_cleanup).await?;
+                if !(self.control.is_host_excluded(&claim.host)
+                    || self.store.is_host_excluded(&claim.host)?)
+                {
+                    self.release_claim(claim).await?;
+                }
                 emit_log(
                     self.store,
                     self.emitter,
@@ -3452,4 +3457,159 @@ fn jitter_seed(attempt_finished: &str, url_key: &str, attempt: u32) -> u64 {
         seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
     }
     seed ^ u64::from(attempt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::queries::{PendingArtifact, PendingArtifactOutcome};
+
+    struct TestRunDir(PathBuf);
+
+    impl Drop for TestRunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn excluded_cross_host_commit_releases_still_active_claim() {
+        let run_dir =
+            std::env::temp_dir().join(format!("mc-run-commit-excluded-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let _cleanup = TestRunDir(run_dir.clone());
+        let spec = CrawlRunSpec {
+            run_id: Some("01900000-0000-7000-8000-000000000201".to_owned()),
+            root_url: "http://example.test/".to_owned(),
+            js_mode: JsMode::Never,
+            ..CrawlRunSpec::default()
+        };
+        let store = Store::open_in_run_dir(&run_dir).expect("store");
+        store
+            .initialize_run(NewRun {
+                run_id: spec.run_id.clone().expect("run id"),
+                site_id: spec.site_id.clone(),
+                batch_id: spec.batch_id.clone(),
+                original_root_url: spec.root_url.clone(),
+                config: spec.snapshot().expect("snapshot"),
+                created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+            })
+            .await
+            .expect("initialize run");
+        let claim = store
+            .claim_next_url(
+                "lease-token",
+                "2026-12-16T00:00:01.000Z",
+                "2026-12-16T00:05:01.000Z",
+            )
+            .await
+            .expect("claim root")
+            .expect("root queued");
+        let relative_path = "mirror/blog.example.test~p80/landing.html";
+        let temp_path = "mirror/blog.example.test~p80/.tmp-artifact";
+        assert_eq!(
+            store
+                .begin_pending_artifact(PendingArtifact {
+                    artifact_id: "pending-artifact".to_owned(),
+                    url_key: claim.url_key.clone(),
+                    lease_token: claim.lease_token.clone(),
+                    host: "blog.example.test".to_owned(),
+                    kind: "mirror".to_owned(),
+                    relative_path: relative_path.to_owned(),
+                    temp_path: Some(temp_path.to_owned()),
+                    sha256: "abc".to_owned(),
+                    size_bytes: 3,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    created_at: "2026-12-16T00:00:01.000Z".to_owned(),
+                })
+                .await
+                .expect("begin pending"),
+            PendingArtifactOutcome::Inserted
+        );
+        let excluded = store
+            .exclude_host(
+                "blog.example.test",
+                "example.test",
+                "2026-12-16T00:00:02.000Z",
+            )
+            .await
+            .expect("exclude blog");
+        assert_eq!(excluded.pending_artifacts.len(), 1);
+
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let emitter = EventEmitter::new(spec.run_id.clone().expect("run id"), events_tx, 0);
+        let control = RunControl::new();
+        let scope_info =
+            crate::url_scope::resolve_scope_for_url(&Url::parse(&spec.root_url).expect("root url"))
+                .expect("scope");
+        let filters = FrontierPolicy::new(&spec).expect("filters");
+        let compiled_flags = CompiledPatternSets::compile(&spec.pattern_sets).expect("flags");
+        let fetcher = HttpSession::for_robots(&spec).expect("fetcher");
+        let gate = RequestGate::new(1);
+        let pacer = Arc::new(OriginPacer::new());
+        let mut browser = BrowserRuntime {
+            mode: JsMode::Never,
+            gateway: None,
+            version: None,
+            unavailable: false,
+            crashes: 0,
+            disabled: false,
+            disabled_warning_emitted: false,
+        };
+        let context = RunContext {
+            store: &store,
+            emitter: &emitter,
+            control: &control,
+            spec: &spec,
+            scope_info: &scope_info,
+            filters: &filters,
+            compiled_flags: &compiled_flags,
+            fetcher: &fetcher,
+            robots: None,
+            gate: &gate,
+            pacer,
+            browser: &mut browser,
+        };
+        let extras = CommitExtras {
+            staged_artifacts: vec![StagedArtifact {
+                artifact_id: "pending-artifact".to_owned(),
+                relative_path: relative_path.to_owned(),
+                temp_path: Some(temp_path.to_owned()),
+            }],
+            ..CommitExtras::default()
+        };
+        let outcome = context
+            .commit_response(
+                &claim,
+                UrlCompletion {
+                    http_status: Some(200),
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    body_size: Some(3),
+                    final_url: Some("http://blog.example.test/landing".to_owned()),
+                },
+                Vec::new(),
+                Vec::new(),
+                extras,
+                Some("rendered".to_owned()),
+            )
+            .await
+            .expect("commit response");
+        assert!(matches!(outcome, ProcessOutcome::Continue));
+        let query_key = claim.url_key.clone();
+        let row = store
+            .read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT state, lease_token FROM urls WHERE url_key = ?1",
+                        rusqlite::params![query_key],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .map_err(|error| CrawlError::Storage {
+                        path: None,
+                        message: error.to_string(),
+                    })
+            })
+            .expect("query claim row");
+        assert_eq!(row, ("queued".to_owned(), None));
+    }
 }

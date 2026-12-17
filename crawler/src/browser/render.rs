@@ -15,7 +15,10 @@ use crate::run::{EventEmitter, OriginPacer, RunControl, emit_log};
 use crate::store::Store;
 use crate::url_scope::{ScopeInfo, is_in_scope, scope_host_key};
 
-use super::{BlockReason, BoxFuture, BrowserRequest, BrowserRequestPolicy, InterceptDecision};
+use super::{
+    BlockReason, BoxFuture, BrowserRequest, BrowserRequestPolicy, InterceptDecision,
+    RequestPacingPlan, RequestPolicyDecision,
+};
 
 struct PolicyState {
     current_doc_url: Option<Url>,
@@ -84,64 +87,80 @@ impl<'a> RunRenderPolicy<'a> {
     }
 
     async fn decide_inner(&self, request: BrowserRequest) -> InterceptDecision {
+        match self.quick_decision_inner(request).await {
+            RequestPolicyDecision::Decided(decision) => decision,
+            RequestPolicyDecision::Pace(plan) => self.await_pacing_inner(plan).await,
+        }
+    }
+
+    async fn quick_decision_inner(&self, request: BrowserRequest) -> RequestPolicyDecision {
         if self.control.is_cancelled() {
-            return InterceptDecision::Block {
+            return RequestPolicyDecision::Decided(InterceptDecision::Block {
                 reason: BlockReason::RunStopped,
-            };
+            });
         }
         let url = request.url;
+        let is_navigation = request.is_navigation;
+        let is_redirect = request.is_redirect;
         if !matches!(url.scheme(), "http" | "https") {
-            return if matches!(url.scheme(), "data" | "blob" | "about") {
-                InterceptDecision::Allow
-            } else {
-                InterceptDecision::Block {
-                    reason: BlockReason::UnsupportedScheme,
-                }
-            };
+            return RequestPolicyDecision::Decided(
+                if matches!(url.scheme(), "data" | "blob" | "about") {
+                    InterceptDecision::Allow
+                } else {
+                    InterceptDecision::Block {
+                        reason: BlockReason::UnsupportedScheme,
+                    }
+                },
+            );
         }
         let host = url.host_str().map(scope_host_key).unwrap_or_default();
         if self.control.is_host_excluded(&host)
             || self.store.is_host_excluded(&host).unwrap_or(false)
         {
-            if request.is_navigation && request.is_redirect {
+            if is_navigation && is_redirect {
                 self.record_redirect(&url, &host);
             }
-            return self.block_and_log(&url, BlockReason::ExcludedHost).await;
+            return RequestPolicyDecision::Decided(
+                self.block_and_log(&url, BlockReason::ExcludedHost).await,
+            );
         }
         if !is_in_scope(self.scope_info, &url) {
-            if request.is_navigation && request.is_redirect {
+            if is_navigation && is_redirect {
                 self.record_redirect(&url, &host);
             }
-            return self.block_and_log(&url, BlockReason::OutOfScope).await;
+            return RequestPolicyDecision::Decided(
+                self.block_and_log(&url, BlockReason::OutOfScope).await,
+            );
         }
         let pattern_url = crate::url_scope::canonicalize_url(url.as_str())
             .map(|canonical| canonical.to_string())
             .unwrap_or_else(|_| url.to_string());
         if !self.filters.url_pattern_allows(&pattern_url) {
-            return self.block_and_log(&url, BlockReason::UrlPattern).await;
+            return RequestPolicyDecision::Decided(
+                self.block_and_log(&url, BlockReason::UrlPattern).await,
+            );
         }
         let mut delay = Duration::from_millis(self.request_delay_ms);
         if let Some(robots) = self.robots {
-            let started = Instant::now();
             let mut receiver = self.control.subscribe();
             let rules_future =
                 robots.rules_for_render_paced(&url, self.store, self.pacer, self.request_delay_ms);
             tokio::pin!(rules_future);
             let rules_result = loop {
                 if self.control.is_cancelled() {
-                    self.record_pacing_wait(started.elapsed());
-                    return InterceptDecision::Block {
+                    return RequestPolicyDecision::Decided(InterceptDecision::Block {
                         reason: BlockReason::RunStopped,
-                    };
+                    });
                 }
                 if self.control.is_host_excluded(&host)
                     || self.store.is_host_excluded(&host).unwrap_or(false)
                 {
-                    self.record_pacing_wait(started.elapsed());
-                    if request.is_navigation && request.is_redirect {
+                    if is_navigation && is_redirect {
                         self.record_redirect(&url, &host);
                     }
-                    return self.block_and_log(&url, BlockReason::ExcludedHost).await;
+                    return RequestPolicyDecision::Decided(
+                        self.block_and_log(&url, BlockReason::ExcludedHost).await,
+                    );
                 }
                 tokio::select! {
                     result = &mut rules_future => break result,
@@ -152,44 +171,69 @@ impl<'a> RunRenderPolicy<'a> {
                     }
                 }
             };
-            self.record_pacing_wait(started.elapsed());
             let rules = match rules_result {
                 Ok(rules) => rules,
                 Err(_) => {
-                    return self
-                        .block_and_log(&url, BlockReason::RobotsDisallowed)
-                        .await;
+                    return RequestPolicyDecision::Decided(
+                        self.block_and_log(&url, BlockReason::RobotsDisallowed)
+                            .await,
+                    );
                 }
             };
             if self.control.is_cancelled() {
-                return InterceptDecision::Block {
+                return RequestPolicyDecision::Decided(InterceptDecision::Block {
                     reason: BlockReason::RunStopped,
-                };
+                });
             }
             if !rules.is_allowed(&url) {
-                return self
-                    .block_and_log(&url, BlockReason::RobotsDisallowed)
-                    .await;
+                return RequestPolicyDecision::Decided(
+                    self.block_and_log(&url, BlockReason::RobotsDisallowed)
+                        .await,
+                );
             }
             if let Some(crawl_delay) = rules.crawl_delay() {
                 delay = delay.max(crawl_delay);
             }
         }
         if self.control.is_cancelled() {
+            return RequestPolicyDecision::Decided(InterceptDecision::Block {
+                reason: BlockReason::RunStopped,
+            });
+        }
+        if is_navigation && let Ok(mut state) = self.state.lock() {
+            state.current_doc_url = Some(url.clone());
+        }
+        let origin = origin_key(&url);
+        RequestPolicyDecision::Pace(RequestPacingPlan {
+            url,
+            host,
+            origin,
+            delay,
+            is_navigation,
+            is_redirect,
+        })
+    }
+
+    async fn await_pacing_inner(&self, plan: RequestPacingPlan) -> InterceptDecision {
+        if self.control.is_cancelled() {
             return InterceptDecision::Block {
                 reason: BlockReason::RunStopped,
             };
         }
-        if request.is_navigation
-            && let Ok(mut state) = self.state.lock()
+        if self.control.is_host_excluded(&plan.host)
+            || self.store.is_host_excluded(&plan.host).unwrap_or(false)
         {
-            state.current_doc_url = Some(url.clone());
+            if plan.is_navigation && plan.is_redirect {
+                self.record_redirect(&plan.url, &plan.host);
+            }
+            return self
+                .block_and_log(&plan.url, BlockReason::ExcludedHost)
+                .await;
         }
-        let origin = origin_key(&url);
-        let remaining = self.pacer.remaining(&origin, delay);
+        let remaining = self.pacer.remaining(&plan.origin, plan.delay);
         if !remaining.is_zero() {
             let wait_started = Instant::now();
-            let ready = self.wait_with_control(remaining, &host).await;
+            let ready = self.wait_with_control(remaining, &plan.host).await;
             self.record_pacing_wait(wait_started.elapsed());
             if !ready {
                 return InterceptDecision::Block {
@@ -202,15 +246,17 @@ impl<'a> RunRenderPolicy<'a> {
                 reason: BlockReason::RunStopped,
             };
         }
-        if self.control.is_host_excluded(&host)
-            || self.store.is_host_excluded(&host).unwrap_or(false)
+        if self.control.is_host_excluded(&plan.host)
+            || self.store.is_host_excluded(&plan.host).unwrap_or(false)
         {
-            if request.is_navigation && request.is_redirect {
-                self.record_redirect(&url, &host);
+            if plan.is_navigation && plan.is_redirect {
+                self.record_redirect(&plan.url, &plan.host);
             }
-            return self.block_and_log(&url, BlockReason::ExcludedHost).await;
+            return self
+                .block_and_log(&plan.url, BlockReason::ExcludedHost)
+                .await;
         }
-        self.pacer.mark(&origin);
+        self.pacer.mark(&plan.origin);
         InterceptDecision::Allow
     }
 
@@ -302,7 +348,18 @@ impl BrowserRequestPolicy for RunRenderPolicy<'_> {
         Box::pin(self.decide_inner(request))
     }
 
+    fn quick_decision<'a>(
+        &'a self,
+        request: BrowserRequest,
+    ) -> BoxFuture<'a, RequestPolicyDecision> {
+        Box::pin(self.quick_decision_inner(request))
+    }
+
+    fn await_pacing<'a>(&'a self, plan: RequestPacingPlan) -> BoxFuture<'a, InterceptDecision> {
+        Box::pin(self.await_pacing_inner(plan))
+    }
+
     fn settle_extension_ms(&self) -> u64 {
-        super::bounded_settle_extension_ms(self.pacing_wait_ms.load(Ordering::Relaxed))
+        self.pacing_wait_ms.load(Ordering::Relaxed)
     }
 }

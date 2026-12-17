@@ -23,11 +23,12 @@ use futures_util::StreamExt;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use url::Url;
+use uuid::Uuid;
 
 use super::{
-    BoxFuture, BrowserGateway, BrowserRenderError, BrowserRequest, BrowserResourceType,
-    InstalledBrowser, InterceptDecision, MAX_RENDER_TOTAL_MS, RenderOutcome, RenderRequest,
-    SETTLE_HARD_CAP_MS, SETTLE_QUIET_WINDOW_MS,
+    BoxFuture, BrowserGateway, BrowserRenderError, BrowserRequest, BrowserRequestPolicy,
+    BrowserResourceType, InstalledBrowser, InterceptDecision, RenderOutcome, RenderRequest,
+    RequestPolicyDecision, SETTLE_HARD_CAP_MS, SETTLE_QUIET_WINDOW_MS,
 };
 
 /// Seed/merge profile preferences that disable browser password storage and
@@ -44,23 +45,10 @@ pub fn prepare_profile_preferences(profile_dir: &Path) -> Result<(), String> {
     })?;
     let preferences_path = default_dir.join("Preferences");
     let mut root = match std::fs::read(&preferences_path) {
-        Ok(bytes) => {
-            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                format!(
-                    "existing profile Preferences is not valid JSON at {}: {error}",
-                    preferences_path.display()
-                )
-            })?;
-            match value {
-                Value::Object(map) => Value::Object(map),
-                _ => {
-                    return Err(format!(
-                        "existing profile Preferences is not a JSON object at {}",
-                        preferences_path.display()
-                    ));
-                }
-            }
-        }
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(_) | Err(_) => json!({}),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(error) => {
             return Err(format!(
@@ -99,18 +87,55 @@ pub fn prepare_profile_preferences(profile_dir: &Path) -> Result<(), String> {
     }
     let bytes = serde_json::to_vec_pretty(&root)
         .map_err(|error| format!("failed to serialize profile Preferences: {error}"))?;
-    std::fs::write(&preferences_path, bytes).map_err(|error| {
+    let temp_path = default_dir.join(format!(".Preferences.tmp-{}", Uuid::now_v7()));
+    std::fs::write(&temp_path, bytes).map_err(|error| {
         format!(
-            "failed to write profile Preferences at {}: {error}",
-            preferences_path.display()
+            "failed to write temporary profile Preferences at {}: {error}",
+            temp_path.display()
         )
-    })
+    })?;
+    if let Err(error) = std::fs::rename(&temp_path, &preferences_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to replace profile Preferences at {}: {error}",
+            preferences_path.display()
+        ));
+    }
+    Ok(())
 }
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(25);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_POLL_INTERVAL_MS: u64 = 100;
+
+/// Run the bounded interception/robots decision under the non-pacing settle
+/// budget, then await any per-origin pacing without that wall-clock budget.
+async fn decide_request_with_budget(
+    policy: &(dyn BrowserRequestPolicy + '_),
+    request: BrowserRequest,
+    non_pacing_budget: Duration,
+) -> Result<InterceptDecision, BrowserRenderError> {
+    if non_pacing_budget.is_zero() {
+        return Err(BrowserRenderError::Timeout(
+            "render non-pacing settle budget exceeded while waiting for request policy".to_owned(),
+        ));
+    }
+    let quick = match tokio::time::timeout(non_pacing_budget, policy.quick_decision(request)).await
+    {
+        Ok(decision) => decision,
+        Err(_) => {
+            return Err(BrowserRenderError::Timeout(
+                "render non-pacing settle budget exceeded while waiting for request policy"
+                    .to_owned(),
+            ));
+        }
+    };
+    match quick {
+        RequestPolicyDecision::Decided(decision) => Ok(decision),
+        RequestPolicyDecision::Pace(plan) => Ok(policy.await_pacing(plan).await),
+    }
+}
 
 struct BrowserSession {
     browser: Browser,
@@ -185,6 +210,9 @@ impl ChromiumGateway {
             .request_timeout(COMMAND_TIMEOUT)
             .arg("block-new-web-contents")
             .arg("disable-save-password-bubble")
+            // chromiumoxide's default args include `--disable-features=TranslateUI`;
+            // its ArgsBuilder merges duplicate keys, so these values append without
+            // dropping TranslateUI.
             .arg((
                 "disable-features",
                 "PasswordManagerOnboarding,AutofillServerCommunication",
@@ -323,7 +351,6 @@ impl ChromiumGateway {
         let started = Instant::now();
         let quiet_window = Duration::from_millis(SETTLE_QUIET_WINDOW_MS);
         let hard_cap = Duration::from_millis(SETTLE_HARD_CAP_MS);
-        let total_budget = Duration::from_millis(MAX_RENDER_TOTAL_MS);
         let mut saw_dom_ready = false;
         let mut last_length = 0_usize;
         let mut last_change: Option<Instant> = None;
@@ -370,26 +397,19 @@ impl ChromiumGateway {
                         method: event.request.method.clone(),
                         resource_type: map_resource_type(&event.resource_type),
                     };
-                    let remaining_budget = total_budget.saturating_sub(started.elapsed());
-                    if remaining_budget.is_zero() {
-                        terminal_error = Some(BrowserRenderError::Timeout(
-                            "render total budget exceeded while waiting for request policy"
-                                .to_owned(),
-                        ));
-                        break;
-                    }
-                    let decision = match tokio::time::timeout(
+                    let extension = Duration::from_millis(policy.settle_extension_ms());
+                    let non_pacing_elapsed = started.elapsed().saturating_sub(extension);
+                    let remaining_budget = hard_cap.saturating_sub(non_pacing_elapsed);
+                    let decision = match decide_request_with_budget(
+                        policy.as_ref(),
+                        browser_request,
                         remaining_budget,
-                        policy.decide(browser_request),
                     )
                     .await
                     {
                         Ok(decision) => decision,
-                        Err(_) => {
-                            terminal_error = Some(BrowserRenderError::Timeout(
-                                "render total budget exceeded while pacing a browser request"
-                                    .to_owned(),
-                            ));
+                        Err(error) => {
+                            terminal_error = Some(error);
                             break;
                         }
                     };
@@ -480,7 +500,7 @@ impl ChromiumGateway {
                     }
                     let extension = Duration::from_millis(policy.settle_extension_ms());
                     let effective_elapsed = started.elapsed().saturating_sub(extension);
-                    if effective_elapsed >= hard_cap || started.elapsed() >= total_budget {
+                    if effective_elapsed >= hard_cap {
                         break;
                     }
                 }
@@ -635,5 +655,106 @@ async fn command<T, E: std::fmt::Display>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(BrowserRenderError::Failed(format!("{label}: {error}"))),
         Err(_) => Err(BrowserRenderError::Timeout(format!("{label} timed out"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use url::Url;
+
+    use super::{BrowserRenderError, decide_request_with_budget};
+    use crate::browser::{
+        BoxFuture, BrowserRequest, BrowserRequestPolicy, BrowserResourceType, InterceptDecision,
+        RequestPacingPlan, RequestPolicyDecision,
+    };
+
+    struct BudgetProbePolicy {
+        quick_wait: Duration,
+        pacing_wait: Option<Duration>,
+    }
+
+    impl BrowserRequestPolicy for BudgetProbePolicy {
+        fn decide<'a>(&'a self, _request: BrowserRequest) -> BoxFuture<'a, InterceptDecision> {
+            Box::pin(async { InterceptDecision::Allow })
+        }
+
+        fn quick_decision<'a>(
+            &'a self,
+            request: BrowserRequest,
+        ) -> BoxFuture<'a, RequestPolicyDecision> {
+            let quick_wait = self.quick_wait;
+            let pacing_wait = self.pacing_wait;
+            Box::pin(async move {
+                if !quick_wait.is_zero() {
+                    tokio::time::sleep(quick_wait).await;
+                }
+                match pacing_wait {
+                    Some(delay) => RequestPolicyDecision::Pace(RequestPacingPlan {
+                        url: request.url,
+                        host: "example.test".to_owned(),
+                        origin: "http://example.test".to_owned(),
+                        delay,
+                        is_navigation: false,
+                        is_redirect: false,
+                    }),
+                    None => RequestPolicyDecision::Decided(InterceptDecision::Allow),
+                }
+            })
+        }
+
+        fn await_pacing<'a>(&'a self, plan: RequestPacingPlan) -> BoxFuture<'a, InterceptDecision> {
+            Box::pin(async move {
+                tokio::time::sleep(plan.delay).await;
+                InterceptDecision::Allow
+            })
+        }
+    }
+
+    fn request() -> BrowserRequest {
+        BrowserRequest {
+            url: Url::parse("http://example.test/asset.png").expect("url"),
+            is_navigation: false,
+            is_redirect: false,
+            method: "GET".to_owned(),
+            resource_type: BrowserResourceType::Image,
+        }
+    }
+
+    #[tokio::test]
+    async fn pacing_wait_longer_than_non_pacing_budget_still_completes() {
+        let policy = BudgetProbePolicy {
+            quick_wait: Duration::ZERO,
+            pacing_wait: Some(Duration::from_millis(180)),
+        };
+        let started = Instant::now();
+        let decision = decide_request_with_budget(&policy, request(), Duration::from_millis(40))
+            .await
+            .expect("pacing wait must not be killed by non-pacing budget");
+        assert_eq!(decision, InterceptDecision::Allow);
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "pacing wait must be honored in full, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_policy_decision_remains_bounded_by_non_pacing_budget() {
+        let policy = BudgetProbePolicy {
+            quick_wait: Duration::from_millis(500),
+            pacing_wait: None,
+        };
+        let started = Instant::now();
+        let error = decide_request_with_budget(&policy, request(), Duration::from_millis(30))
+            .await
+            .expect_err("quick policy decision should time out");
+        assert!(matches!(error, BrowserRenderError::Timeout(_)));
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "quick decision timeout should be prompt, elapsed {:?}",
+            started.elapsed()
+        );
     }
 }
