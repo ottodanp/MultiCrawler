@@ -32,6 +32,7 @@ import { SettingsView } from "@/features/settings/SettingsView";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import { SiteList } from "@/features/sites/SiteList";
 import { ActiveRunsView } from "@/features/runs/ActiveRunsView";
+import { ChartFullscreenPage } from "@/features/runs/ChartFullscreenPage";
 import { RunDetail } from "@/features/runs/RunDetail";
 import { VerificationAlert } from "@/features/verification/VerificationAlert";
 import {
@@ -151,8 +152,16 @@ function RouteView({
           navigate={navigate}
         />
       );
+    case "chart-fullscreen":
+      return (
+        <ChartFullscreenPage
+          key={route.runId}
+          runId={route.runId}
+          navigate={navigate}
+        />
+      );
     case "history":
-      return <HistoryView />;
+      return <HistoryView navigate={navigate} />;
     case "patterns":
       return <PatternSetList />;
     case "settings":
@@ -190,9 +199,20 @@ export function AppShell() {
     }
   }, [refreshRuns, routeHash]);
 
+  const isChartFullscreen = route.view === "chart-fullscreen";
+
   return (
     <VerificationUiProvider openQueue={() => setVerificationOpen(true)}>
-      <SidebarProvider persist="multicrawler-shell" defaultWidth={240}>
+      {isChartFullscreen ? (
+        <ErrorBoundary resetKey={routeHash}>
+          <ChartFullscreenPage
+            key={route.runId}
+            runId={route.runId}
+            navigate={navigate}
+          />
+        </ErrorBoundary>
+      ) : (
+        <SidebarProvider persist="multicrawler-shell" defaultWidth={240}>
         <NarrowRailSync />
         <Row fillWidth height="100dvh" padding="8" gap="8" className="mc-shell">
           <Sidebar aria-label="Primary navigation" expandOnHover>
@@ -338,7 +358,8 @@ export function AppShell() {
             </Column>
           </Column>
         </Row>
-      </SidebarProvider>
+        </SidebarProvider>
+      )}
       <VerificationDialog
         open={verificationOpen}
         onClose={() => setVerificationOpen(false)}

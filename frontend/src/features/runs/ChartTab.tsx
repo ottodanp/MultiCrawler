@@ -29,8 +29,10 @@ import type {
   LinkRow,
   SubdomainList,
 } from "@/lib/ipc/types";
+import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { describeError, useAppStore } from "@/lib/store/app-store";
 import { isTerminalRunState } from "@/lib/store/event-reducer";
+import { ChartRunChooser } from "./ChartRunChooser";
 import { GraphCanvas, type ChartFocusRequest } from "./GraphCanvas";
 import {
   buildChartGraph,
@@ -193,13 +195,31 @@ const urlStyle: CSSProperties = {
   wordBreak: "break-word",
 };
 
-export interface ChartTabProps {
-  runId: string;
+function defaultNavigate(route: Route) {
+  if (typeof window !== "undefined") {
+    const hash = routeToHash(route);
+    if (window.location.hash !== hash) {
+      window.location.hash = hash;
+    }
+  }
 }
 
-export function ChartTab({ runId }: ChartTabProps) {
+export interface ChartTabProps {
+  runId: string;
+  navigate?: (route: Route) => void;
+  fullscreen?: boolean;
+  showRunChooser?: boolean;
+}
+
+export function ChartTab({
+  runId,
+  navigate,
+  fullscreen = false,
+  showRunChooser = true,
+}: ChartTabProps) {
   const api = useMultiCrawlerApi();
   const { state } = useAppStore();
+  const go = navigate ?? defaultNavigate;
   const [includeExternal, setIncludeExternal] = useState(false);
   const [refetchToken, setRefetchToken] = useState(0);
   const [subdomains, setSubdomains] = useState<SubdomainList | null>(null);
@@ -424,7 +444,13 @@ export function ChartTab({ runId }: ChartTabProps) {
   }`;
 
   return (
-    <Column fillWidth gap="16">
+    <Column
+      className={
+        fullscreen ? "mc-chart-tab mc-chart-tab-fullscreen" : "mc-chart-tab"
+      }
+      fillWidth
+      gap="16"
+    >
       <Row
         fillWidth
         gap="12"
@@ -442,12 +468,29 @@ export function ChartTab({ runId }: ChartTabProps) {
             links only by default.
           </Text>
         </Column>
-        <Row gap="8" vertical="center" wrap>
+        <Row gap="8" vertical="end" wrap>
+          {showRunChooser ? (
+            <ChartRunChooser
+              runId={runId}
+              fullscreen={fullscreen}
+              navigate={go}
+            />
+          ) : null}
           <ToggleButton
             label="Include external links"
             selected={includeExternal}
             onClick={() => setIncludeExternal((current) => !current)}
           />
+          {!fullscreen ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="s"
+              label="Full screen"
+              aria-label="Full screen"
+              onClick={() => go({ view: "chart-fullscreen", runId })}
+            />
+          ) : null}
         </Row>
       </Row>
 

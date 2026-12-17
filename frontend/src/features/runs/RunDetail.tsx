@@ -339,7 +339,7 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
             <LinksTab runId={runId} />
           </TabPanel>
           <TabPanel value="chart">
-            <ChartTab runId={runId} />
+            <ChartTab runId={runId} navigate={navigate} />
           </TabPanel>
           <TabPanel value="findings">
             <FindingsTab runId={runId} />

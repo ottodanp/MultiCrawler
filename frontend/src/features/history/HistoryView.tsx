@@ -21,7 +21,21 @@ import type {
   RunState,
   RunSummary,
 } from "@/lib/ipc/types";
+import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { describeError, useAppStore } from "@/lib/store/app-store";
+
+function defaultNavigate(route: Route) {
+  if (typeof window !== "undefined") {
+    const hash = routeToHash(route);
+    if (window.location.hash !== hash) {
+      window.location.hash = hash;
+    }
+  }
+}
+
+export interface HistoryViewProps {
+  navigate?: (route: Route) => void;
+}
 
 const HISTORY_STATES: readonly RunState[] = [
   "queued",
@@ -62,10 +76,11 @@ const tdStyle: CSSProperties = {
   verticalAlign: "top",
 };
 
-export function HistoryView() {
+export function HistoryView({ navigate }: HistoryViewProps = {}) {
   const api = useMultiCrawlerApi();
   const { state } = useAppStore();
   const { addToast } = useToast();
+  const go = navigate ?? defaultNavigate;
   const [stateFilter, setStateFilter] = useState<RunState | "">("");
   const [hostInput, setHostInput] = useState("");
   const [hostFilter, setHostFilter] = useState("");
@@ -401,6 +416,20 @@ export function HistoryView() {
                           onClick={() => {
                             void openFolder(run.run_id);
                           }}
+                        />
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="s"
+                          label="View chart"
+                          aria-label="View chart"
+                          onClick={() =>
+                            go({
+                              view: "run",
+                              runId: run.run_id,
+                              tab: "chart",
+                            })
+                          }
                         />
                       </Column>
                     </td>
