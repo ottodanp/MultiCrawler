@@ -2411,7 +2411,9 @@ dependencies = [
 name = "multicrawler-client"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "multicrawler-crawler",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
@@ -2419,6 +2421,8 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
