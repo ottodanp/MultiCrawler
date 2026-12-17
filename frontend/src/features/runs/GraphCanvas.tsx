@@ -22,7 +22,7 @@ import {
 } from "./chart-layout";
 
 const MIN_SCALE = 0.06;
-const MAX_SCALE = 4;
+const MAX_SCALE = 32;
 const REDUCED_MOTION_ITERATIONS = 60;
 const FIT_PADDING = 48;
 const EDGE_HIT_RADIUS = 6;

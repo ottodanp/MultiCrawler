@@ -980,4 +980,40 @@ describe("ChartTab", () => {
     fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
     expect(screen.getByRole("img", { name: /Page link graph/ })).toBe(canvas);
   });
+
+  it("allows zooming in beyond the previous 4x limit", async () => {
+    const api = new MockApi();
+    renderChart(api);
+    await screen.findByRole("table", { name: "Chart pages" });
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    const canvas = screen.getByRole("img", { name: /Page link graph/ });
+
+    // Start from the minimum zoom, then confirm zoom-in keeps moving past 4x.
+    canvasContext.arc.mockClear();
+    fireEvent.wheel(canvas, { deltaY: 10000 });
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+
+    const zoomIn = screen.getByRole("button", { name: "Zoom in" });
+    canvasContext.arc.mockClear();
+    for (let index = 0; index < 20; index += 1) {
+      fireEvent.click(zoomIn);
+    }
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    const zoomedAtOldLimit = uniqueDrawnArcs();
+
+    canvasContext.arc.mockClear();
+    for (let index = 0; index < 5; index += 1) {
+      fireEvent.click(zoomIn);
+    }
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    expect(uniqueDrawnArcs()).not.toEqual(zoomedAtOldLimit);
+  });
 });
