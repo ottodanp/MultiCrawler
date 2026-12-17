@@ -278,6 +278,15 @@ pub struct RunProgress {
     pub pages_per_second: Option<f64>,
     /// Number of active subdomains.
     pub active_hosts: u64,
+    /// Live outbound crawler HTTP attempts plus active browser render slots.
+    #[serde(default)]
+    pub in_flight_requests: u64,
+    /// Cumulative decoded HTTP response body bytes received by crawler fetches.
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    /// Cumulative approximate HTTP request bytes sent by crawler fetches.
+    #[serde(default)]
+    pub uploaded_bytes: u64,
 }
 
 /// Point-in-time run snapshot returned by control and query methods.

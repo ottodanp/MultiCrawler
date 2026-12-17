@@ -503,6 +503,9 @@ fn run_event_variants_serialize_with_contract_field_names() {
         excluded: 5,
         pages_per_second: Some(1.5),
         active_hosts: 2,
+        in_flight_requests: 7,
+        downloaded_bytes: 4096,
+        uploaded_bytes: 1024,
     };
     let run_id = "01900000-0000-7000-8000-000000000010".to_owned();
 
@@ -541,6 +544,19 @@ fn run_event_variants_serialize_with_contract_field_names() {
     assert_eq!(progress_event["progress"]["excluded"], 5);
     assert_eq!(progress_event["progress"]["pages_per_second"], 1.5);
     assert_eq!(progress_event["progress"]["active_hosts"], 2);
+    assert_eq!(progress_event["progress"]["in_flight_requests"], 7);
+    assert_eq!(progress_event["progress"]["downloaded_bytes"], 4096);
+    assert_eq!(progress_event["progress"]["uploaded_bytes"], 1024);
+    let mut legacy_progress = progress_event["progress"].clone();
+    let object = legacy_progress.as_object_mut().expect("progress object");
+    object.remove("in_flight_requests");
+    object.remove("downloaded_bytes");
+    object.remove("uploaded_bytes");
+    let parsed_legacy: RunProgress =
+        serde_json::from_value(legacy_progress).expect("legacy progress without telemetry");
+    assert_eq!(parsed_legacy.in_flight_requests, 0);
+    assert_eq!(parsed_legacy.downloaded_bytes, 0);
+    assert_eq!(parsed_legacy.uploaded_bytes, 0);
 
     let log_event = serde_json::to_value(RunEvent::RunLog {
         run_id: run_id.clone(),
