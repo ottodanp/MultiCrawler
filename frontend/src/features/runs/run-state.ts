@@ -1,4 +1,5 @@
 import type { RunState, RunSummary, Scope } from "@/lib/ipc/types";
+import { ACTIVE_RUN_STATE_LABELS } from "@/lib/store/active-runs";
 
 export function scopeLabel(scope: Scope): string {
   switch (scope) {
@@ -16,11 +17,14 @@ export const RUN_STATE_META: Record<
     tone: "neutral" | "info" | "warning" | "success" | "danger";
   }
 > = {
-  queued: { label: "Queued", tone: "neutral" },
-  running: { label: "Running", tone: "info" },
-  awaiting_verification: { label: "Awaiting verification", tone: "warning" },
-  paused: { label: "Paused", tone: "warning" },
-  interrupted: { label: "Interrupted", tone: "warning" },
+  queued: { label: ACTIVE_RUN_STATE_LABELS.queued, tone: "neutral" },
+  running: { label: ACTIVE_RUN_STATE_LABELS.running, tone: "info" },
+  awaiting_verification: {
+    label: ACTIVE_RUN_STATE_LABELS.awaiting_verification,
+    tone: "warning",
+  },
+  paused: { label: ACTIVE_RUN_STATE_LABELS.paused, tone: "warning" },
+  interrupted: { label: ACTIVE_RUN_STATE_LABELS.interrupted, tone: "warning" },
   cancelled: { label: "Cancelled", tone: "neutral" },
   completed: { label: "Completed", tone: "success" },
   completed_with_errors: { label: "Completed with errors", tone: "warning" },

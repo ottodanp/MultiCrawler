@@ -775,6 +775,7 @@ describe("Active runs", () => {
       type: "active_runs_loaded",
       requestId: 1,
       runs: [run],
+      complete: false,
     });
     expect(
       state.runs.find((candidate) => candidate.run_id === run.run_id)?.progress
@@ -794,6 +795,7 @@ describe("Active runs", () => {
           { done: 12 },
         ),
       ],
+      complete: true,
     });
     expect(
       state.runs.find((candidate) => candidate.run_id === run.run_id)?.progress
@@ -808,6 +810,7 @@ describe("Active runs", () => {
           { done: 99 },
         ),
       ],
+      complete: true,
     });
     expect(
       state.runs.find((candidate) => candidate.run_id === run.run_id)?.progress
@@ -828,9 +831,348 @@ describe("Active runs", () => {
       type: "active_runs_loaded",
       requestId: 3,
       runs: [newRun],
+      complete: false,
     });
     expect(
       state.runs.some((candidate) => candidate.run_id === "run-seeded-by-query"),
     ).toBe(true);
+  });
+
+  it("removes stale active rows absent from a complete active-state query", async () => {
+    const api = new MockApi();
+    const stale = makeRun({
+      run_id: "run-stale-ghost",
+      site_name: "Stale Ghost Site",
+      state: "running",
+      batch_id: "batch-stale",
+    });
+    const listSpy = vi
+      .spyOn(api, "listRuns")
+      .mockImplementation(async (query?: ListRunsQuery): Promise<RunPage> => {
+        if (!query?.state) {
+          return { items: [stale], next_cursor: null };
+        }
+        return { items: [], next_cursor: null };
+      });
+    renderView(api);
+
+    expect(
+      await screen.findByRole("heading", { level: 3, name: "No active runs" }),
+    ).toBeTruthy();
+    expect(screen.queryByText("Stale Ghost Site")).toBeNull();
+    expect(summaryValue("Total active")).toBe("0");
+    expect(
+      listSpy.mock.calls.filter(([query]) => query?.state !== undefined),
+    ).toHaveLength(5);
+  });
+
+  it("keeps stale active rows when a per-state query fails on a partial snapshot", async () => {
+    const api = new MockApi();
+    const stale = makeRun({
+      run_id: "run-stale-partial",
+      site_name: "Stale Partial Site",
+      state: "running",
+      batch_id: "batch-stale-partial",
+    });
+    vi.spyOn(api, "listRuns").mockImplementation(
+      async (query?: ListRunsQuery): Promise<RunPage> => {
+        if (!query?.state) {
+          return { items: [stale], next_cursor: null };
+        }
+        if (query.state === "running") {
+          throw {
+            code: "backend_error",
+            message: "running unavailable",
+            field: null,
+          };
+        }
+        return { items: [], next_cursor: null };
+      },
+    );
+    renderView(api);
+
+    expect(await screen.findByText("Could not load active runs")).toBeTruthy();
+    expect(screen.getByText(/Running: running unavailable/)).toBeTruthy();
+    const table = await screen.findByRole("table", { name: "Active runs" });
+    expect(within(table).getByText("Stale Partial Site")).toBeTruthy();
+    expect(summaryValue("Total active")).toBe("1");
+  });
+
+  it("reconciles stale active cache entries only on complete snapshots and respects newer epochs", () => {
+    const stale = makeRun({
+      run_id: "run-reconcile-stale",
+      site_name: "Reconcile Stale Site",
+      state: "running",
+    });
+    const concurrent = makeRun({
+      run_id: "run-reconcile-concurrent",
+      site_name: "Reconcile Concurrent Site",
+      state: "running",
+    });
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "run_snapshot_loaded",
+      run: stale,
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: concurrent,
+    });
+
+    state = appStoreReducer(state, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [],
+      complete: false,
+      errors: ["Running: failed"],
+    });
+    expect(state.runs.map((run) => run.run_id)).toEqual(
+      expect.arrayContaining(["run-reconcile-stale", "run-reconcile-concurrent"]),
+    );
+    expect(state.activeRunsError).toBe("Running: failed");
+    expect(state.activeRunsQuerying).toBe(false);
+
+    state = appStoreReducer(state, {
+      type: "active_runs_query_started",
+      requestId: 2,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_progress",
+        run_id: "run-reconcile-concurrent",
+        seq: 10,
+        state: "running",
+        queued: 0,
+        in_flight: 1,
+        done: 5,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: 1,
+        active_hosts: 1,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 2,
+      runs: [],
+      complete: true,
+    });
+    expect(state.runs.some((run) => run.run_id === "run-reconcile-stale")).toBe(
+      false,
+    );
+    expect(
+      state.runs.some((run) => run.run_id === "run-reconcile-concurrent"),
+    ).toBe(true);
+    expect(state.activeRunsError).toBeNull();
+    expect(state.activeRunsQuerying).toBe(false);
+    expect(state.activeRunsLoadedRevision).toBeGreaterThanOrEqual(2);
+  });
+
+  it("inserts an incoming active run even when an event bumped its epoch before it was known", () => {
+    const unknown = makeRun(
+      {
+        run_id: "run-unknown-event",
+        site_name: "Unknown Event Site",
+        state: "running",
+      },
+      { done: 7 },
+    );
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_progress",
+        run_id: "run-unknown-event",
+        seq: 5,
+        state: "running",
+        queued: 0,
+        in_flight: 1,
+        done: 7,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: 1,
+        active_hosts: 1,
+      },
+    });
+    expect(state.runs).toHaveLength(0);
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [unknown],
+      complete: false,
+    });
+    const stored = state.runs.find(
+      (run) => run.run_id === "run-unknown-event",
+    );
+    expect(stored?.progress.done).toBe(7);
+  });
+
+  it("prefers the later summary when concurrent state results duplicate a run_id", async () => {
+    const api = new MockApi();
+    const first = makeRun(
+      {
+        run_id: "run-duplicate",
+        site_name: "Duplicate Site",
+        state: "running",
+      },
+      { done: 1 },
+    );
+    const later = makeRun(
+      {
+        run_id: "run-duplicate",
+        site_name: "Duplicate Site",
+        state: "awaiting_verification",
+      },
+      { done: 5 },
+    );
+    vi.spyOn(api, "listRuns").mockImplementation(
+      async (query?: ListRunsQuery): Promise<RunPage> => {
+        if (!query?.state) {
+          return { items: [], next_cursor: null };
+        }
+        if (query.state === "running") {
+          return { items: [first], next_cursor: null };
+        }
+        if (query.state === "awaiting_verification") {
+          return { items: [later], next_cursor: null };
+        }
+        return { items: [], next_cursor: null };
+      },
+    );
+    renderView(api);
+
+    const table = await screen.findByRole("table", { name: "Active runs" });
+    await waitFor(() => {
+      expect(within(table).getByText(/Done 5/)).toBeTruthy();
+    });
+    expect(within(table).getAllByText("Duplicate Site")).toHaveLength(1);
+    expect(within(table).getByText("Awaiting verification")).toBeTruthy();
+
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [first, later],
+      complete: true,
+    });
+    expect(
+      state.runs.find((run) => run.run_id === "run-duplicate")?.progress.done,
+    ).toBe(5);
+  });
+
+  it("loads the complete active set at bootstrap so the top count includes runs beyond the first listRuns page", async () => {
+    const api = new MockApi();
+    for (let index = 0; index < 60; index += 1) {
+      api.seedRun({
+        run_id: `run-bulk-${index}`,
+        site_name: `Bulk Active Site ${index}`,
+        state: index % 2 === 0 ? "queued" : "running",
+        batch_id: `batch-bulk-${index % 3}`,
+        created_at: `2026-01-15T12:00:${String(index).padStart(2, "0")}.000Z`,
+        registrable_domain: `bulk${index}.example.test`,
+        root_url: `https://bulk${index}.example.test/`,
+      });
+    }
+    renderAt(api, "/");
+    await screen.findByRole("heading", { level: 1, name: "Dashboard" });
+
+    // 60 seeded active runs + the fixture's running run; terminal fixture excluded.
+    expect(
+      await screen.findByRole("button", { name: "61 active runs" }),
+    ).toBeTruthy();
+  });
+
+  it("reuses the bootstrap active snapshot when navigating to Active runs without duplicate state queries", async () => {
+    const api = new MockApi();
+    const listSpy = vi.spyOn(api, "listRuns");
+    renderAt(api, "/");
+    await screen.findByRole("heading", { level: 1, name: "Dashboard" });
+    await screen.findByRole("button", { name: "1 active run" });
+    const stateCallsBefore = listSpy.mock.calls.filter(
+      ([query]) => query?.state !== undefined,
+    ).length;
+    expect(stateCallsBefore).toBe(5);
+
+    const nav = screen.getByRole("navigation", { name: "Workspace" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Active runs" }));
+    await screen.findByRole("heading", { level: 1, name: "Active runs" });
+    const table = await screen.findByRole("table", { name: "Active runs" });
+    expect(within(table).getByText(fixtureRunSummary.site_name)).toBeTruthy();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    const stateCallsAfter = listSpy.mock.calls.filter(
+      ([query]) => query?.state !== undefined,
+    ).length;
+    expect(stateCallsAfter).toBe(stateCallsBefore);
+  });
+
+  it("refreshes active runs after Retry live updates succeeds following an initial subscription failure", async () => {
+    const api = new MockApi();
+    const originalSubscribe = api.subscribeEvents.bind(api);
+    let subscribeCalls = 0;
+    vi.spyOn(api, "subscribeEvents").mockImplementation((handler) => {
+      subscribeCalls += 1;
+      if (subscribeCalls === 1) {
+        return Promise.reject("Command subscribe_events not found");
+      }
+      return originalSubscribe(handler);
+    });
+    const retryRun = makeRun({
+      run_id: "run-after-resubscribe",
+      site_name: "After Resubscribe Site",
+      state: "queued",
+      batch_id: "batch-resubscribe",
+      created_at: "2026-01-15T12:30:00.000Z",
+    });
+    let includeRun = false;
+    const listSpy = vi
+      .spyOn(api, "listRuns")
+      .mockImplementation(async (query?: ListRunsQuery): Promise<RunPage> => {
+        if (!query?.state) {
+          return { items: [], next_cursor: null };
+        }
+        if (includeRun && query.state === "queued") {
+          return { items: [retryRun], next_cursor: null };
+        }
+        return { items: [], next_cursor: null };
+      });
+    renderAt(api, "#/active");
+
+    expect(await screen.findByText("Live updates are unavailable")).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { level: 3, name: "No active runs" }),
+    ).toBeTruthy();
+    const stateCallsBefore = listSpy.mock.calls.filter(
+      ([query]) => query?.state !== undefined,
+    ).length;
+    expect(stateCallsBefore).toBe(5);
+
+    includeRun = true;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry live updates" }),
+    );
+    expect(await screen.findByText("After Resubscribe Site")).toBeTruthy();
+    await waitFor(() => {
+      const stateCallsAfter = listSpy.mock.calls.filter(
+        ([query]) => query?.state !== undefined,
+      ).length;
+      expect(stateCallsAfter).toBeGreaterThan(stateCallsBefore);
+    });
+    expect(
+      await screen.findByRole("button", { name: "1 active run" }),
+    ).toBeTruthy();
   });
 });

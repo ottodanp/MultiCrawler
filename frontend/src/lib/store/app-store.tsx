@@ -10,8 +10,12 @@ import {
   useRef,
   type ReactNode,
 } from "react";
-import { isCmdError } from "@/lib/ipc/api";
+import { describeError } from "@/lib/ipc/api";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
+import {
+  fetchActiveRunsSnapshot,
+  type ActiveRunsSnapshot,
+} from "./active-runs";
 import type {
   AppEvent,
   AppInfo,
@@ -88,6 +92,12 @@ export interface AppStoreState extends EventReducerState {
   activeRunsRefreshApplied: number;
   /** Per-query epoch baselines captured when an active-runs query starts. */
   activeRunsQueryBases: Record<number, Record<string, number>>;
+  /** Incremented each time an active-runs query result is applied. */
+  activeRunsLoadedRevision: number;
+  /** Latest per-state active-runs query error summary, or null when clean. */
+  activeRunsError: string | null;
+  /** True while the shared active-runs query is in flight. */
+  activeRunsQuerying: boolean;
   /** Incremented after each successful event subscription/resubscription. */
   subscriptionRevision: number;
   /** Per-query run epoch baselines captured when a get_run snapshot starts. */
@@ -156,6 +166,9 @@ export const initialAppStoreState: AppStoreState = {
   runsRefreshBaseEpochs: {},
   activeRunsRefreshApplied: 0,
   activeRunsQueryBases: {},
+  activeRunsLoadedRevision: 0,
+  activeRunsError: null,
+  activeRunsQuerying: false,
   subscriptionRevision: 0,
   runSnapshotQueryBases: {},
   runLogs: {},
@@ -241,6 +254,10 @@ export type AppStoreAction =
       runs: RunSummary[];
       /** Monotonic request generation; stale overlapping responses are ignored. */
       requestId: number;
+      /** True only when every active-state query succeeded. */
+      complete: boolean;
+      /** Formatted per-state error summaries for partial/total failures. */
+      errors?: string[];
       /** Per-run local epochs captured when the active-runs query started. */
       baseEpochs?: Record<string, number>;
     }
@@ -1176,14 +1193,23 @@ export function appStoreReducer(
           ...state.activeRunsQueryBases,
           [action.requestId]: state.runEpochs,
         },
+        activeRunsQuerying: true,
+        activeRunsError: null,
       };
     case "active_runs_query_failed": {
-      if (!(action.requestId in state.activeRunsQueryBases)) {
-        return state;
-      }
       const nextBases = { ...state.activeRunsQueryBases };
       delete nextBases[action.requestId];
-      return { ...state, activeRunsQueryBases: nextBases };
+      if (
+        !(action.requestId in state.activeRunsQueryBases) &&
+        !state.activeRunsQuerying
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        activeRunsQueryBases: nextBases,
+        activeRunsQuerying: false,
+      };
     }
     case "active_runs_loaded": {
       const requestId = action.requestId;
@@ -1201,16 +1227,20 @@ export function appStoreReducer(
         action.baseEpochs ?? state.activeRunsQueryBases[requestId] ?? state.runEpochs;
       let runs = state.runs;
       let runEpochs = state.runEpochs;
-      const seen = new Set<string>();
-      let changed = false;
-      for (const incomingRaw of action.runs) {
-        if (seen.has(incomingRaw.run_id)) {
-          continue;
-        }
-        seen.add(incomingRaw.run_id);
+      // Prefer the later summary when concurrent per-state queries return the
+      // same run_id with differing summaries.
+      const incomingById = new Map<string, RunSummary>();
+      for (const incoming of action.runs) {
+        incomingById.set(incoming.run_id, incoming);
+      }
+      let runsChanged = false;
+      for (const incomingRaw of incomingById.values()) {
         const localEpoch = state.runEpochs[incomingRaw.run_id] ?? 0;
         const baseEpoch = baseEpochs[incomingRaw.run_id] ?? 0;
-        if (localEpoch > baseEpoch) {
+        const existing = runs.find(
+          (candidate) => candidate.run_id === incomingRaw.run_id,
+        );
+        if (localEpoch > baseEpoch && existing) {
           // A newer event/snapshot/command arrived after this query started;
           // keep the newer state instead of overwriting it with the stale list.
           continue;
@@ -1219,28 +1249,60 @@ export function appStoreReducer(
           incomingRaw,
           state.excludedHosts[incomingRaw.run_id] ?? [],
         );
-        const existing = runs.find(
-          (candidate) => candidate.run_id === incoming.run_id,
-        );
         if (existing) {
           const merged = mergeAuthoritativeRun(existing, incoming);
           if (!sameRunSummary(existing, merged)) {
             runs = upsertById(runs, "run_id", merged);
             runEpochs = bumpRunEpoch(runEpochs, incoming.run_id);
-            changed = true;
+            runsChanged = true;
           }
         } else {
+          // Even when an event for a not-yet-known run bumped its local epoch
+          // past the baseline, insert the sanitized incoming summary so the
+          // run is not silently dropped.
           runs = upsertById(runs, "run_id", incoming);
           runEpochs = bumpRunEpoch(runEpochs, incoming.run_id);
-          changed = true;
+          runsChanged = true;
         }
       }
-      const batches = changed ? syncBatchesWithRuns(state.batches, runs) : state.batches;
+      if (action.complete) {
+        // A complete active-state snapshot is authoritative: remove stale
+        // active cache entries that are absent unless a newer event/command
+        // bumped their local epoch after this query started.
+        const reconciled: RunSummary[] = [];
+        let removed = false;
+        for (const run of runs) {
+          if (
+            !isTerminalRunState(run.state) &&
+            !incomingById.has(run.run_id)
+          ) {
+            const localEpoch = state.runEpochs[run.run_id] ?? 0;
+            const baseEpoch = baseEpochs[run.run_id] ?? 0;
+            if (localEpoch <= baseEpoch) {
+              runEpochs = bumpRunEpoch(runEpochs, run.run_id);
+              removed = true;
+              continue;
+            }
+          }
+          reconciled.push(run);
+        }
+        if (removed) {
+          runs = reconciled;
+          runsChanged = true;
+        }
+      }
+      const batches = runsChanged
+        ? syncBatchesWithRuns(state.batches, runs)
+        : state.batches;
       const activeBatchId = deriveActiveBatchId(
         batches,
         runs,
         state.activeBatchId,
       );
+      const errorText =
+        action.errors && action.errors.length > 0
+          ? action.errors.join(" ")
+          : null;
       return {
         ...state,
         runs,
@@ -1249,6 +1311,9 @@ export function appStoreReducer(
         activeBatchId,
         activeRunsRefreshApplied: requestId,
         activeRunsQueryBases: nextBases,
+        activeRunsLoadedRevision: state.activeRunsLoadedRevision + 1,
+        activeRunsError: errorText,
+        activeRunsQuerying: false,
       };
     }
     case "run_config_loaded":
@@ -1358,19 +1423,7 @@ export function selectRunLogs(state: AppStoreState, runId: string): LogEntry[] {
   );
 }
 
-export function describeError(error: unknown): string {
-  if (isCmdError(error)) {
-    return error.message;
-  }
-  if (typeof error === "string") {
-    const trimmed = error.trim();
-    return trimmed.length > 0 ? trimmed : "Unexpected backend error";
-  }
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return "Unexpected backend error";
-}
+export { describeError } from "@/lib/ipc/api";
 
 function replayBufferedEvents(
   events: readonly AppEvent[],
@@ -1408,6 +1461,7 @@ interface AppStoreContextValue {
   dispatch: React.Dispatch<AppStoreAction>;
   resubscribeEvents: () => Promise<void>;
   refreshRuns: () => Promise<void>;
+  refreshActiveRuns: () => Promise<ActiveRunsSnapshot>;
   refreshSettings: () => Promise<void>;
 }
 
@@ -1498,13 +1552,63 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [api]);
 
+  const activeRunsQueryRef = useRef<Promise<ActiveRunsSnapshot> | null>(null);
+
+  const refreshActiveRuns = useCallback(async (): Promise<ActiveRunsSnapshot> => {
+    // Coalesce concurrent callers (bootstrap, resubscribe, Active runs view)
+    // so one active-state snapshot is in flight at a time.
+    if (activeRunsQueryRef.current) {
+      return activeRunsQueryRef.current;
+    }
+    const requestId = nextActiveRunsRequestId();
+    dispatch({ type: "active_runs_query_started", requestId });
+    const promise = (async (): Promise<ActiveRunsSnapshot> => {
+      try {
+        const result = await fetchActiveRunsSnapshot(api);
+        if (mountedRef.current) {
+          dispatch({
+            type: "active_runs_loaded",
+            requestId,
+            runs: result.runs,
+            complete: result.complete,
+            errors: result.errors,
+          });
+        }
+        return result;
+      } catch (caught: unknown) {
+        const message = describeError(caught);
+        if (mountedRef.current) {
+          dispatch({
+            type: "active_runs_loaded",
+            requestId,
+            runs: [],
+            complete: false,
+            errors: [message],
+          });
+        }
+        return { runs: [], errors: [message], complete: false };
+      }
+    })();
+    activeRunsQueryRef.current = promise;
+    try {
+      return await promise;
+    } finally {
+      if (activeRunsQueryRef.current === promise) {
+        activeRunsQueryRef.current = null;
+      }
+    }
+  }, [api]);
+
   const resubscribeEvents = useCallback(async () => {
     await subscribe();
-    // Re-query authoritative run summaries and app settings to rebuild pending
-    // verification state and app-wide defaults after resubscribe; failures
-    // stay non-fatal like the initial optional Stage 4 load.
+    // Re-query authoritative run summaries and app settings to rebuild
+    // pending verification state and app-wide defaults after resubscribe;
+    // active-state reconciliation runs last so its complete snapshot cannot be
+    // raced by the paginated runs refresh. Failures stay non-fatal like the
+    // initial optional Stage 4 load.
     await Promise.all([refreshRuns(), refreshSettings()]);
-  }, [refreshRuns, refreshSettings, subscribe]);
+    await refreshActiveRuns();
+  }, [refreshActiveRuns, refreshRuns, refreshSettings, subscribe]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1537,6 +1641,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         const buffered = pendingEventsRef.current ?? [];
         pendingEventsRef.current = null;
         replayBufferedEvents(buffered, dispatch);
+        // Load the complete active-state set after the bootstrap snapshot so
+        // the top active-run count includes older runs beyond the first
+        // listRuns page and stale active entries are reconciled cleanly.
+        void refreshActiveRuns();
       })
       .catch((error: unknown) => {
         if (cancelled) {
@@ -1555,7 +1663,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
     };
-  }, [api, subscribe]);
+  }, [api, refreshActiveRuns, subscribe]);
 
   const value = useMemo(
     () => ({
@@ -1563,9 +1671,16 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       dispatch,
       resubscribeEvents,
       refreshRuns,
+      refreshActiveRuns,
       refreshSettings,
     }),
-    [state, resubscribeEvents, refreshRuns, refreshSettings],
+    [
+      state,
+      resubscribeEvents,
+      refreshRuns,
+      refreshActiveRuns,
+      refreshSettings,
+    ],
   );
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;

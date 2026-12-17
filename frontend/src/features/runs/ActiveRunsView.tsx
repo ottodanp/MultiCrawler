@@ -13,7 +13,6 @@ import {
   useEffect,
   useMemo,
   useRef,
-  useState,
   type CSSProperties,
 } from "react";
 import { ViewShell } from "@/components/view-shell";
@@ -23,37 +22,18 @@ import {
   RunControls,
 } from "@/features/runs/RunControls";
 import { RUN_STATE_META } from "@/features/runs/run-state";
-import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
-import type { MultiCrawlerApi } from "@/lib/ipc/api";
-import type {
-  ListRunsQuery,
-  RunState,
-  RunSummary,
-} from "@/lib/ipc/types";
+import type { RunSummary } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import {
-  describeError,
-  nextActiveRunsRequestId,
-  useAppStore,
-} from "@/lib/store/app-store";
+  ACTIVE_RUN_STATES,
+  isActiveRunState,
+  type ActiveRunState,
+} from "@/lib/store/active-runs";
+import { useAppStore } from "@/lib/store/app-store";
 
-export type ActiveRunState =
-  | "running"
-  | "awaiting_verification"
-  | "queued"
-  | "paused"
-  | "interrupted";
+export { ACTIVE_RUN_STATES, isActiveRunState };
+export type { ActiveRunState };
 
-export const ACTIVE_RUN_STATES: readonly ActiveRunState[] = [
-  "running",
-  "awaiting_verification",
-  "queued",
-  "paused",
-  "interrupted",
-];
-
-const ACTIVE_RUN_PAGE_LIMIT = 200;
-const MAX_ACTIVE_RUN_PAGES = 100;
 const BACKGROUND_REFRESH_DEBOUNCE_MS = 120;
 
 const STATE_SORT_ORDER: Record<ActiveRunState, number> = {
@@ -97,16 +77,6 @@ const linkStyle: CSSProperties = {
   overflowWrap: "anywhere",
 };
 
-export function isActiveRunState(state: RunState): state is ActiveRunState {
-  return (
-    state === "running" ||
-    state === "awaiting_verification" ||
-    state === "queued" ||
-    state === "paused" ||
-    state === "interrupted"
-  );
-}
-
 export function sortActiveRuns(runs: readonly RunSummary[]): RunSummary[] {
   return [...runs].sort((left, right) => {
     const leftOrder = isActiveRunState(left.state)
@@ -131,39 +101,6 @@ export function sortActiveRuns(runs: readonly RunSummary[]): RunSummary[] {
     }
     return left.run_id.localeCompare(right.run_id);
   });
-}
-
-async function fetchActiveRunsForState(
-  api: MultiCrawlerApi,
-  state: ActiveRunState,
-): Promise<RunSummary[]> {
-  const runs: RunSummary[] = [];
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  for (let pageCount = 0; ; pageCount += 1) {
-    if (pageCount >= MAX_ACTIVE_RUN_PAGES) {
-      throw new Error(
-        `Active run pagination exceeded ${MAX_ACTIVE_RUN_PAGES} pages for ${RUN_STATE_META[state].label}.`,
-      );
-    }
-    const query: ListRunsQuery = { state, limit: ACTIVE_RUN_PAGE_LIMIT };
-    if (cursor !== undefined) {
-      query.cursor = cursor;
-    }
-    const page = await api.listRuns(query);
-    runs.push(...page.items);
-    if (page.next_cursor === null) {
-      break;
-    }
-    if (page.next_cursor === cursor || seenCursors.has(page.next_cursor)) {
-      throw new Error(
-        `Active run pagination returned a repeated cursor for ${RUN_STATE_META[state].label}.`,
-      );
-    }
-    seenCursors.add(page.next_cursor);
-    cursor = page.next_cursor;
-  }
-  return runs;
 }
 
 function defaultNavigate(route: Route) {
@@ -205,16 +142,11 @@ export interface ActiveRunsViewProps {
 }
 
 export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
-  const api = useMultiCrawlerApi();
-  const { state, dispatch } = useAppStore();
+  const { state, refreshActiveRuns } = useAppStore();
   const go = navigate ?? defaultNavigate;
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshNonce, setRefreshNonce] = useState(0);
-  const activeRequestRef = useRef<number | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastSubscriptionRevisionRef = useRef(state.subscriptionRevision);
   const lastEventRef = useRef(state.lastEvent);
+  const initialRevisionRef = useRef(state.activeRunsLoadedRevision);
 
   const scheduleBackgroundRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) {
@@ -222,86 +154,24 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
     }
     refreshTimerRef.current = setTimeout(() => {
       refreshTimerRef.current = null;
-      setError(null);
-      setLoading(true);
-      setRefreshNonce((current) => current + 1);
+      void refreshActiveRuns();
     }, BACKGROUND_REFRESH_DEBOUNCE_MS);
-  }, []);
+  }, [refreshActiveRuns]);
 
   useEffect(() => {
-    let cancelled = false;
-    const requestId = nextActiveRunsRequestId();
-    activeRequestRef.current = requestId;
-    dispatch({ type: "active_runs_query_started", requestId });
-    void (async () => {
-      const results = await Promise.all(
-        ACTIVE_RUN_STATES.map(async (runState) => {
-          try {
-            const runs = await fetchActiveRunsForState(api, runState);
-            return { state: runState, runs, error: null as string | null };
-          } catch (caught: unknown) {
-            return {
-              state: runState,
-              runs: [] as RunSummary[],
-              error: describeError(caught),
-            };
-          }
-        }),
-      );
-      if (cancelled) {
-        return;
-      }
-      if (activeRequestRef.current === requestId) {
-        activeRequestRef.current = null;
-      }
-      const deduped = new Map<string, RunSummary>();
-      const errors: string[] = [];
-      for (const result of results) {
-        if (result.error) {
-          errors.push(
-            `${RUN_STATE_META[result.state].label}: ${result.error}`,
-          );
-        }
-        for (const run of result.runs) {
-          if (!isActiveRunState(run.state)) {
-            continue;
-          }
-          if (!deduped.has(run.run_id)) {
-            deduped.set(run.run_id, run);
-          }
-        }
-      }
-      const mergedRuns = [...deduped.values()];
-      if (errors.length === 0 || mergedRuns.length > 0) {
-        dispatch({ type: "active_runs_loaded", requestId, runs: mergedRuns });
-      } else {
-        dispatch({ type: "active_runs_query_failed", requestId });
-      }
-      setError(errors.length > 0 ? errors.join(" ") : null);
-      setLoading(false);
-    })();
-    return () => {
-      cancelled = true;
-      if (activeRequestRef.current === requestId) {
-        activeRequestRef.current = null;
-        dispatch({ type: "active_runs_query_failed", requestId });
-      }
-    };
-  }, [api, dispatch, refreshNonce]);
-
-  useEffect(() => {
-    if (state.subscriptionRevision === lastSubscriptionRevisionRef.current) {
+    // Reuse the bootstrap/resubscribe snapshot when it already exists; if a
+    // query is in flight the store helper coalesces onto the same request.
+    if (state.loading) {
       return;
     }
-    const previous = lastSubscriptionRevisionRef.current;
-    lastSubscriptionRevisionRef.current = state.subscriptionRevision;
-    // The initial bootstrap subscription (0 -> 1) is not a resubscribe; the
-    // mount fetch already covers it.
-    if (previous === 0 && state.subscriptionRevision === 1) {
+    if (
+      initialRevisionRef.current > 0 ||
+      state.activeRunsLoadedRevision > 0
+    ) {
       return;
     }
-    scheduleBackgroundRefresh();
-  }, [scheduleBackgroundRefresh, state.subscriptionRevision]);
+    void refreshActiveRuns();
+  }, [refreshActiveRuns, state.activeRunsLoadedRevision, state.loading]);
 
   useEffect(() => {
     const event = state.lastEvent;
@@ -350,14 +220,20 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
     return result;
   }, [activeRuns]);
 
+  const loading = state.activeRunsQuerying;
+  const error = state.activeRunsError;
+  const hasSnapshot = state.activeRunsLoadedRevision > 0;
+  const initialLoading =
+    activeRuns.length === 0 &&
+    error === null &&
+    (loading || !hasSnapshot);
+
   function retry() {
     if (refreshTimerRef.current !== null) {
       clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = null;
     }
-    setError(null);
-    setLoading(true);
-    setRefreshNonce((current) => current + 1);
+    void refreshActiveRuns();
   }
 
   return (
@@ -382,7 +258,7 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
         ))}
       </Row>
 
-      {loading && activeRuns.length === 0 && !error ? (
+      {initialLoading ? (
         <Text
           role="status"
           textVariant="body-default-s"
@@ -422,7 +298,7 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
         </Column>
       ) : null}
 
-      {!loading && !error && activeRuns.length === 0 ? (
+      {!loading && !error && hasSnapshot && activeRuns.length === 0 ? (
         <NoActiveRunsEmptyState />
       ) : null}
 
