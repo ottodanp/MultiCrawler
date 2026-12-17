@@ -453,6 +453,7 @@ async fn files_query_lists_outputs_validates_subpaths_and_handles_disabled_outpu
             && !entry.excluded
     }));
 
+    let host_dir = format!("{host}~p{port}");
     let mirror = manager
         .list_run_files(&run_id, Some("mirror"))
         .await
@@ -460,12 +461,15 @@ async fn files_query_lists_outputs_validates_subpaths_and_handles_disabled_outpu
     assert_eq!(mirror.directory, "mirror");
     assert!(!mirror.missing);
     assert!(mirror.total_files >= 2);
+    // The crawler maps mirrored pages under a host-and-port directory so
+    // multiple hosts in one run cannot collide.
     assert!(mirror.entries.iter().any(|entry| {
-        entry.name == "about" && entry.kind == FileKind::Directory && entry.size_bytes.is_none()
+        entry.name == host_dir
+            && entry.kind == FileKind::Directory
+            && entry.size_bytes.is_none()
+            && !entry.excluded
     }));
-    assert!(mirror.entries.iter().any(|entry| {
-        entry.kind == FileKind::File && entry.size_bytes.is_some_and(|size| size > 0)
-    }));
+    assert!(mirror.entries.iter().all(|entry| !entry.excluded));
 
     let listing_json = serde_json::to_value(&mirror).expect("serialize FileListing");
     assert_eq!(
@@ -483,16 +487,46 @@ async fn files_query_lists_outputs_validates_subpaths_and_handles_disabled_outpu
         strs(&["name", "kind", "size_bytes", "excluded"])
     );
 
+    let host_mirror_path = format!("mirror/{host_dir}");
+    let host_mirror = manager
+        .list_run_files(&run_id, Some(&host_mirror_path))
+        .await
+        .expect("host mirror listing");
+    assert_eq!(host_mirror.directory, host_mirror_path);
+    assert!(!host_mirror.missing);
+    assert!(host_mirror.total_files >= 2);
+    assert!(host_mirror.total_bytes > 0);
+    assert!(host_mirror.entries.iter().any(|entry| {
+        entry.name == "about"
+            && entry.kind == FileKind::Directory
+            && entry.size_bytes.is_none()
+            && !entry.excluded
+    }));
+    for expected_file in ["index.html", "next.html"] {
+        assert!(
+            host_mirror.entries.iter().any(|entry| {
+                entry.name == expected_file
+                    && entry.kind == FileKind::File
+                    && entry.size_bytes.is_some_and(|size| size > 0)
+                    && !entry.excluded
+            }),
+            "missing mirrored file {expected_file}: {:?}",
+            host_mirror.entries
+        );
+    }
+
+    let mirror_about_path = format!("{host_mirror_path}/about");
     let mirror_about = manager
-        .list_run_files(&run_id, Some("mirror/about"))
+        .list_run_files(&run_id, Some(&mirror_about_path))
         .await
         .expect("mirror subdirectory listing");
-    assert_eq!(mirror_about.directory, "mirror/about");
+    assert_eq!(mirror_about.directory, mirror_about_path);
     assert!(!mirror_about.missing);
     assert!(mirror_about.entries.iter().any(|entry| {
         entry.name == "index.html"
             && entry.kind == FileKind::File
             && entry.size_bytes.is_some_and(|size| size > 0)
+            && !entry.excluded
     }));
 
     let missing = manager
