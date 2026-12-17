@@ -139,6 +139,9 @@ export interface RunProgress {
   excluded: number;
   pages_per_second: number | null;
   active_hosts: number;
+  in_flight_requests: number;
+  downloaded_bytes: number;
+  uploaded_bytes: number;
 }
 
 export interface PendingVerification {
@@ -401,6 +404,9 @@ export interface RunProgressEvent {
   excluded: number;
   pages_per_second?: number | null;
   active_hosts: number;
+  in_flight_requests?: number;
+  downloaded_bytes?: number;
+  uploaded_bytes?: number;
 }
 
 export interface RunLogEvent {

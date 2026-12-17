@@ -163,3 +163,17 @@ export function isCmdError(error: unknown): error is {
       typeof candidate.field === "string")
   );
 }
+
+export function describeError(error: unknown): string {
+  if (isCmdError(error)) {
+    return error.message;
+  }
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    return trimmed.length > 0 ? trimmed : "Unexpected backend error";
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return "Unexpected backend error";
+}

@@ -172,6 +172,9 @@ export const fixtureRunProgress = {
   excluded: 1,
   pages_per_second: 3.5,
   active_hosts: 2,
+  in_flight_requests: 0,
+  downloaded_bytes: 0,
+  uploaded_bytes: 0,
 } satisfies RunProgress;
 
 export const fixturePendingVerification = {
@@ -214,6 +217,9 @@ export const fixtureInterruptedRun = {
     excluded: 0,
     pages_per_second: null,
     active_hosts: 1,
+    in_flight_requests: 0,
+    downloaded_bytes: 0,
+    uploaded_bytes: 0,
   },
   output_dir:
     "C:\\Users\\demo\\Documents\\MultiCrawler\\example-test_20260115-120000_interrupted",
@@ -504,6 +510,9 @@ export const fixtureRunProgressEvent = {
   excluded: fixtureRunProgress.excluded,
   pages_per_second: fixtureRunProgress.pages_per_second,
   active_hosts: fixtureRunProgress.active_hosts,
+  in_flight_requests: fixtureRunProgress.in_flight_requests,
+  downloaded_bytes: fixtureRunProgress.downloaded_bytes,
+  uploaded_bytes: fixtureRunProgress.uploaded_bytes,
 } satisfies RunProgressEvent;
 
 export const fixtureRunLogEvent = {

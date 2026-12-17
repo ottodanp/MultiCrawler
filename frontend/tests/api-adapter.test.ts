@@ -1042,6 +1042,9 @@ describe("MockApi", () => {
       excluded: 3,
       pages_per_second: 1.5,
       active_hosts: 4,
+      in_flight_requests: 3,
+      downloaded_bytes: 2048,
+      uploaded_bytes: 512,
     });
     expect((await api.getRun(fixtureRunIds.primary)).progress).toEqual({
       queued: 1,
@@ -1052,6 +1055,9 @@ describe("MockApi", () => {
       excluded: 3,
       pages_per_second: 1.5,
       active_hosts: 4,
+      in_flight_requests: 3,
+      downloaded_bytes: 2048,
+      uploaded_bytes: 512,
     });
     const finishedProgress = {
       ...fixtureRunProgress,

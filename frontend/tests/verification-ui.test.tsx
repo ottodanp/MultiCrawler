@@ -534,6 +534,9 @@ describe("Verification UI", () => {
           excluded: 0,
           pages_per_second: null,
           active_hosts: 1,
+          in_flight_requests: 0,
+          downloaded_bytes: 0,
+          uploaded_bytes: 0,
         },
       });
     });

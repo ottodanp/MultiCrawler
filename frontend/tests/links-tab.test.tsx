@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Providers } from "@/components/providers";
 import { LinksTab } from "@/features/runs/LinksTab";
 import {
+  fixtureLinkPage,
   fixtureLinkRow,
   fixtureLinkRowBlog,
   fixtureRunIds,
@@ -583,5 +584,163 @@ describe("LinksTab", () => {
     expect(
       await screen.findByRole("table", { name: "Internal links" }),
     ).toBeTruthy();
+  });
+
+  it("keeps the table visible during background live refresh and swaps rows on success", async () => {
+    const api = new MockApi();
+    let resolveRefresh!: (page: LinkPage) => void;
+    const deferred = new Promise<LinkPage>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    let callCount = 0;
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockImplementation(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return structuredClone(fixtureLinkPage);
+        }
+        return deferred;
+      });
+    render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+
+    const table = await screen.findByRole("table", { name: "Internal links" });
+    expect(within(table).getByText("Reference")).toBeTruthy();
+
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 50,
+        kinds: ["links"],
+      });
+    });
+    await waitFor(
+      () => {
+        expect(listSpy).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 1500 },
+    );
+
+    // While the refresh is pending the existing table stays rendered.
+    expect(screen.getByRole("table", { name: "Internal links" })).toBe(table);
+    expect(screen.queryByText("Loading links…")).toBeNull();
+    expect(within(table).getByText("Reference")).toBeTruthy();
+
+    await act(async () => {
+      resolveRefresh({ items: [rowC], next_cursor: null });
+    });
+    expect(await screen.findByText("Page C")).toBeTruthy();
+    expect(screen.queryByText("Reference")).toBeNull();
+    expect(screen.getByRole("table", { name: "Internal links" })).toBe(table);
+  });
+
+  it("keeps existing rows visible and offers a non-blocking retry when live refresh fails", async () => {
+    const api = new MockApi();
+    let callCount = 0;
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockImplementation(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return structuredClone(fixtureLinkPage);
+        }
+        if (callCount === 2) {
+          throw {
+            code: "transient_error",
+            message: "refresh failed",
+            field: null,
+          };
+        }
+        return { items: [rowC], next_cursor: null };
+      });
+    render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+
+    const table = await screen.findByRole("table", { name: "Internal links" });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 51,
+        kinds: ["links"],
+      });
+    });
+
+    expect(await screen.findByText("Could not refresh links")).toBeTruthy();
+    expect(screen.getByText("refresh failed")).toBeTruthy();
+    expect(screen.getByRole("table", { name: "Internal links" })).toBe(table);
+    expect(within(table).getByText("Reference")).toBeTruthy();
+    expect(screen.queryByText("Loading links…")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry refresh" }));
+    expect(await screen.findByText("Page C")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByText("Could not refresh links")).toBeNull();
+    });
+    expect(listSpy).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("table", { name: "Internal links" })).toBe(table);
+  });
+
+  it("shows a refresh error instead of the empty state when a live refresh fails during the initial load", async () => {
+    const api = new MockApi();
+    let resolveInitial!: (page: LinkPage) => void;
+    const deferredInitial = new Promise<LinkPage>((resolve) => {
+      resolveInitial = resolve;
+    });
+    let callCount = 0;
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockImplementation(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return deferredInitial;
+        }
+        throw {
+          code: "transient_error",
+          message: "refresh failed during initial load",
+          field: null,
+        };
+      });
+    const { container } = render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(screen.getByText("Loading links…")).toBeTruthy();
+
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 60,
+        kinds: ["links"],
+      });
+    });
+    expect(await screen.findByText("Could not refresh links")).toBeTruthy();
+    expect(
+      screen.getByText("refresh failed during initial load"),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.queryByText("No Internal links")).toBeNull();
+    expect(container.querySelector("[data-empty-state]")).toBeNull();
+    expect(screen.queryByText("Loading links…")).toBeNull();
+
+    // The superseded initial response cannot clear the refresh error or
+    // resurrect rows after the background refresh failed.
+    await act(async () => {
+      resolveInitial({ items: [rowA], next_cursor: null });
+    });
+    expect(screen.queryByRole("table", { name: "Internal links" })).toBeNull();
+    expect(screen.getByText("Could not refresh links")).toBeTruthy();
   });
 });
