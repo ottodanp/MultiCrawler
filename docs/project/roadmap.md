@@ -42,9 +42,9 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler U10 returned at `88a00e7` (session bridge/challenge/browser-only/schema v5, 194 passed + 3 ignored real-browser passed); independent review found 1 HIGH (close-failure desync), 5 MEDIUM (retry-exhaustion stuck awaiting, untagged commands/hangs, global harvested-name suppression, browser-only false challenge blocks, missing cross-process profile lock), 5 LOW; fix agent running; U11 next.
-- client U6 returned at `c96d007` (batch/gate/pause-resume/cancel/reconciliation/shutdown/history/DPAPI + tests; 59/62 pass, 3 blocked only by crawler pause/resume stubs until crawler Stage 4 sync); independent review found 2 HIGH (lifecycle serialization/untracked handle; event seq fencing/pause_reason), 3 MEDIUM (shutdown concurrency, paused reconciliation missing store, inactive cancel secrets/no-run.db), 5 LOW; contract schema_version bumped to 3 (runs.last_event_seq); fix agent running; frontend fixture bump pending sync; U7 next.
-- frontend U7 returned at `eacb260` (21 files/183 tests); independent review found 1 HIGH (list_runs refresh merge ordering/resurrection), 3 MEDIUM (refresh state repair, waiting/outcome race, stale failed banner), 2 LOW; fix agent running, U8 next.
+- crawler U10 merged to `main` `48c0798` (review fixes `37dff2c`, 215 tests + 3 ignored real-browser passed, OS profile lock, schema v5, delta review clean of critical/high/medium). U11 (pause/resume/crash/storage recovery, durable retry parking, concurrency) agent running.
+- client U6 fixes accepted on delta review (`b1aa545`, 71/75 pass, 4 blocked only crawler pause/resume stubs until U11 sync; residual lows documented for gate); client U7 (verification commands, event/pending mirroring, session handling, tests) agent running.
+- frontend U7 merged to `main` `10729a6` (`1ab2e64`, 21 files/213 tests, delta review clean). U8 (batch composer/overview/run controls/recovery banner/history) agent running.
 
 Stage 3 gate is complete. Independent read-only review required for each branch before merge; update persistent docs after every return/fix/merge/gate.
 

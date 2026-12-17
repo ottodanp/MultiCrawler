@@ -3,11 +3,17 @@
 
 pub mod chromium;
 pub(crate) mod render;
+pub mod session;
+
+pub use session::{
+    BrowserCookie, ProfileHarvestRequest, SessionSnapshot, VerificationBrowserRequest,
+};
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -217,6 +223,10 @@ pub struct RenderOutcome {
     pub final_url: Url,
     /// Whether top-level navigation was blocked before leaving scope.
     pub top_level_blocked: bool,
+    /// Top-level navigation response status, when observed.
+    pub http_status: Option<u16>,
+    /// Non-secret challenge/mitigation header name observed on the top-level response.
+    pub mitigation_header: Option<String>,
 }
 
 /// Typed browser render failure.
@@ -276,6 +286,61 @@ pub trait BrowserGateway: Send + Sync {
     /// Close any browser process owned by this gateway.
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Share the run cancellation flag so long profile/session lock waits can
+    /// abort promptly when the run is cancelled.
+    fn set_cancellation_flag(&self, flag: Arc<AtomicBool>) {
+        let _ = flag;
+    }
+
+    /// Open the one visible browser window for a pending verification origin.
+    ///
+    /// Only invoked from the explicit `begin_verification` command, never
+    /// automatically at challenge detection.
+    fn launch_verification_browser<'a>(
+        &'a self,
+        request: VerificationBrowserRequest,
+    ) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
+        let _ = request;
+        Box::pin(async {
+            Err(BrowserRenderError::Failed(
+                "this browser gateway does not support visible verification".to_owned(),
+            ))
+        })
+    }
+
+    /// Harvest cookies and identity from the still-open visible browser.
+    fn harvest_verification_session<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
+        Box::pin(async {
+            Err(BrowserRenderError::Failed(
+                "this browser gateway does not support verification harvesting".to_owned(),
+            ))
+        })
+    }
+
+    /// Close the visible verification browser and release its profile lock.
+    fn close_verification_browser<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
+        Box::pin(async {
+            Err(BrowserRenderError::Failed(
+                "this browser gateway does not support closing a verification browser".to_owned(),
+            ))
+        })
+    }
+
+    /// Re-harvest the persistent profile in a headless browser.
+    fn harvest_profile_session<'a>(
+        &'a self,
+        request: ProfileHarvestRequest,
+    ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
+        let _ = request;
+        Box::pin(async {
+            Err(BrowserRenderError::Failed(
+                "this browser gateway does not support profile session harvesting".to_owned(),
+            ))
+        })
     }
 }
 

@@ -395,6 +395,30 @@ pub struct CachedRobots {
     pub fetched_at: Timestamp,
 }
 
+/// Persisted per-origin challenge and browser-only state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OriginVerificationState {
+    /// Origin key (`scheme://host[:port]`).
+    pub origin: String,
+    /// Normalized host key.
+    pub host: String,
+    /// Consecutive challenged HTTP retries (0 when reset after success).
+    pub consecutive_attempts: u8,
+    /// Whether remaining fetches for this origin use the persistent browser.
+    pub browser_only: bool,
+    /// Whether the origin is challenge-blocked for this run.
+    pub blocked_challenge: bool,
+}
+
+/// Secret-free persisted session metadata (never cookie values).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionMetadata {
+    /// Timestamp of the last harvested browser session snapshot.
+    pub harvested_at: Option<Timestamp>,
+    /// Replayed browser user agent, when harvested.
+    pub user_agent: Option<String>,
+}
+
 /// Compute the SHA-256 hex key for a canonical URL.
 #[must_use]
 pub fn url_key_for(canonical_url: &str) -> String {
@@ -1718,6 +1742,175 @@ pub fn set_export_generation(conn: &Connection, generation: u64) -> Result<(), C
     )
     .map_err(storage_error)?;
     Ok(())
+}
+
+/// Load per-origin challenge state, or `None` when the origin has no row.
+pub fn load_origin_verification(
+    conn: &Connection,
+    origin: &str,
+) -> Result<Option<OriginVerificationState>, CrawlError> {
+    conn.query_row(
+        "SELECT origin, host, consecutive_attempts, browser_only, blocked_challenge
+         FROM origin_verification WHERE origin = ?1",
+        params![origin],
+        |row| {
+            let attempts: i64 = row.get(2)?;
+            let browser_only: i64 = row.get(3)?;
+            let blocked: i64 = row.get(4)?;
+            Ok(OriginVerificationState {
+                origin: row.get(0)?,
+                host: row.get(1)?,
+                consecutive_attempts: attempts.clamp(0, i64::from(u8::MAX)) as u8,
+                browser_only: browser_only != 0,
+                blocked_challenge: blocked != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(storage_error)
+}
+
+/// Insert or replace per-origin challenge state.
+pub fn upsert_origin_verification(
+    conn: &Connection,
+    state: &OriginVerificationState,
+    now: &str,
+) -> Result<(), CrawlError> {
+    conn.execute(
+        "INSERT INTO origin_verification (
+            origin, host, consecutive_attempts, browser_only, blocked_challenge, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (origin) DO UPDATE SET
+            host = excluded.host,
+            consecutive_attempts = excluded.consecutive_attempts,
+            browser_only = excluded.browser_only,
+            blocked_challenge = excluded.blocked_challenge,
+            updated_at = excluded.updated_at",
+        params![
+            state.origin,
+            state.host,
+            i64::from(state.consecutive_attempts),
+            i64::from(state.browser_only),
+            i64::from(state.blocked_challenge),
+            now,
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+/// Persist or clear the run's pending verification record.
+pub fn set_pending_verification(
+    conn: &Connection,
+    pending: Option<&PendingVerification>,
+) -> Result<(), CrawlError> {
+    let payload = match pending {
+        Some(pending) => Some(serde_json::to_string(pending).map_err(|error| {
+            corrupt(format!("failed to serialize pending verification: {error}"))
+        })?),
+        None => None,
+    };
+    let changed = conn
+        .execute(
+            "UPDATE run SET pending_verification_json = ?1 WHERE id = 1",
+            params![payload],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        return Err(CrawlError::NotFound {
+            message: "run row is missing from run.db".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Skip all queued/in-flight URLs belonging to one origin with `reason`.
+pub fn skip_origin_queued_urls(
+    conn: &mut Connection,
+    origin: &str,
+    host: &str,
+    reason: &str,
+    now: &str,
+) -> Result<u64, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let rows: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT url_key, canonical_url FROM urls
+                 WHERE host = ?1 AND state IN ('queued', 'in_flight')",
+            )
+            .map_err(storage_error)?;
+        let mapped = statement
+            .query_map(params![host], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?;
+        let mut rows = Vec::new();
+        for row in mapped {
+            rows.push(row.map_err(storage_error)?);
+        }
+        rows
+    };
+    let mut skipped = 0_u64;
+    for (url_key, canonical_url) in rows {
+        let matches = url::Url::parse(&canonical_url)
+            .ok()
+            .is_some_and(|url| crate::robots::origin_key(&url) == origin);
+        if !matches {
+            continue;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE urls
+                 SET state = 'skipped', lease_token = NULL, lease_expires_at = NULL,
+                     skip_reason = ?1, error = NULL, next_attempt_at = NULL,
+                     completed_at = ?2, updated_at = ?2
+                 WHERE url_key = ?3 AND state IN ('queued', 'in_flight')",
+                params![reason, now, url_key],
+            )
+            .map_err(storage_error)?;
+        skipped = skipped.saturating_add(changed as u64);
+    }
+    transaction.commit().map_err(storage_error)?;
+    Ok(skipped)
+}
+
+/// Persist secret-free session metadata after a browser harvest.
+pub fn set_session_metadata(
+    conn: &Connection,
+    metadata: &SessionMetadata,
+) -> Result<(), CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE session_state SET harvested_at = ?1, user_agent = ?2 WHERE id = 1",
+            params![metadata.harvested_at, metadata.user_agent],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        return Err(CrawlError::NotFound {
+            message: "session_state row is missing from run.db".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Load secret-free session metadata.
+pub fn load_session_metadata(conn: &Connection) -> Result<SessionMetadata, CrawlError> {
+    conn.query_row(
+        "SELECT harvested_at, user_agent FROM session_state WHERE id = 1",
+        [],
+        |row| {
+            Ok(SessionMetadata {
+                harvested_at: row.get(0)?,
+                user_agent: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(storage_error)
+    .map(|value| value.unwrap_or_default())
 }
 
 /// Count committed raw and mirror artifacts.

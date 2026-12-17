@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -14,27 +14,31 @@ use crate::api::{CrawlHandle, HandleInner, LinkKind, LinkRow, MatchRow};
 use crate::browser::chromium::ChromiumGateway;
 use crate::browser::render::RunRenderPolicy;
 use crate::browser::{
-    BrowserGateway, BrowserRenderError, BrowserRequestPolicy, RenderOutcome, RenderRequest,
-    TestBrowserEntry, detect_installed_browser, profile_directory, test_browser_for,
+    BrowserGateway, BrowserRenderError, BrowserRequestPolicy, ProfileHarvestRequest, RenderOutcome,
+    RenderRequest, SessionSnapshot, TestBrowserEntry, VerificationBrowserRequest,
+    detect_installed_browser, profile_directory, test_browser_for,
 };
-use crate::clock::{now_timestamp, timestamp_after};
+use crate::clock::{Clock, clock_for_domain, now_timestamp, timestamp_after};
 use crate::config::{CrawlRunSpec, JsMode, RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
-use crate::events::{DataKind, LogEntry, LogLevel, PauseReason, RunEvent, RunProgress, RunState};
+use crate::events::{
+    DataKind, LogEntry, LogLevel, PauseReason, PendingVerification, RunEvent, RunProgress,
+    RunState, VerificationOutcome,
+};
 use crate::extract::{ExtractedPage, extract_page};
 use crate::flags::{CompiledPatternSets, ScanOutcome};
 use crate::frontier::{FrontierPolicy, Precheck};
 use crate::gate::{RequestGate, RequestPermit};
 use crate::http::{
-    AttemptOutcome, FetchFailureKind, HttpSession, MAX_ATTEMPTS, MAX_REDIRECT_HOPS,
-    MAX_RETRY_AFTER, jittered_backoff,
+    AttemptOutcome, ChallengeSignal, FetchFailureKind, HttpSession, MAX_ATTEMPTS,
+    MAX_REDIRECT_HOPS, MAX_RETRY_AFTER, detect_rendered_challenge, jittered_backoff,
 };
 use crate::outputs::publish::{StageOutcome, StagedArtifact, cleanup_staged_artifact};
 use crate::robots::{RobotsLoader, RobotsRules, origin_key};
 use crate::run_dir;
 use crate::store::queries::{
     AttemptRecord, CommitOutcome, DiscoveredItem, DiscoveryDisposition, FinalPageAccount, NewRun,
-    PageCommitData, ScanInsert, UrlCompletion, UrlKind,
+    OriginVerificationState, PageCommitData, ScanInsert, SessionMetadata, UrlCompletion, UrlKind,
 };
 use crate::store::{ClaimedUrl, Store};
 use crate::url_scope::{ScopeInfo, canonicalize_url, is_in_scope, scope_host_key};
@@ -42,20 +46,139 @@ use crate::{RunId, Timestamp};
 
 const LEASE_DURATION: Duration = Duration::from_secs(300);
 
+pub(crate) enum VerificationCommand {
+    Begin,
+    Complete,
+    Skip,
+}
+
+pub(crate) struct VerificationRequest {
+    pub(crate) command: VerificationCommand,
+    pub(crate) expected: PendingVerification,
+    pub(crate) epoch: u64,
+    pub(crate) responder: oneshot::Sender<Result<(), CrawlError>>,
+}
+
 /// Shared cancellation and exclusion control for a run.
 pub(crate) struct RunControl {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     excluded_hosts: RwLock<HashSet<String>>,
+    excluded_handled: RwLock<HashSet<String>>,
     revision: watch::Sender<u64>,
+    verification_tx: mpsc::UnboundedSender<VerificationRequest>,
+    verification_rx: Mutex<mpsc::UnboundedReceiver<VerificationRequest>>,
+    verification_epoch: AtomicU64,
+    verification_closed: std::sync::Mutex<bool>,
+    verification_send_lock: std::sync::Mutex<()>,
 }
 
 impl RunControl {
     pub(crate) fn new() -> Self {
         let (revision, _receiver) = watch::channel(0_u64);
+        let (verification_tx, verification_rx) = mpsc::unbounded_channel();
         Self {
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             excluded_hosts: RwLock::new(HashSet::new()),
+            excluded_handled: RwLock::new(HashSet::new()),
             revision,
+            verification_tx,
+            verification_rx: Mutex::new(verification_rx),
+            verification_epoch: AtomicU64::new(0),
+            verification_closed: std::sync::Mutex::new(false),
+            verification_send_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub(crate) fn request_verification(
+        &self,
+        command: VerificationCommand,
+        expected: PendingVerification,
+        epoch: u64,
+        responder: oneshot::Sender<Result<(), CrawlError>>,
+    ) -> Result<(), CrawlError> {
+        let _send_guard = self
+            .verification_send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let closed = self
+            .verification_closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *closed {
+            return Err(CrawlError::Verification {
+                message: "run supervisor is no longer accepting verification commands".to_owned(),
+            });
+        }
+        if epoch != self.verification_epoch() {
+            return Err(CrawlError::InvalidStateTransition {
+                state: RunState::AwaitingVerification,
+                action: "apply verification command to a stale pending verification".to_owned(),
+            });
+        }
+        self.verification_tx
+            .send(VerificationRequest {
+                command,
+                expected,
+                epoch,
+                responder,
+            })
+            .map_err(|_| CrawlError::Verification {
+                message: "run supervisor is not accepting verification commands".to_owned(),
+            })
+    }
+
+    pub(crate) fn verification_epoch(&self) -> u64 {
+        self.verification_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_verification_epoch(&self) -> u64 {
+        self.verification_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    async fn recv_verification(&self) -> Option<VerificationRequest> {
+        self.verification_rx.lock().await.recv().await
+    }
+
+    pub(crate) async fn reject_verification_requests(&self, state: RunState, action: &str) {
+        let mut receiver = self.verification_rx.lock().await;
+        let _send_guard = self
+            .verification_send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Ok(request) = receiver.try_recv() {
+            let _ = request
+                .responder
+                .send(Err(CrawlError::InvalidStateTransition {
+                    state,
+                    action: action.to_owned(),
+                }));
+        }
+    }
+
+    pub(crate) async fn close_and_reject_verification_requests(&self, state: RunState) {
+        let mut receiver = self.verification_rx.lock().await;
+        let _send_guard = self
+            .verification_send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut closed = self
+                .verification_closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *closed = true;
+        }
+        while let Ok(request) = receiver.try_recv() {
+            let _ = request
+                .responder
+                .send(Err(CrawlError::InvalidStateTransition {
+                    state,
+                    action: "apply verification command after run ended".to_owned(),
+                }));
         }
     }
 
@@ -69,6 +192,37 @@ impl RunControl {
             excluded.insert(scope_host_key(host));
         }
         self.bump();
+    }
+
+    pub(crate) fn mark_host_exclusion_handled(&self, host: &str) {
+        if let Ok(mut handled) = self.excluded_handled.write() {
+            handled.insert(scope_host_key(host));
+        }
+        self.bump();
+    }
+
+    pub(crate) fn mark_excluded_hosts_handled(&self) {
+        let hosts: Vec<String> = self
+            .excluded_hosts
+            .read()
+            .map(|excluded| excluded.iter().cloned().collect())
+            .unwrap_or_default();
+        if hosts.is_empty() {
+            return;
+        }
+        if let Ok(mut handled) = self.excluded_handled.write() {
+            for host in hosts {
+                handled.insert(host);
+            }
+        }
+        self.bump();
+    }
+
+    pub(crate) fn is_host_exclusion_handled(&self, host: &str) -> bool {
+        self.excluded_handled
+            .read()
+            .map(|handled| handled.contains(&scope_host_key(host)))
+            .unwrap_or(false)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -189,7 +343,7 @@ pub(crate) async fn emit_state_changed(
     at: &Timestamp,
 ) -> Result<(), CrawlError> {
     let run_id = emitter.run_id().clone();
-    let summary = error_summary.clone();
+    let summary = error_summary.map(|summary| store.redact_text(&summary));
     emitter
         .emit(store, at, move |seq| RunEvent::RunStateChanged {
             run_id,
@@ -234,6 +388,42 @@ pub(crate) async fn emit_data_changed(
             run_id,
             seq,
             kinds,
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn emit_verification_required(
+    store: &Store,
+    emitter: &EventEmitter,
+    pending: PendingVerification,
+    at: &Timestamp,
+) -> Result<(), CrawlError> {
+    let run_id = emitter.run_id().clone();
+    emitter
+        .emit(store, at, move |seq| RunEvent::VerificationRequired {
+            run_id,
+            seq,
+            pending,
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn emit_verification_resolved(
+    store: &Store,
+    emitter: &EventEmitter,
+    host: String,
+    outcome: VerificationOutcome,
+    at: &Timestamp,
+) -> Result<(), CrawlError> {
+    let run_id = emitter.run_id().clone();
+    emitter
+        .emit(store, at, move |seq| RunEvent::VerificationResolved {
+            run_id,
+            seq,
+            host,
+            outcome,
         })
         .await?;
     Ok(())
@@ -345,6 +535,64 @@ impl BrowserRuntime {
     }
 }
 
+async fn ensure_browser_gateway(
+    browser: &mut BrowserRuntime,
+    store: &Store,
+    emitter: &EventEmitter,
+    registrable_domain: &str,
+    control: &RunControl,
+) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
+    if let Some(gateway) = browser.gateway.clone() {
+        gateway.set_cancellation_flag(control.cancelled_flag());
+        return Ok(Some(gateway));
+    }
+    if browser.unavailable {
+        // A lazy lookup may still find a test/real browser registered later.
+    }
+    let provisioned = match test_browser_for(registrable_domain) {
+        Some(TestBrowserEntry::Gateway(gateway)) => {
+            Some((gateway.clone(), gateway.browser_version()))
+        }
+        Some(TestBrowserEntry::Unavailable) => {
+            browser.unavailable = true;
+            None
+        }
+        None => match detect_installed_browser() {
+            Some(installation) => {
+                let version = installation.version_label();
+                let profile = profile_directory(registrable_domain);
+                let gateway: Arc<dyn BrowserGateway> =
+                    Arc::new(ChromiumGateway::new(installation, profile));
+                Some((gateway, Some(version)))
+            }
+            None => {
+                browser.unavailable = true;
+                None
+            }
+        },
+    };
+    let Some((gateway, version)) = provisioned else {
+        return Ok(None);
+    };
+    browser.unavailable = false;
+    gateway.set_cancellation_flag(control.cancelled_flag());
+    browser.gateway = Some(Arc::clone(&gateway));
+    if browser.version.is_none() {
+        browser.version = version.clone();
+        if let Some(version) = version {
+            store.set_browser_version(Some(version.clone())).await?;
+            emit_log(
+                store,
+                emitter,
+                LogLevel::Info,
+                format!("Detected browser: {version}"),
+            )
+            .await?;
+        }
+    }
+    Ok(Some(gateway))
+}
+
 enum RenderAttempt {
     Success {
         outcome: RenderOutcome,
@@ -436,6 +684,9 @@ pub(crate) async fn start_run(
     let task_secrets = secrets;
     let task_compiled_flags = compiled_flags;
     let task_browser = BrowserRuntime::from_provision(task_mode, provision);
+    if let Some(gateway) = &task_browser.gateway {
+        gateway.set_cancellation_flag(control.cancelled_flag());
+    }
     tokio::spawn(async move {
         let result = run_with_fallback(
             task_store,
@@ -498,6 +749,10 @@ async fn run_with_fallback(
                 CrawlError::Storage { .. } => (RunState::Paused, Some(PauseReason::StorageError)),
                 _ => (RunState::Failed, None),
             };
+            if state == RunState::Failed {
+                control.bump_verification_epoch();
+                let _ = store.set_pending_verification(None).await;
+            }
             let summary = error.to_string();
             let _ = store
                 .set_state(state, pause_reason, Some(summary.clone()), &at)
@@ -506,6 +761,14 @@ async fn run_with_fallback(
                 emit_state_changed(&store, &emitter, state, pause_reason, Some(summary), &at).await;
         }
     }
+    control.mark_excluded_hosts_handled();
+    let final_state = store
+        .snapshot()
+        .map(|snapshot| snapshot.state)
+        .unwrap_or(RunState::Failed);
+    control
+        .close_and_reject_verification_requests(final_state)
+        .await;
     result
 }
 
@@ -631,6 +894,86 @@ enum FetchStep {
     HostExcluded,
 }
 
+struct SessionRefresh<'a> {
+    store: &'a Store,
+    emitter: &'a EventEmitter,
+    control: &'a RunControl,
+    browser: &'a mut BrowserRuntime,
+    scope_info: &'a ScopeInfo,
+    clock: &'a Arc<dyn Clock>,
+    fetcher: &'a HttpSession,
+}
+
+impl SessionRefresh<'_> {
+    async fn ensure_gateway(&mut self) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
+        ensure_browser_gateway(
+            self.browser,
+            self.store,
+            self.emitter,
+            &self.scope_info.registrable_domain,
+            self.control,
+        )
+        .await
+    }
+
+    async fn ensure_fresh(&mut self, origin: &str) -> Result<bool, CrawlError> {
+        let Some(jar) = self.fetcher.jar().cloned() else {
+            return Ok(false);
+        };
+        let now = self.clock.now();
+        if !jar.needs_ttl_refresh(origin, now) {
+            return Ok(false);
+        }
+        let Some(gateway) = self.ensure_gateway().await? else {
+            jar.defer_ttl_refresh(origin, now);
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Warn,
+                format!(
+                    "Harvested session for {origin} expired after 15 minutes, but no Chromium browser is available to re-harvest the persistent profile"
+                ),
+            )
+            .await?;
+            return Ok(false);
+        };
+        let request = ProfileHarvestRequest {
+            profile_dir: profile_directory(&self.scope_info.registrable_domain),
+        };
+        match gateway.harvest_profile_session(request).await {
+            Ok(snapshot) => {
+                let redaction = jar.apply_harvest(origin, &snapshot, self.clock.now());
+                self.store.add_cookie_redaction(redaction);
+                self.store
+                    .set_session_metadata(SessionMetadata {
+                        harvested_at: Some(self.clock.now_timestamp()),
+                        user_agent: snapshot.user_agent.clone(),
+                    })
+                    .await?;
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Info,
+                    format!(
+                        "Refreshed browser session snapshot for {origin} from the persistent profile"
+                    ),
+                )
+                .await?;
+                Ok(true)
+            }
+            Err(error) => {
+                let message = self.store.redact_text(&format!(
+                    "Browser session refresh harvest failed for {origin}: {}",
+                    error.message()
+                ));
+                emit_log(self.store, self.emitter, LogLevel::Warn, message).await?;
+                jar.defer_ttl_refresh(origin, self.clock.now());
+                Ok(false)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_once_controlled(
     fetcher: &HttpSession,
@@ -641,15 +984,16 @@ async fn fetch_once_controlled(
     pacer: &OriginPacer,
     origin: &str,
     delay: Duration,
-) -> Result<FetchStep, CrawlError> {
+    session: &mut SessionRefresh<'_>,
+) -> Result<(FetchStep, bool), CrawlError> {
     let mut receiver = control.subscribe();
     if let Some(state) = control_state(control, host) {
-        return Ok(stop_fetch_step(state));
+        return Ok((stop_fetch_step(state), false));
     }
     match pacer.wait(origin, delay, control, host).await {
         WaitOutcome::Ready => {}
-        WaitOutcome::Cancelled => return Ok(FetchStep::Cancelled),
-        WaitOutcome::HostExcluded => return Ok(FetchStep::HostExcluded),
+        WaitOutcome::Cancelled => return Ok((FetchStep::Cancelled, false)),
+        WaitOutcome::HostExcluded => return Ok((FetchStep::HostExcluded, false)),
     }
     let permit: RequestPermit<'_> = {
         let acquire = gate.acquire();
@@ -666,7 +1010,7 @@ async fn fetch_once_controlled(
                         });
                     }
                     if let Some(state) = control_state(control, host) {
-                        return Ok(stop_fetch_step(state));
+                        return Ok((stop_fetch_step(state), false));
                     }
                 }
             }
@@ -674,7 +1018,7 @@ async fn fetch_once_controlled(
     };
     if let Some(state) = control_state(control, host) {
         drop(permit);
-        return Ok(stop_fetch_step(state));
+        return Ok((stop_fetch_step(state), false));
     }
     // Re-check pacing after slot acquisition so request starts stay spaced
     // even when the shared gate queued this request. Mark immediately before
@@ -685,14 +1029,21 @@ async fn fetch_once_controlled(
             WaitOutcome::Ready => {}
             WaitOutcome::Cancelled => {
                 drop(permit);
-                return Ok(FetchStep::Cancelled);
+                return Ok((FetchStep::Cancelled, false));
             }
             WaitOutcome::HostExcluded => {
                 drop(permit);
-                return Ok(FetchStep::HostExcluded);
+                return Ok((FetchStep::HostExcluded, false));
             }
         }
     }
+    let ttl_refreshed = match session.ensure_fresh(origin).await {
+        Ok(refreshed) => refreshed,
+        Err(error) => {
+            drop(permit);
+            return Err(error);
+        }
+    };
     pacer.mark(origin);
     let fetch_future = fetcher.fetch_once(url);
     tokio::pin!(fetch_future);
@@ -719,12 +1070,12 @@ async fn fetch_once_controlled(
     };
     drop(permit);
     match result {
-        Some(outcome) => Ok(FetchStep::Outcome(outcome)),
+        Some(outcome) => Ok((FetchStep::Outcome(outcome), ttl_refreshed)),
         None => {
             if control.is_cancelled() {
-                Ok(FetchStep::Cancelled)
+                Ok((FetchStep::Cancelled, ttl_refreshed))
             } else {
-                Ok(FetchStep::HostExcluded)
+                Ok((FetchStep::HostExcluded, ttl_refreshed))
             }
         }
     }
@@ -735,6 +1086,28 @@ fn stop_fetch_step(state: WaitOutcome) -> FetchStep {
         WaitOutcome::Cancelled => FetchStep::Cancelled,
         WaitOutcome::HostExcluded | WaitOutcome::Ready => FetchStep::HostExcluded,
     }
+}
+
+struct VerificationRetryState {
+    origin: String,
+    host: String,
+    previous_attempt: u8,
+    responder: Option<oneshot::Sender<Result<(), CrawlError>>>,
+}
+
+enum ChallengeDecision {
+    Retry,
+    BrowserOnly,
+    Continue,
+    Cancelled,
+    Excluded,
+}
+
+enum WaitAction {
+    Retry(oneshot::Sender<Result<(), CrawlError>>),
+    Skip,
+    Excluded,
+    Cancelled,
 }
 
 struct RunContext<'a> {
@@ -750,6 +1123,9 @@ struct RunContext<'a> {
     gate: &'a RequestGate,
     pacer: Arc<OriginPacer>,
     browser: &'a mut BrowserRuntime,
+    clock: Arc<dyn Clock>,
+    verification_retry: Option<VerificationRetryState>,
+    deferred_responders: Vec<oneshot::Sender<Result<(), CrawlError>>>,
 }
 
 enum RulesControl {
@@ -816,6 +1192,883 @@ impl<'a> RunContext<'a> {
             delay = delay.max(crawl_delay);
         }
         delay
+    }
+
+    async fn ensure_gateway(&mut self) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
+        ensure_browser_gateway(
+            self.browser,
+            self.store,
+            self.emitter,
+            &self.scope_info.registrable_domain,
+            self.control,
+        )
+        .await
+    }
+
+    async fn apply_harvest_session(
+        &mut self,
+        origin: &str,
+        snapshot: &SessionSnapshot,
+    ) -> Result<(), CrawlError> {
+        let jar = self
+            .fetcher
+            .jar()
+            .cloned()
+            .ok_or_else(|| CrawlError::Storage {
+                path: None,
+                message: "run HTTP session has no cookie jar".to_owned(),
+            })?;
+        let redaction = jar.apply_harvest(origin, snapshot, self.clock.now());
+        self.store.add_cookie_redaction(redaction);
+        self.store
+            .set_session_metadata(SessionMetadata {
+                harvested_at: Some(self.clock.now_timestamp()),
+                user_agent: snapshot.user_agent.clone(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn resolve_http_retry_success(&mut self, url: &Url) -> Result<(), CrawlError> {
+        let matches = self
+            .verification_retry
+            .as_ref()
+            .is_some_and(|retry| retry.origin == origin_key(url));
+        if !matches {
+            return Ok(());
+        }
+        let retry = self
+            .verification_retry
+            .take()
+            .expect("retry state checked above");
+        let now = self.clock.now_timestamp();
+        self.store
+            .set_origin_verification(
+                OriginVerificationState {
+                    origin: retry.origin.clone(),
+                    host: retry.host.clone(),
+                    consecutive_attempts: 0,
+                    browser_only: false,
+                    blocked_challenge: false,
+                },
+                &now,
+            )
+            .await?;
+        self.control.bump_verification_epoch();
+        self.store.set_pending_verification(None).await?;
+        self.store
+            .set_state(RunState::Running, None, None, &now)
+            .await?;
+        self.control
+            .reject_verification_requests(
+                RunState::Running,
+                "apply verification command after verification resolved",
+            )
+            .await;
+        emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Info,
+            format!(
+                "Verification resumed for {}; HTTP retry succeeded",
+                retry.origin
+            ),
+        )
+        .await?;
+        emit_state_changed(
+            self.store,
+            self.emitter,
+            RunState::Running,
+            None,
+            None,
+            &now,
+        )
+        .await?;
+        emit_verification_resolved(
+            self.store,
+            self.emitter,
+            retry.host,
+            VerificationOutcome::Resumed,
+            &now,
+        )
+        .await?;
+        if let Some(responder) = retry.responder {
+            self.deferred_responders.push(responder);
+        }
+        Ok(())
+    }
+
+    fn flush_deferred_responders_ok(&mut self) {
+        for responder in self.deferred_responders.drain(..) {
+            let _ = responder.send(Ok(()));
+        }
+    }
+
+    async fn settle_verification_retry(
+        &mut self,
+        cancelled: bool,
+        error: Option<&CrawlError>,
+    ) -> Result<(), CrawlError> {
+        let Some(retry) = self.verification_retry.take() else {
+            self.respond_deferred(error);
+            return Ok(());
+        };
+        let snapshot = self.store.snapshot()?;
+        let host_excluded = self.control.is_host_excluded(&retry.host)
+            || self.store.is_host_excluded(&retry.host)?;
+        let is_cancelled = cancelled || self.control.is_cancelled();
+        if snapshot.pending_verification.is_none() && !host_excluded {
+            if let Some(responder) = retry.responder {
+                let _ = responder.send(match error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                });
+            }
+            self.respond_deferred(error);
+            return Ok(());
+        }
+        let now = self.clock.now_timestamp();
+        self.control.bump_verification_epoch();
+        self.store.set_pending_verification(None).await?;
+        if host_excluded {
+            self.control.mark_host_exclusion_handled(&retry.host);
+        }
+        if is_cancelled {
+            let state = self.store.snapshot()?.state;
+            self.control
+                .reject_verification_requests(
+                    state,
+                    "apply verification command while the run is cancelling",
+                )
+                .await;
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Info,
+                format!(
+                    "Verification retry for {} was abandoned because the run was cancelled",
+                    retry.origin
+                ),
+            )
+            .await?;
+            emit_verification_resolved(
+                self.store,
+                self.emitter,
+                retry.host.clone(),
+                VerificationOutcome::Skipped,
+                &now,
+            )
+            .await?;
+        } else {
+            if !host_excluded {
+                self.store
+                    .set_origin_verification(
+                        OriginVerificationState {
+                            origin: retry.origin.clone(),
+                            host: retry.host.clone(),
+                            consecutive_attempts: 0,
+                            browser_only: false,
+                            blocked_challenge: false,
+                        },
+                        &now,
+                    )
+                    .await?;
+            }
+            let was_awaiting = self.store.snapshot()?.state == RunState::AwaitingVerification;
+            if was_awaiting {
+                self.store
+                    .set_state(RunState::Running, None, None, &now)
+                    .await?;
+            }
+            self.control
+                .reject_verification_requests(
+                    RunState::Running,
+                    "apply verification command after verification retry ended",
+                )
+                .await;
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Info,
+                format!(
+                    "Verification retry for {} ended before resuming; pending verification cleared",
+                    retry.origin
+                ),
+            )
+            .await?;
+            if was_awaiting {
+                emit_state_changed(
+                    self.store,
+                    self.emitter,
+                    RunState::Running,
+                    None,
+                    None,
+                    &now,
+                )
+                .await?;
+            }
+            emit_verification_resolved(
+                self.store,
+                self.emitter,
+                retry.host.clone(),
+                VerificationOutcome::Skipped,
+                &now,
+            )
+            .await?;
+        }
+        if let Some(responder) = retry.responder {
+            let _ = responder.send(match error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            });
+        }
+        self.respond_deferred(error);
+        Ok(())
+    }
+
+    fn respond_deferred(&mut self, error: Option<&CrawlError>) {
+        for responder in self.deferred_responders.drain(..) {
+            let _ = responder.send(match error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            });
+        }
+    }
+
+    async fn emit_verification_failed(&self, host: &str, message: &str) -> Result<(), CrawlError> {
+        let redacted = self.store.redact_text(message);
+        emit_log(self.store, self.emitter, LogLevel::Warn, redacted.clone()).await?;
+        let at = self.clock.now_timestamp();
+        emit_verification_resolved(
+            self.store,
+            self.emitter,
+            host.to_owned(),
+            VerificationOutcome::Failed,
+            &at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn launch_verification_browser(
+        &mut self,
+        pending: &PendingVerification,
+    ) -> Result<(), String> {
+        let Some(gateway) = self
+            .ensure_gateway()
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err(
+                "no Chromium browser (Chrome, Edge, or Chromium) is available for verification"
+                    .to_owned(),
+            );
+        };
+        let origin = Url::parse(&pending.origin)
+            .map_err(|error| format!("invalid pending verification origin: {error}"))?;
+        let request = VerificationBrowserRequest {
+            origin,
+            profile_dir: profile_directory(&self.scope_info.registrable_domain),
+            headful: true,
+        };
+        gateway
+            .launch_verification_browser(request)
+            .await
+            .map_err(|error| error.message().to_owned())
+    }
+
+    async fn block_origin_challenge(
+        &mut self,
+        origin: &str,
+        host: &str,
+        clear_pending: bool,
+    ) -> Result<u64, CrawlError> {
+        let now = self.clock.now_timestamp();
+        let existing = self
+            .store
+            .load_origin_verification(origin)?
+            .unwrap_or_default();
+        self.store
+            .set_origin_verification(
+                OriginVerificationState {
+                    origin: origin.to_owned(),
+                    host: host.to_owned(),
+                    consecutive_attempts: existing.consecutive_attempts,
+                    browser_only: existing.browser_only,
+                    blocked_challenge: true,
+                },
+                &now,
+            )
+            .await?;
+        if clear_pending {
+            self.store.set_pending_verification(None).await?;
+        }
+        let skipped = self
+            .store
+            .skip_origin_queued_urls(origin, host, "blocked_challenge", &now)
+            .await?;
+        emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Warn,
+            format!(
+                "Blocked origin {origin} after challenge; skipped {skipped} queued URL(s) with reason blocked_challenge"
+            ),
+        )
+        .await?;
+        emit_data_changed(
+            self.store,
+            self.emitter,
+            vec![DataKind::Subdomains, DataKind::Links],
+        )
+        .await?;
+        Ok(skipped)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_http_challenge(
+        &mut self,
+        claim: &ClaimedUrl,
+        current_url: &Url,
+        current_host: &str,
+        origin: &str,
+        signal: ChallengeSignal,
+        ttl_refreshed: bool,
+    ) -> Result<ChallengeDecision, CrawlError> {
+        let reason_label = challenge_reason_label(signal.reason);
+        emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Warn,
+            format!(
+                "Challenge detected for {current_url} ({reason_label}, HTTP {}): {}",
+                signal.status, signal.evidence
+            ),
+        )
+        .await?;
+        if !self.spec.browser_fallback_enabled {
+            let skipped = self
+                .store
+                .skip_url_claim(
+                    &claim.url_key,
+                    &claim.lease_token,
+                    "blocked_challenge",
+                    &self.clock.now_timestamp(),
+                )
+                .await?;
+            if skipped {
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Warn,
+                    format!(
+                        "Browser fallback disabled; skipped {current_url} with reason blocked_challenge"
+                    ),
+                )
+                .await?;
+                emit_data_changed(
+                    self.store,
+                    self.emitter,
+                    vec![DataKind::Subdomains, DataKind::Links],
+                )
+                .await?;
+            } else if !(self.control.is_host_excluded(&claim.host)
+                || self.store.is_host_excluded(&claim.host)?)
+            {
+                return Err(lease_lost());
+            }
+            return Ok(ChallengeDecision::Continue);
+        }
+        let origin_state = self
+            .store
+            .load_origin_verification(origin)?
+            .unwrap_or_default();
+        if origin_state.blocked_challenge {
+            let _ = self.skip_claimed(claim, "blocked_challenge").await?;
+            return Ok(ChallengeDecision::Continue);
+        }
+
+        let pending: PendingVerification;
+        if let Some(retry) = self.verification_retry.as_ref()
+            && retry.origin == origin
+        {
+            if retry.previous_attempt >= 2 {
+                let now = self.clock.now_timestamp();
+                self.store
+                    .set_origin_verification(
+                        OriginVerificationState {
+                            origin: origin.to_owned(),
+                            host: current_host.to_owned(),
+                            consecutive_attempts: retry.previous_attempt,
+                            browser_only: true,
+                            blocked_challenge: false,
+                        },
+                        &now,
+                    )
+                    .await?;
+                self.control.bump_verification_epoch();
+                self.store.set_pending_verification(None).await?;
+                self.store
+                    .set_state(RunState::Running, None, None, &now)
+                    .await?;
+                self.control
+                    .reject_verification_requests(
+                        RunState::Running,
+                        "apply verification command after origin switched to browser-only mode",
+                    )
+                    .await;
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Warn,
+                    format!(
+                        "Second consecutive HTTP retry for {origin} was challenged; switching origin to browser-only mode"
+                    ),
+                )
+                .await?;
+                emit_state_changed(
+                    self.store,
+                    self.emitter,
+                    RunState::Running,
+                    None,
+                    None,
+                    &now,
+                )
+                .await?;
+                emit_verification_resolved(
+                    self.store,
+                    self.emitter,
+                    current_host.to_owned(),
+                    VerificationOutcome::BrowserOnly,
+                    &now,
+                )
+                .await?;
+                return Ok(ChallengeDecision::BrowserOnly);
+            }
+            let previous = self
+                .verification_retry
+                .take()
+                .expect("retry state checked above");
+            let now = self.clock.now_timestamp();
+            self.store
+                .set_origin_verification(
+                    OriginVerificationState {
+                        origin: origin.to_owned(),
+                        host: current_host.to_owned(),
+                        consecutive_attempts: 2,
+                        browser_only: false,
+                        blocked_challenge: false,
+                    },
+                    &now,
+                )
+                .await?;
+            pending = PendingVerification {
+                host: current_host.to_owned(),
+                origin: origin.to_owned(),
+                attempt: 2,
+                reason: signal.reason,
+            };
+            self.control.bump_verification_epoch();
+            self.store
+                .set_pending_verification(Some(pending.clone()))
+                .await?;
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Warn,
+                format!(
+                    "Retried verification URL {current_url} was challenged again ({reason_label}): {}; verification attempt 2 required",
+                    signal.evidence
+                ),
+            )
+            .await?;
+            emit_verification_required(self.store, self.emitter, pending.clone(), &now).await?;
+            if let Some(responder) = previous.responder {
+                let _ = responder.send(Ok(()));
+            }
+            self.flush_deferred_responders_ok();
+        } else {
+            let new_attempt = if ttl_refreshed {
+                1
+            } else {
+                origin_state
+                    .consecutive_attempts
+                    .saturating_add(1)
+                    .clamp(1, 2)
+            };
+            let now = self.clock.now_timestamp();
+            self.store
+                .set_origin_verification(
+                    OriginVerificationState {
+                        origin: origin.to_owned(),
+                        host: current_host.to_owned(),
+                        consecutive_attempts: new_attempt,
+                        browser_only: false,
+                        blocked_challenge: false,
+                    },
+                    &now,
+                )
+                .await?;
+            pending = PendingVerification {
+                host: current_host.to_owned(),
+                origin: origin.to_owned(),
+                attempt: new_attempt,
+                reason: signal.reason,
+            };
+            self.control.bump_verification_epoch();
+            self.store
+                .set_pending_verification(Some(pending.clone()))
+                .await?;
+            self.store
+                .set_state(RunState::AwaitingVerification, None, None, &now)
+                .await?;
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Warn,
+                format!(
+                    "Verification required for {origin} (attempt {new_attempt}): {current_url}"
+                ),
+            )
+            .await?;
+            emit_state_changed(
+                self.store,
+                self.emitter,
+                RunState::AwaitingVerification,
+                None,
+                None,
+                &now,
+            )
+            .await?;
+            emit_verification_required(self.store, self.emitter, pending.clone(), &now).await?;
+            self.flush_deferred_responders_ok();
+        }
+
+        match self.await_verification_command(claim, &pending).await? {
+            WaitAction::Retry(responder) => {
+                self.verification_retry = Some(VerificationRetryState {
+                    origin: origin.to_owned(),
+                    host: current_host.to_owned(),
+                    previous_attempt: pending.attempt,
+                    responder: Some(responder),
+                });
+                Ok(ChallengeDecision::Retry)
+            }
+            WaitAction::Skip => Ok(ChallengeDecision::Continue),
+            WaitAction::Excluded => Ok(ChallengeDecision::Excluded),
+            WaitAction::Cancelled => Ok(ChallengeDecision::Cancelled),
+        }
+    }
+
+    async fn await_verification_command(
+        &mut self,
+        _claim: &ClaimedUrl,
+        pending: &PendingVerification,
+    ) -> Result<WaitAction, CrawlError> {
+        let mut control_rx = self.control.subscribe();
+        let mut browser_open = false;
+        loop {
+            if self.control.is_cancelled() {
+                if browser_open && let Ok(Some(gateway)) = self.ensure_gateway().await {
+                    let _ = gateway.close_verification_browser().await;
+                }
+                self.control.bump_verification_epoch();
+                let _ = self.store.set_pending_verification(None).await;
+                let state = self
+                    .store
+                    .snapshot()
+                    .map(|snapshot| snapshot.state)
+                    .unwrap_or(RunState::AwaitingVerification);
+                self.control
+                    .reject_verification_requests(
+                        state,
+                        "apply verification command while the run is cancelling",
+                    )
+                    .await;
+                let now = self.clock.now_timestamp();
+                let _ = emit_verification_resolved(
+                    self.store,
+                    self.emitter,
+                    pending.host.clone(),
+                    VerificationOutcome::Skipped,
+                    &now,
+                )
+                .await;
+                return Ok(WaitAction::Cancelled);
+            }
+            if self.control.is_host_excluded(&pending.host)
+                || self.store.is_host_excluded(&pending.host)?
+            {
+                if browser_open
+                    && let Ok(Some(gateway)) = self.ensure_gateway().await
+                    && let Err(error) = gateway.close_verification_browser().await
+                {
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        self.store.redact_text(&format!(
+                            "Failed to close verification browser for excluded host {}: {}",
+                            pending.host,
+                            error.message()
+                        )),
+                    )
+                    .await?;
+                }
+                let now = self.clock.now_timestamp();
+                self.control.bump_verification_epoch();
+                self.store.set_pending_verification(None).await?;
+                self.store
+                    .set_state(RunState::Running, None, None, &now)
+                    .await?;
+                self.control
+                    .reject_verification_requests(
+                        RunState::Running,
+                        "apply verification command after pending host was excluded",
+                    )
+                    .await;
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Info,
+                    format!(
+                        "Excluded host {} while verification was pending; cleared pending verification",
+                        pending.host
+                    ),
+                )
+                .await?;
+                emit_state_changed(
+                    self.store,
+                    self.emitter,
+                    RunState::Running,
+                    None,
+                    None,
+                    &now,
+                )
+                .await?;
+                emit_verification_resolved(
+                    self.store,
+                    self.emitter,
+                    pending.host.clone(),
+                    VerificationOutcome::Skipped,
+                    &now,
+                )
+                .await?;
+                self.control.mark_host_exclusion_handled(&pending.host);
+                return Ok(WaitAction::Excluded);
+            }
+            tokio::select! {
+                changed = control_rx.changed() => {
+                    if changed.is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                request = self.control.recv_verification() => {
+                    let Some(request) = request else {
+                        return Err(CrawlError::Verification {
+                            message: "verification control channel closed".to_owned(),
+                        });
+                    };
+                    if request.epoch != self.control.verification_epoch()
+                        || request.expected != *pending
+                    {
+                        let state = self
+                            .store
+                            .snapshot()
+                            .map(|snapshot| snapshot.state)
+                            .unwrap_or(RunState::AwaitingVerification);
+                        let _ = request.responder.send(Err(CrawlError::InvalidStateTransition {
+                            state,
+                            action: "apply verification command to a stale pending verification"
+                                .to_owned(),
+                        }));
+                        continue;
+                    }
+                    match request.command {
+                        VerificationCommand::Begin => {
+                            if browser_open {
+                                let _ = request.responder.send(Ok(()));
+                                continue;
+                            }
+                            match self.launch_verification_browser(pending).await {
+                                Ok(()) => {
+                                    browser_open = true;
+                                    emit_log(
+                                        self.store,
+                                        self.emitter,
+                                        LogLevel::Info,
+                                        format!("Opened visible verification browser for {}", pending.origin),
+                                    )
+                                    .await?;
+                                    let _ = request.responder.send(Ok(()));
+                                }
+                                Err(message) => {
+                                    self.emit_verification_failed(
+                                        &pending.host,
+                                        &format!(
+                                            "Verification browser launch failed for {}: {message}",
+                                            pending.origin
+                                        ),
+                                    )
+                                    .await?;
+                                    let _ = request.responder.send(Err(CrawlError::Verification {
+                                        message: self
+                                            .store
+                                            .redact_text(&format!("verification browser launch failed: {message}")),
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                        VerificationCommand::Complete => {
+                            if !browser_open {
+                                let _ = request.responder.send(Err(CrawlError::Verification {
+                                    message: "no visible verification browser is open; call begin_verification first".to_owned(),
+                                }));
+                                continue;
+                            }
+                            let Some(gateway) = self.ensure_gateway().await? else {
+                                self.emit_verification_failed(
+                                    &pending.host,
+                                    &format!("No Chromium browser is available to complete verification for {}", pending.origin),
+                                )
+                                .await?;
+                                let _ = request.responder.send(Err(CrawlError::BrowserUnavailable {
+                                    message: "no Chromium browser is available to complete verification".to_owned(),
+                                }));
+                                continue;
+                            };
+                            let snapshot = match gateway.harvest_verification_session().await {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    self.emit_verification_failed(
+                                        &pending.host,
+                                        &format!(
+                                            "Verification cookie harvest failed for {}: {}",
+                                            pending.origin,
+                                            error.message()
+                                        ),
+                                    )
+                                    .await?;
+                                    let _ = request.responder.send(Err(CrawlError::Verification {
+                                        message: self.store.redact_text(&format!(
+                                            "verification harvest failed: {}",
+                                            error.message()
+                                        )),
+                                    }));
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = gateway.close_verification_browser().await {
+                                browser_open = false;
+                                self.emit_verification_failed(
+                                    &pending.host,
+                                    &format!(
+                                        "Verification browser close failed for {}: {}",
+                                        pending.origin,
+                                        error.message()
+                                    ),
+                                )
+                                .await?;
+                                let _ = request.responder.send(Err(CrawlError::Verification {
+                                    message: self.store.redact_text(&format!(
+                                        "verification browser close failed: {}",
+                                        error.message()
+                                    )),
+                                }));
+                                continue;
+                            }
+                            self.apply_harvest_session(&pending.origin, &snapshot).await?;
+                            emit_log(
+                                self.store,
+                                self.emitter,
+                                LogLevel::Info,
+                                format!(
+                                    "Harvested {} browser cookie(s) for {} and closed the verification browser",
+                                    snapshot.cookies.len(),
+                                    pending.origin
+                                ),
+                            )
+                            .await?;
+                            return Ok(WaitAction::Retry(request.responder));
+                        }
+                        VerificationCommand::Skip => {
+                            if browser_open {
+                                let Some(gateway) = self.ensure_gateway().await? else {
+                                    self.emit_verification_failed(
+                                        &pending.host,
+                                        &format!("No Chromium browser is available to close verification for {}", pending.origin),
+                                    )
+                                    .await?;
+                                    let _ = request.responder.send(Err(CrawlError::BrowserUnavailable {
+                                        message: "no Chromium browser is available to close the verification browser".to_owned(),
+                                    }));
+                                    continue;
+                                };
+                                if let Err(error) = gateway.close_verification_browser().await {
+                                    browser_open = false;
+                                    self.emit_verification_failed(
+                                        &pending.host,
+                                        &format!(
+                                            "Verification browser close failed while skipping {}: {}",
+                                            pending.origin,
+                                            error.message()
+                                        ),
+                                    )
+                                    .await?;
+                                    let _ = request.responder.send(Err(CrawlError::Verification {
+                                        message: self.store.redact_text(&format!(
+                                            "verification browser close failed: {}",
+                                            error.message()
+                                        )),
+                                    }));
+                                    continue;
+                                }
+                            }
+                            let now = self.clock.now_timestamp();
+                            self.control.bump_verification_epoch();
+                            self.block_origin_challenge(&pending.origin, &pending.host, true)
+                                .await?;
+                            self.store
+                                .set_state(RunState::Running, None, None, &now)
+                                .await?;
+                            self.control
+                                .reject_verification_requests(
+                                    RunState::Running,
+                                    "apply verification command after pending verification was skipped",
+                                )
+                                .await;
+                            emit_log(
+                                self.store,
+                                self.emitter,
+                                LogLevel::Info,
+                                format!("Verification skipped for {}; origin blocked", pending.origin),
+                            )
+                            .await?;
+                            emit_state_changed(
+                                self.store,
+                                self.emitter,
+                                RunState::Running,
+                                None,
+                                None,
+                                &now,
+                            )
+                            .await?;
+                            emit_verification_resolved(
+                                self.store,
+                                self.emitter,
+                                pending.host.clone(),
+                                VerificationOutcome::Skipped,
+                                &now,
+                            )
+                            .await?;
+                            let _ = request.responder.send(Ok(()));
+                            return Ok(WaitAction::Skip);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn release_claim(&self, claim: &ClaimedUrl) -> Result<(), CrawlError> {
@@ -1236,10 +2489,30 @@ impl<'a> RunContext<'a> {
         claim: ClaimedUrl,
         current_url: Url,
     ) -> Result<ProcessOutcome, CrawlError> {
+        self.process_rendered_claim(claim, current_url, false).await
+    }
+
+    async fn process_browser_only_claim(
+        &mut self,
+        claim: ClaimedUrl,
+        current_url: Url,
+    ) -> Result<ProcessOutcome, CrawlError> {
+        self.process_rendered_claim(claim, current_url, true).await
+    }
+
+    async fn process_rendered_claim(
+        &mut self,
+        claim: ClaimedUrl,
+        current_url: Url,
+        browser_only: bool,
+    ) -> Result<ProcessOutcome, CrawlError> {
         let current_host = current_url
             .host_str()
             .map(scope_host_key)
             .unwrap_or_default();
+        if browser_only && self.browser.gateway.is_none() {
+            let _ = self.ensure_gateway().await?;
+        }
         let rules = match self
             .rules_for(&current_url, &current_host, &claim.host)
             .await?
@@ -1370,6 +2643,62 @@ impl<'a> RunContext<'a> {
                 redirect_links,
                 blocked_count,
             } => {
+                if browser_only
+                    && let Some((reason, evidence)) = detect_rendered_challenge(&outcome)
+                {
+                    let reason_label = challenge_reason_label(reason);
+                    let _ = record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "challenge",
+                        outcome.http_status,
+                        Some(format!("{reason_label}: {evidence}")),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        format!(
+                            "Challenge detected for browser-only fetch {} ({reason_label}): {evidence}",
+                            outcome.final_url
+                        ),
+                    )
+                    .await?;
+                    let final_origin = origin_key(&outcome.final_url);
+                    let final_host = outcome
+                        .final_url
+                        .host_str()
+                        .map(scope_host_key)
+                        .unwrap_or_else(|| claim.host.clone());
+                    let now = self.clock.now_timestamp();
+                    if final_host != claim.host {
+                        let _ = self
+                            .store
+                            .skip_url_claim(
+                                &claim.url_key,
+                                &claim.lease_token,
+                                "blocked_challenge",
+                                &now,
+                            )
+                            .await?;
+                    }
+                    self.block_origin_challenge(&final_origin, &final_host, false)
+                        .await?;
+                    emit_verification_resolved(
+                        self.store,
+                        self.emitter,
+                        final_host,
+                        VerificationOutcome::Blocked,
+                        &now,
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::Continue);
+                }
                 if outcome.top_level_blocked {
                     let _ = record_attempt(
                         self.store,
@@ -1670,6 +2999,17 @@ impl<'a> RunContext<'a> {
                 path: None,
                 message: format!("stored canonical URL is invalid: {error}"),
             })?;
+        let initial_origin = origin_key(&current_url);
+        let initial_state = self
+            .store
+            .load_origin_verification(&initial_origin)?
+            .unwrap_or_default();
+        if initial_state.blocked_challenge {
+            return self.skip_claimed(&claim, "blocked_challenge").await;
+        }
+        if initial_state.browser_only {
+            return self.process_browser_only_claim(claim, current_url).await;
+        }
         if self.spec.js_mode == JsMode::Always {
             return self.process_always_claim(claim, current_url).await;
         }
@@ -1697,6 +3037,17 @@ impl<'a> RunContext<'a> {
             {
                 self.release_claim(&claim).await?;
                 return Ok(ProcessOutcome::Continue);
+            }
+            let origin = origin_key(&current_url);
+            let origin_state = self
+                .store
+                .load_origin_verification(&origin)?
+                .unwrap_or_default();
+            if origin_state.blocked_challenge {
+                return self.skip_claimed(&claim, "blocked_challenge").await;
+            }
+            if origin_state.browser_only {
+                return self.process_browser_only_claim(claim, current_url).await;
             }
 
             let rules = match self
@@ -1743,9 +3094,17 @@ impl<'a> RunContext<'a> {
             }
 
             let delay = self.effective_delay(rules.as_ref());
-            let origin = origin_key(&current_url);
             let attempt_started = now_timestamp();
-            let outcome = match fetch_once_controlled(
+            let mut session_refresh = SessionRefresh {
+                store: self.store,
+                emitter: self.emitter,
+                control: self.control,
+                browser: self.browser,
+                scope_info: self.scope_info,
+                clock: &self.clock,
+                fetcher: self.fetcher,
+            };
+            let (fetch_step, ttl_refreshed) = fetch_once_controlled(
                 self.fetcher,
                 &current_url,
                 self.control,
@@ -1754,9 +3113,10 @@ impl<'a> RunContext<'a> {
                 &self.pacer,
                 &origin,
                 delay,
+                &mut session_refresh,
             )
-            .await?
-            {
+            .await?;
+            let outcome = match fetch_step {
                 FetchStep::Cancelled => {
                     self.release_claim(&claim).await?;
                     return Ok(ProcessOutcome::Cancelled);
@@ -1783,6 +3143,7 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
+                    self.resolve_http_retry_success(&current_url).await?;
                     let source_url = current_url.to_string();
                     let html_response = is_html_content_type(response.content_type.as_deref());
                     let decoded_html = if html_response {
@@ -2158,6 +3519,7 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
+                    self.resolve_http_retry_success(&current_url).await?;
                     let target = match canonicalize_url(target.as_str()) {
                         Ok(target) => target,
                         Err(error) => {
@@ -2463,6 +3825,7 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
+                        self.resolve_http_retry_success(&current_url).await?;
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -2540,54 +3903,29 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    if self.spec.browser_fallback_enabled {
-                        let message = format!(
-                            "Challenge detected for {current_url} ({}): {}; browser verification is not available in this stage",
-                            reason_label, signal.evidence
-                        );
-                        let failed = self
-                            .store
-                            .fail_url_claim(
-                                &claim.url_key,
-                                &claim.lease_token,
-                                &message,
-                                Some(signal.status),
-                                &attempt_finished,
-                            )
-                            .await?;
-                        if failed {
-                            emit_log(self.store, self.emitter, LogLevel::Warn, message).await?;
+                    match self
+                        .handle_http_challenge(
+                            &claim,
+                            &current_url,
+                            &current_host,
+                            &origin,
+                            signal,
+                            ttl_refreshed,
+                        )
+                        .await?
+                    {
+                        ChallengeDecision::Retry | ChallengeDecision::BrowserOnly => {
+                            retries_in_hop = 0;
+                            continue;
                         }
-                        return Ok(ProcessOutcome::Continue);
+                        ChallengeDecision::Continue | ChallengeDecision::Excluded => {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        ChallengeDecision::Cancelled => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
                     }
-                    let skipped = self
-                        .store
-                        .skip_url_claim(
-                            &claim.url_key,
-                            &claim.lease_token,
-                            "blocked_challenge",
-                            &attempt_finished,
-                        )
-                        .await?;
-                    if skipped {
-                        emit_log(
-                            self.store,
-                            self.emitter,
-                            LogLevel::Warn,
-                            format!(
-                                "Challenge detected for {current_url} ({}): {}; browser fallback disabled, URL skipped",
-                                reason_label, signal.evidence
-                            ),
-                        )
-                        .await?;
-                        emit_data_changed(
-                            self.store,
-                            self.emitter,
-                            vec![DataKind::Subdomains, DataKind::Links],
-                        )
-                        .await?;
-                    }
-                    return Ok(ProcessOutcome::Continue);
                 }
                 AttemptOutcome::Failure(failure) => {
                     let outcome_label = match failure.kind {
@@ -2609,6 +3947,7 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
+                    self.resolve_http_retry_success(&current_url).await?;
                     let failed = self
                         .store
                         .fail_url_claim(
@@ -2681,8 +4020,27 @@ impl<'a> RunContext<'a> {
             }
             let delay = self.effective_delay(rules.as_ref());
             let origin = origin_key(&current_url);
+            let origin_state = self
+                .store
+                .load_origin_verification(&origin)?
+                .unwrap_or_default();
+            if origin_state.blocked_challenge {
+                return self.skip_claimed(&claim, "blocked_challenge").await;
+            }
+            if origin_state.browser_only {
+                return self.skip_claimed(&claim, "browser_only_asset").await;
+            }
             let attempt_started = now_timestamp();
-            let outcome = match fetch_once_controlled(
+            let mut session_refresh = SessionRefresh {
+                store: self.store,
+                emitter: self.emitter,
+                control: self.control,
+                browser: self.browser,
+                scope_info: self.scope_info,
+                clock: &self.clock,
+                fetcher: self.fetcher,
+            };
+            let (fetch_step, ttl_refreshed) = fetch_once_controlled(
                 self.fetcher,
                 &current_url,
                 self.control,
@@ -2691,9 +4049,10 @@ impl<'a> RunContext<'a> {
                 &self.pacer,
                 &origin,
                 delay,
+                &mut session_refresh,
             )
-            .await?
-            {
+            .await?;
+            let outcome = match fetch_step {
                 FetchStep::Cancelled => {
                     self.release_claim(&claim).await?;
                     return Ok(ProcessOutcome::Cancelled);
@@ -2719,6 +4078,7 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
+                    self.resolve_http_retry_success(&current_url).await?;
                     let completion = UrlCompletion {
                         http_status: Some(response.status),
                         content_type: response.content_type.clone(),
@@ -2903,6 +4263,7 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
+                    self.resolve_http_retry_success(&current_url).await?;
                     let target = match canonicalize_url(target.as_str()) {
                         Ok(target) => target,
                         Err(error) => {
@@ -2989,6 +4350,7 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
+                        self.resolve_http_retry_success(&current_url).await?;
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -3066,48 +4428,29 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    if self.spec.browser_fallback_enabled {
-                        let message = format!(
-                            "Challenge detected for asset {current_url} ({reason_label}): {}; browser verification is not available in this stage",
-                            signal.evidence
-                        );
-                        let failed = self
-                            .store
-                            .fail_url_claim(
-                                &claim.url_key,
-                                &claim.lease_token,
-                                &message,
-                                Some(signal.status),
-                                &attempt_finished,
-                            )
-                            .await?;
-                        if failed {
-                            emit_log(self.store, self.emitter, LogLevel::Warn, message).await?;
+                    match self
+                        .handle_http_challenge(
+                            &claim,
+                            &current_url,
+                            &current_host,
+                            &origin,
+                            signal,
+                            ttl_refreshed,
+                        )
+                        .await?
+                    {
+                        ChallengeDecision::Retry | ChallengeDecision::BrowserOnly => {
+                            retries_in_hop = 0;
+                            continue;
                         }
-                        return Ok(ProcessOutcome::Continue);
+                        ChallengeDecision::Continue | ChallengeDecision::Excluded => {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        ChallengeDecision::Cancelled => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
                     }
-                    let skipped = self
-                        .store
-                        .skip_url_claim(
-                            &claim.url_key,
-                            &claim.lease_token,
-                            "blocked_challenge",
-                            &attempt_finished,
-                        )
-                        .await?;
-                    if skipped {
-                        emit_log(
-                            self.store,
-                            self.emitter,
-                            LogLevel::Warn,
-                            format!(
-                                "Challenge detected for asset {current_url} ({reason_label}): {}; browser fallback disabled, URL skipped",
-                                signal.evidence
-                            ),
-                        )
-                        .await?;
-                    }
-                    return Ok(ProcessOutcome::Continue);
                 }
                 AttemptOutcome::Failure(failure) => {
                     let outcome_label = match failure.kind {
@@ -3129,6 +4472,7 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
+                    self.resolve_http_retry_success(&current_url).await?;
                     let failed = self
                         .store
                         .fail_url_claim(
@@ -3236,6 +4580,7 @@ async fn run_supervisor(
     } else {
         None
     };
+    let run_clock = clock_for_domain(&config.registrable_domain);
     let mut context = RunContext {
         store,
         emitter,
@@ -3249,6 +4594,9 @@ async fn run_supervisor(
         gate,
         pacer: Arc::new(OriginPacer::new()),
         browser,
+        clock: run_clock,
+        verification_retry: None,
+        deferred_responders: Vec::new(),
     };
 
     let mut cancelled = false;
@@ -3282,9 +4630,26 @@ async fn run_supervisor(
                 .await;
             continue;
         }
+        let cancelled_claim = context.control.is_cancelled();
         let outcome = match claim.kind {
-            UrlKind::Asset => context.process_asset_claim(claim).await?,
-            UrlKind::Page => context.process_claim(claim).await?,
+            UrlKind::Asset => context.process_asset_claim(claim).await,
+            UrlKind::Page => context.process_claim(claim).await,
+        };
+        let outcome = match outcome {
+            Ok(outcome) => {
+                let owner_cancelled =
+                    cancelled_claim || matches!(outcome, ProcessOutcome::Cancelled);
+                context
+                    .settle_verification_retry(owner_cancelled, None)
+                    .await?;
+                context.control.mark_excluded_hosts_handled();
+                outcome
+            }
+            Err(error) => {
+                let _ = context.settle_verification_retry(true, Some(&error)).await;
+                context.control.mark_excluded_hosts_handled();
+                return Err(error);
+            }
         };
         match outcome {
             ProcessOutcome::Continue => {
@@ -3299,6 +4664,11 @@ async fn run_supervisor(
         }
     }
 
+    let pending_before_terminal = store.snapshot()?.pending_verification;
+    if pending_before_terminal.is_some() {
+        control.bump_verification_epoch();
+        store.set_pending_verification(None).await?;
+    }
     let terminal_state = if cancelled {
         RunState::Cancelled
     } else {
@@ -3310,6 +4680,12 @@ async fn run_supervisor(
             RunState::Completed
         }
     };
+    control
+        .reject_verification_requests(
+            terminal_state,
+            "apply verification command after the run reached a terminal state",
+        )
+        .await;
     let final_log = if cancelled {
         "Run cancelled".to_owned()
     } else {
@@ -3569,6 +4945,9 @@ mod tests {
             gate: &gate,
             pacer,
             browser: &mut browser,
+            clock: clock_for_domain("example.test"),
+            verification_retry: None,
+            deferred_responders: Vec::new(),
         };
         let extras = CommitExtras {
             staged_artifacts: vec![StagedArtifact {

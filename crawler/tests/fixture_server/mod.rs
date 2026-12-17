@@ -114,6 +114,8 @@ pub struct RecordedRequest {
     pub path: String,
     pub query: Option<String>,
     pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+    pub headers: Vec<(String, String)>,
     pub at: Instant,
 }
 
@@ -305,6 +307,21 @@ async fn handle_request(State(state): State<Arc<FixtureState>>, request: Request
         .get("cookie")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let user_agent = request
+        .headers()
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let headers = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().ok()?.to_owned(),
+            ))
+        })
+        .collect();
     let uri = request.uri().clone();
     let path = uri.path().to_owned();
     let query = uri.query().map(str::to_owned);
@@ -315,6 +332,8 @@ async fn handle_request(State(state): State<Arc<FixtureState>>, request: Request
             path: path.clone(),
             query: query.clone(),
             cookie,
+            user_agent,
+            headers,
             at: Instant::now(),
         });
     }

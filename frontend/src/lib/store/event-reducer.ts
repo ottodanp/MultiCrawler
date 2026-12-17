@@ -1,12 +1,31 @@
-import type { AppEvent, LogEntry, RunSummary } from "@/lib/ipc/types";
+import type {
+  AppEvent,
+  BatchProgressEvent,
+  LogEntry,
+  RunSummary,
+  VerificationOutcome,
+} from "@/lib/ipc/types";
 
 export const LOG_RING_CAPACITY = 500;
+
+export interface VerificationOutcomeRecord {
+  host: string;
+  outcome: VerificationOutcome;
+  seq: number;
+}
 
 export interface EventReducerState {
   runs: RunSummary[];
   runSeq: Record<string, number>;
   runLogs: Record<string, LogEntry[]>;
   lastEvent: AppEvent | null;
+  /** Latest verification outcome per run and host, ordered by event seq. */
+  verificationOutcomes?: Record<
+    string,
+    Record<string, VerificationOutcomeRecord>
+  >;
+  /** Latest non-run-scoped `batch_progress` hint per batch id. */
+  batchProgress?: Record<string, BatchProgressEvent>;
 }
 
 /**
@@ -91,10 +110,55 @@ function updateRun(
     if (run.run_id !== runId) {
       return run;
     }
-    changed = true;
-    return patch(run);
+    const patched = patch(run);
+    if (patched !== run) {
+      changed = true;
+    }
+    return patched;
   });
   return changed ? next : runs;
+}
+
+function setVerificationOutcome<S extends EventReducerState>(
+  state: S,
+  runId: string,
+  host: string,
+  outcome: VerificationOutcome,
+  seq: number,
+): S {
+  const allRuns = state.verificationOutcomes ?? {};
+  const forRun = allRuns[runId] ?? {};
+  return {
+    ...state,
+    verificationOutcomes: {
+      ...allRuns,
+      [runId]: {
+        ...forRun,
+        [host]: { host, outcome, seq },
+      },
+    },
+  };
+}
+
+function clearVerificationOutcomeForHost<S extends EventReducerState>(
+  state: S,
+  runId: string,
+  host: string,
+): S {
+  const allRuns = state.verificationOutcomes;
+  const forRun = allRuns?.[runId];
+  if (!allRuns || !forRun || !(host in forRun)) {
+    return state;
+  }
+  const rest = { ...forRun };
+  delete rest[host];
+  const nextAll = { ...allRuns };
+  if (Object.keys(rest).length === 0) {
+    delete nextAll[runId];
+  } else {
+    nextAll[runId] = rest;
+  }
+  return { ...state, verificationOutcomes: nextAll };
 }
 
 /**
@@ -107,7 +171,14 @@ export function applyAppEvent<S extends EventReducerState>(
   event: AppEvent,
 ): S {
   if (event.type === "batch_progress") {
-    return { ...state, lastEvent: event };
+    return {
+      ...state,
+      lastEvent: event,
+      batchProgress: {
+        ...(state.batchProgress ?? {}),
+        [event.batch_id]: event,
+      },
+    };
   }
 
   const runId = event.run_id;
@@ -197,21 +268,33 @@ export function applyAppEvent<S extends EventReducerState>(
           reason: event.reason,
         },
       }));
-      return { ...nextBase, runs };
+      // A fresh requirement supersedes any prior failed or resolved status
+      // for that host, so the waiting/error state starts clean.
+      return clearVerificationOutcomeForHost(
+        { ...nextBase, runs },
+        runId,
+        event.host,
+      );
     }
     case "verification_resolved": {
       // A failed verification keeps the run awaiting verification with the
       // same pending record and attempt count so retry/skip/pause/cancel stay
-      // available. Other outcomes resolve the pending record.
+      // available; the failure status is recorded for inline row/banner text.
       if (event.outcome === "failed") {
-        return nextBase;
+        return setVerificationOutcome(nextBase, runId, event.host, event.outcome, event.seq);
       }
       const runs = updateRun(state.runs, runId, (run) =>
         run.pending_verification?.host === event.host
           ? { ...run, pending_verification: null }
           : run,
       );
-      return { ...nextBase, runs };
+      return setVerificationOutcome(
+        { ...nextBase, runs },
+        runId,
+        event.host,
+        event.outcome,
+        event.seq,
+      );
     }
   }
 }

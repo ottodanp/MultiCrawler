@@ -22,8 +22,9 @@ use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
 pub use queries::{
     ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
     CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, FinalPageAccount,
-    NewRun, PageCommitData, PendingArtifact, PendingArtifactOutcome, RobotsOutcome, ScanInsert,
-    StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot, max_event_seq, run_progress,
+    NewRun, OriginVerificationState, PageCommitData, PendingArtifact, PendingArtifactOutcome,
+    RobotsOutcome, ScanInsert, SessionMetadata, StoredRun, UrlCompletion, UrlKind, load_run,
+    load_run_snapshot, max_event_seq, run_progress,
 };
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -39,6 +40,7 @@ struct StoreInner {
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     export_lock: tokio::sync::Mutex<()>,
     redaction_values: RwLock<Vec<String>>,
+    short_redaction_values: RwLock<Vec<String>>,
 }
 
 impl Drop for StoreInner {
@@ -126,6 +128,7 @@ impl Store {
                 writer_thread: Mutex::new(Some(thread)),
                 export_lock: tokio::sync::Mutex::new(()),
                 redaction_values: RwLock::new(Vec::new()),
+                short_redaction_values: RwLock::new(Vec::new()),
             }),
         })
     }
@@ -201,11 +204,64 @@ impl Store {
                     .filter(|value| !value.is_empty()),
             );
         }
+        if let Ok(mut short) = self.inner.short_redaction_values.write() {
+            short.clear();
+        }
+    }
+
+    /// Add more secret values (for example harvested cookie values) to the
+    /// redaction set without replacing imported-cookie redactions.
+    pub fn add_redaction_values(&self, values: Vec<String>) {
+        if let Ok(mut current) = self.inner.redaction_values.write() {
+            for value in values {
+                let trimmed = value.trim().to_owned();
+                if !trimmed.is_empty() && !current.contains(&trimmed) {
+                    current.push(trimmed);
+                }
+            }
+        }
+    }
+
+    /// Add short secret values scrubbed only in secret/header/cookie contexts.
+    pub fn add_short_redaction_values(&self, values: Vec<String>) {
+        if let Ok(mut current) = self.inner.short_redaction_values.write() {
+            for value in values {
+                let trimmed = value.trim().to_owned();
+                if !trimmed.is_empty() && !current.contains(&trimmed) {
+                    current.push(trimmed);
+                }
+            }
+        }
+    }
+
+    /// Add grouped cookie redaction rules from imported or harvested cookies.
+    pub(crate) fn add_cookie_redaction(&self, redaction: crate::cookies::CookieRedaction) {
+        self.add_redaction_values(redaction.global);
+        self.add_short_redaction_values(redaction.short);
+    }
+
+    /// Redact any known secret values and sensitive header lines from text.
+    #[must_use]
+    pub fn redact_text(&self, message: &str) -> String {
+        let values = self
+            .inner
+            .redaction_values
+            .read()
+            .map(|values| values.clone())
+            .unwrap_or_default();
+        let short = self
+            .inner
+            .short_redaction_values
+            .read()
+            .map(|values| values.clone())
+            .unwrap_or_default();
+        crate::cookies::redact_sensitive_text_with_short(message, &values, &short)
     }
 
     /// Convenience helper deriving redaction values from in-memory run secrets.
     pub fn set_redaction_secrets(&self, secrets: &RunSecrets) {
-        self.set_redaction_values(crate::cookies::secret_values(secrets));
+        self.set_redaction_values(Vec::new());
+        self.add_cookie_redaction(crate::cookies::secret_redaction(secrets));
     }
 
     /// Initialize the run row and queue the seed URL.
@@ -527,15 +583,7 @@ impl Store {
         level: LogLevel,
         message: &str,
     ) -> Result<crate::events::LogEntry, CrawlError> {
-        let redacted = crate::cookies::redact_sensitive_text(
-            message,
-            &self
-                .inner
-                .redaction_values
-                .read()
-                .map(|values| values.clone())
-                .unwrap_or_default(),
-        );
+        let redacted = self.redact_text(message);
         let at = now_timestamp();
         self.write(move |connection| queries::append_log(connection, level, &redacted, &at))
             .await
@@ -591,6 +639,7 @@ impl Store {
         at: &str,
     ) -> Result<(), CrawlError> {
         let at = at.to_owned();
+        let error_summary = error_summary.map(|summary| self.redact_text(&summary));
         self.write(move |connection| {
             queries::set_run_state(
                 connection,
@@ -601,6 +650,66 @@ impl Store {
             )
         })
         .await
+    }
+
+    /// Persist or clear the run's pending verification record.
+    pub async fn set_pending_verification(
+        &self,
+        pending: Option<crate::events::PendingVerification>,
+    ) -> Result<(), CrawlError> {
+        self.write(move |connection| {
+            queries::set_pending_verification(connection, pending.as_ref())
+        })
+        .await
+    }
+
+    /// Load persisted challenge state for one origin.
+    pub fn load_origin_verification(
+        &self,
+        origin: &str,
+    ) -> Result<Option<OriginVerificationState>, CrawlError> {
+        let origin = origin.to_owned();
+        self.read(move |connection| queries::load_origin_verification(connection, &origin))
+    }
+
+    /// Persist challenge state for one origin.
+    pub async fn set_origin_verification(
+        &self,
+        state: OriginVerificationState,
+        at: &str,
+    ) -> Result<(), CrawlError> {
+        let at = at.to_owned();
+        self.write(move |connection| queries::upsert_origin_verification(connection, &state, &at))
+            .await
+    }
+
+    /// Skip queued and in-flight URLs belonging to one origin.
+    pub async fn skip_origin_queued_urls(
+        &self,
+        origin: &str,
+        host: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<u64, CrawlError> {
+        let origin = origin.to_owned();
+        let host = host.to_owned();
+        let reason = reason.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            queries::skip_origin_queued_urls(connection, &origin, &host, &reason, &now)
+        })
+        .await
+    }
+
+    /// Persist secret-free browser session metadata.
+    pub async fn set_session_metadata(&self, metadata: SessionMetadata) -> Result<(), CrawlError> {
+        self.write(move |connection| queries::set_session_metadata(connection, &metadata))
+            .await
+    }
+
+    /// Load secret-free browser session metadata.
+    pub fn session_metadata(&self) -> Result<SessionMetadata, CrawlError> {
+        self.read(queries::load_session_metadata)
     }
 
     /// Update manifest export generation.

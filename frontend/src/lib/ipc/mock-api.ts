@@ -55,6 +55,7 @@ import type {
   StartRunResult,
   SubdomainList,
   SubdomainRecord,
+  VerificationOutcome,
 } from "./types";
 
 const TERMINAL_STATES: ReadonlySet<RunState> = new Set([
@@ -211,6 +212,7 @@ export class MockApi implements MultiCrawlerApi {
   ]);
   private files: FileListing = clone(fixtureFileListing);
   private nextSequence = 1000;
+  private runEventSeq = new Map<string, number>();
   private subscriber: ((event: AppEvent) => void) | null = null;
 
   private nextMockId(): string {
@@ -388,7 +390,102 @@ export class MockApi implements MultiCrawlerApi {
   }
 
   emit(event: AppEvent): void {
+    if (event.type === "batch_progress") {
+      this.applyEventToState(event);
+      this.subscriber?.(event);
+      return;
+    }
+    const current = this.runEventSeq.get(event.run_id) ?? 0;
+    if (event.seq > current) {
+      this.runEventSeq.set(event.run_id, event.seq);
+      this.applyEventToState(event);
+    }
+    // Even a stale/duplicate event is forwarded so tests can exercise the
+    // store's own seq fence; authoritative mock state only moves forward.
     this.subscriber?.(event);
+  }
+
+  private applyEventToState(event: AppEvent): void {
+    if (event.type === "batch_progress") {
+      return;
+    }
+    const run = this.runs.find((candidate) => candidate.run_id === event.run_id);
+    if (!run) {
+      return;
+    }
+    switch (event.type) {
+      case "run_state_changed": {
+        run.state = event.state;
+        run.pause_reason = event.pause_reason;
+        run.error_summary = event.error_summary;
+        if (
+          run.started_at === null &&
+          (event.state === "running" || event.state === "awaiting_verification")
+        ) {
+          run.started_at = event.at;
+        }
+        if (isTerminal(event.state)) {
+          run.finished_at = event.at;
+          run.pending_verification = null;
+        }
+        return;
+      }
+      case "run_progress": {
+        run.state = event.state;
+        run.progress = {
+          ...run.progress,
+          queued: event.queued,
+          in_flight: event.in_flight,
+          done: event.done,
+          failed: event.failed,
+          skipped: event.skipped,
+          excluded: event.excluded,
+          pages_per_second:
+            event.pages_per_second !== undefined
+              ? event.pages_per_second
+              : run.progress.pages_per_second,
+          active_hosts: event.active_hosts,
+        };
+        return;
+      }
+      case "run_finished": {
+        run.state = event.state;
+        run.output_dir = event.output_dir;
+        run.progress = clone(event.progress);
+        run.pause_reason = null;
+        run.pending_verification = null;
+        run.finished_at ??= FIXTURE_UPDATED_AT;
+        return;
+      }
+      case "verification_required": {
+        if (isTerminal(run.state)) {
+          return;
+        }
+        run.pending_verification = {
+          host: event.host,
+          origin: event.origin,
+          attempt: event.attempt,
+          reason: event.reason,
+        };
+        if (run.state !== "paused") {
+          run.state = "awaiting_verification";
+        }
+        return;
+      }
+      case "verification_resolved": {
+        if (event.outcome !== "failed") {
+          if (run.pending_verification?.host === event.host) {
+            run.pending_verification = null;
+          }
+          if (run.state === "awaiting_verification") {
+            run.state = "running";
+          }
+        }
+        return;
+      }
+      default:
+        return;
+    }
   }
 
   emitSequence(events: readonly AppEvent[]): void {
@@ -399,6 +496,73 @@ export class MockApi implements MultiCrawlerApi {
 
   replayFixtureEvents(): void {
     this.emitSequence(fixtureEvents);
+  }
+
+  private nextRunSeq(runId: string, seq?: number): number {
+    if (seq !== undefined) {
+      return seq;
+    }
+    // emit() advances the stored sequence when the event is applied.
+    return (this.runEventSeq.get(runId) ?? 0) + 1;
+  }
+
+  /**
+   * Test helper: persist a pending verification record without emitting an
+   * event, matching a reload that reads authoritative `get_run` state.
+   */
+  setPendingVerification(
+    runId: string,
+    pending: RunSummary["pending_verification"],
+  ): void {
+    const run = this.requireRun(runId);
+    run.pending_verification = pending ? clone(pending) : null;
+    if (pending && !isTerminal(run.state) && run.state !== "paused") {
+      run.state = "awaiting_verification";
+    }
+  }
+
+  /** Test helper: emit verification_required and persist matching run state. */
+  emitVerificationRequired(
+    runId: string,
+    pending: NonNullable<RunSummary["pending_verification"]> = clone(
+      fixturePendingVerification,
+    ),
+    seq?: number,
+  ): void {
+    this.requireRun(runId);
+    this.emit({
+      type: "verification_required",
+      run_id: runId,
+      seq: this.nextRunSeq(runId, seq),
+      host: pending.host,
+      origin: pending.origin,
+      attempt: pending.attempt,
+      reason: pending.reason,
+    });
+  }
+
+  /** Test helper: emit verification_resolved and persist matching run state. */
+  emitVerificationResolved(
+    runId: string,
+    outcome: VerificationOutcome,
+    host?: string,
+    seq?: number,
+  ): void {
+    const run = this.requireRun(runId);
+    const targetHost = host ?? run.pending_verification?.host ?? fixturePendingVerification.host;
+    this.emit({
+      type: "verification_resolved",
+      run_id: runId,
+      seq: this.nextRunSeq(runId, seq),
+      host: targetHost,
+      outcome,
+    });
+  }
+
+  /** Test helper: set deterministic session status (never holds a secret). */
+  seedSessionStatus(siteId: string, status: SessionStatus): void {
+    this.requireSite(siteId);
+    this.sessionStatuses.set(siteId, clone(status));
   }
 
   async getAppSettings(): Promise<AppSettings> {
@@ -1063,10 +1227,27 @@ export class MockApi implements MultiCrawlerApi {
 
   async beginVerification(runId: string): Promise<null> {
     const run = this.requireRun(runId);
+    const config = this.configs.get(runId);
+    if (config && !config.browser_fallback_enabled) {
+      this.failure(
+        "invalid_state",
+        "Browser fallback is disabled for this site",
+        "run_id",
+      );
+    }
     if (isTerminal(run.state)) {
       this.failure("invalid_state", "Run is already terminal", "run_id");
     }
-    run.state = "awaiting_verification";
+    if (run.state === "paused") {
+      this.failure(
+        "invalid_state",
+        "Run is paused and cannot open verification",
+        "run_id",
+      );
+    }
+    if (run.state !== "awaiting_verification") {
+      this.failure("invalid_state", "Run is not awaiting verification", "run_id");
+    }
     if (!run.pending_verification) {
       run.pending_verification = clone(fixturePendingVerification);
     }
@@ -1078,8 +1259,14 @@ export class MockApi implements MultiCrawlerApi {
     if (run.state !== "awaiting_verification") {
       this.failure("invalid_state", "Run is not awaiting verification", "run_id");
     }
-    run.pending_verification = null;
-    run.state = "running";
+    const host = run.pending_verification?.host ?? fixturePendingVerification.host;
+    this.emit({
+      type: "verification_resolved",
+      run_id: runId,
+      seq: this.nextRunSeq(runId),
+      host,
+      outcome: "resumed",
+    });
     return null;
   }
 
@@ -1088,8 +1275,14 @@ export class MockApi implements MultiCrawlerApi {
     if (run.state !== "awaiting_verification") {
       this.failure("invalid_state", "Run is not awaiting verification", "run_id");
     }
-    run.pending_verification = null;
-    run.state = "running";
+    const host = run.pending_verification?.host ?? fixturePendingVerification.host;
+    this.emit({
+      type: "verification_resolved",
+      run_id: runId,
+      seq: this.nextRunSeq(runId),
+      host,
+      outcome: "skipped",
+    });
     return null;
   }
 
