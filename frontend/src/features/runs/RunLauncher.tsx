@@ -15,6 +15,7 @@ export interface RunLauncherProps {
   onStartError: (error: unknown) => void;
   onStarted: (result: StartRunResult) => void;
   disabled?: boolean;
+  id?: string;
 }
 
 export function RunLauncher({
@@ -27,6 +28,7 @@ export function RunLauncher({
   onStartError,
   onStarted,
   disabled = false,
+  id,
 }: RunLauncherProps) {
   const api = useMultiCrawlerApi();
   const [pending, setPending] = useState(false);
@@ -65,6 +67,7 @@ export function RunLauncher({
 
   return (
     <Button
+      id={id}
       type="button"
       variant="primary"
       prefixIcon="play"

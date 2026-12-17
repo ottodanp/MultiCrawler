@@ -20,6 +20,7 @@ export type Route =
   | { view: "site"; siteId: string }
   | { view: "batch"; batchId: string }
   | { view: "run"; runId: string; tab: RunTab }
+  | { view: "chart-fullscreen"; runId: string }
   | { view: "history" }
   | { view: "patterns" }
   | { view: "settings" };
@@ -89,6 +90,15 @@ export function parseHash(hash: string): Route {
     return { view: "run", runId: parts[1], tab };
   }
 
+  if (
+    parts.length === 4 &&
+    parts[0] === "runs" &&
+    parts[2] === "chart" &&
+    parts[3] === "fullscreen"
+  ) {
+    return { view: "chart-fullscreen", runId: parts[1] };
+  }
+
   return DASHBOARD;
 }
 
@@ -108,6 +118,8 @@ export function routeToHash(route: Route): string {
       return `#/batches/${encodeURIComponent(route.batchId)}`;
     case "run":
       return `#/runs/${encodeURIComponent(route.runId)}/${route.tab}`;
+    case "chart-fullscreen":
+      return `#/runs/${encodeURIComponent(route.runId)}/chart/fullscreen`;
     case "history":
       return "#/history";
     case "patterns":
@@ -143,6 +155,7 @@ export function routeNavKey(route: Route): TopLevelNavKey | null {
       return "settings";
     case "batch":
     case "run":
+    case "chart-fullscreen":
       return null;
   }
 }
@@ -163,6 +176,8 @@ export function routeTitle(route: Route): string {
       return "Batch";
     case "run":
       return "Run details";
+    case "chart-fullscreen":
+      return "Chart";
     case "history":
       return "History";
     case "patterns":

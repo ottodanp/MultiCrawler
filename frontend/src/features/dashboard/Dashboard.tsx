@@ -1,8 +1,10 @@
 "use client";
 
 import { Column, Feedback, Row, Text } from "@once-ui-system/core";
+import { useMemo } from "react";
 import { ViewShell } from "@/components/view-shell";
 import { BatchComposer } from "@/features/batches/BatchComposer";
+import { formatBytes } from "@/lib/format-bytes";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { useAppStore } from "@/lib/store/app-store";
 
@@ -18,9 +20,13 @@ function defaultNavigate(route: Route) {
 function SummaryTile({
   label,
   value,
+  title,
+  valueId,
 }: {
   label: string;
   value: string | number;
+  title?: string;
+  valueId?: string;
 }) {
   return (
     <Column
@@ -31,11 +37,14 @@ function SummaryTile({
       radius="l"
       padding="16"
       gap="4"
+      title={title}
     >
       <Text textVariant="label-default-s" onBackground="neutral-weak">
         {label}
       </Text>
-      <Text textVariant="display-strong-xs">{value}</Text>
+      <Text textVariant="display-strong-xs">
+        {valueId ? <span id={valueId}>{value}</span> : value}
+      </Text>
     </Column>
   );
 }
@@ -47,6 +56,17 @@ export interface DashboardProps {
 export function Dashboard({ navigate }: DashboardProps) {
   const { state } = useAppStore();
   const go = navigate ?? defaultNavigate;
+  const sessionDownloadedTotal = useMemo(
+    () =>
+      Object.values(state.sessionDownloadedBytes).reduce(
+        (sum, bytes) =>
+          sum + (Number.isFinite(bytes) && bytes > 0 ? bytes : 0),
+        0,
+      ),
+    [state.sessionDownloadedBytes],
+  );
+  const downloadedTitle =
+    "Decoded HTTP response bodies fetched by the crawler this app session; browser-rendered document and asset traffic is excluded.";
 
   return (
     <ViewShell
@@ -70,10 +90,21 @@ export function Dashboard({ navigate }: DashboardProps) {
         <SummaryTile label="Pattern sets" value={state.patternSets.length} />
         <SummaryTile label="Runs" value={state.runs.length} />
         <SummaryTile
+          label="Downloaded this session"
+          value={formatBytes(sessionDownloadedTotal)}
+          title={downloadedTitle}
+          valueId="mc-dashboard-downloaded-value"
+        />
+        <SummaryTile
           label="Contract"
           value={state.appInfo ? `v${state.appInfo.contract_version}` : "—"}
         />
       </Row>
+      <Text textVariant="body-default-xs" onBackground="neutral-weak">
+        Downloaded this session counts decoded HTTP response bodies fetched by
+        the crawler in this app session; browser-rendered document and asset
+        traffic is excluded. Values reset when the app restarts.
+      </Text>
       <BatchComposer navigate={go} />
     </ViewShell>
   );

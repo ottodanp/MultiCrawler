@@ -331,15 +331,17 @@ export function PatternSetEditor({
         {initialSet ? "Edit pattern set" : "New pattern set"}
       </Heading>
 
-      <Input
-        id="pattern-set-name"
-        label="Set name"
-        value={name}
-        disabled={saving}
-        onChange={(event) => updateName(event.target.value)}
-        error={Boolean(errors.name)}
-        errorMessage={errors.name}
-      />
+      <div id="pattern-set-name">
+        <Input
+          id="mc-pattern-name"
+          label="Set name"
+          value={name}
+          disabled={saving}
+          onChange={(event) => updateName(event.target.value)}
+          error={Boolean(errors.name)}
+          errorMessage={errors.name}
+        />
+      </div>
 
       <Column fillWidth gap="8">
         <Text textVariant="label-strong-s">Patterns</Text>
@@ -368,6 +370,7 @@ export function PatternSetEditor({
 
         <Row gap="8" wrap>
           <Button
+            id="mc-pattern-add"
             type="button"
             variant="secondary"
             prefixIcon="plus"
@@ -388,6 +391,7 @@ export function PatternSetEditor({
 
       <Row gap="8" wrap vertical="center">
         <Button
+          id="mc-pattern-save"
           type="button"
           variant="primary"
           label="Save pattern set"
@@ -399,6 +403,7 @@ export function PatternSetEditor({
           }}
         />
         <Button
+          id="mc-pattern-cancel"
           type="button"
           variant="secondary"
           label="Cancel"

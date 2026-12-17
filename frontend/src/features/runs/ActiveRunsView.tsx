@@ -336,7 +336,11 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
                   batchId: run.batch_id,
                 };
                 return (
-                  <tr key={run.run_id} data-run-id={run.run_id}>
+                  <tr
+                    key={run.run_id}
+                    id={`mc-active-run-${run.run_id}`}
+                    data-run-id={run.run_id}
+                  >
                     <td style={tdStyle}>
                       <Column gap="2">
                         <Text textVariant="body-strong-s">
@@ -450,6 +454,7 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
                     <td style={tdStyle}>
                       <Column gap="8">
                         <a
+                          id={`mc-active-run-open-${run.run_id}`}
                           href={routeToHash(runRoute)}
                           style={linkStyle}
                           onClick={(event) => {

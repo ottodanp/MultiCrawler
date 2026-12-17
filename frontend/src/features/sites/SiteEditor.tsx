@@ -240,6 +240,7 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
             )}
             <Row>
               <Button
+                id="mc-site-back"
                 variant="secondary"
                 label="Back to sites"
                 onClick={() => go({ view: "sites" })}
@@ -319,6 +320,7 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
 
       <Row gap="8" wrap vertical="center">
         <Button
+          id="mc-site-save"
           type="button"
           variant="secondary"
           label="Save"
@@ -330,6 +332,7 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
           }}
         />
         <RunLauncher
+          id="mc-site-start-run"
           siteId={baseSite?.site_id ?? null}
           dirty={dirty}
           validate={validateForSubmit}
@@ -341,6 +344,7 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
           disabled={saving}
         />
         <Button
+          id="mc-site-back"
           type="button"
           variant="tertiary"
           label="Back to sites"

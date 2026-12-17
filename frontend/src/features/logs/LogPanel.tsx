@@ -235,7 +235,7 @@ export function LogPanel({
       : "Jump to latest";
 
   return (
-    <Column fillWidth gap="8">
+    <Column id="mc-log-panel" fillWidth gap="8">
       <Row fillWidth gap="8" vertical="center" horizontal="between" wrap>
         <Row gap="8" vertical="center" wrap>
           {hasOlder || loadingOlder ? (

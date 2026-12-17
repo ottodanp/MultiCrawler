@@ -515,4 +515,25 @@ describe("History view", () => {
     });
     expect(site.registrable_domain).toBe("history-fixture.test");
   });
+
+  it("navigates to the chart tab from the History View chart action", async () => {
+    const api = new MockApi();
+    const run = api.seedRun(
+      runFixture({
+        run_id: "run-history-chart",
+        site_name: "History Chart Site",
+        state: "completed",
+        started_at: "2026-01-15T12:00:00.000Z",
+        finished_at: "2026-01-15T12:30:00.000Z",
+      }),
+    );
+    renderHistory(api);
+    expect(await screen.findByText("History Chart Site")).toBeTruthy();
+    const row = rowFor("History Chart Site");
+    expect(within(row).getByRole("button", { name: "Open folder" })).toBeTruthy();
+    fireEvent.click(within(row).getByRole("button", { name: "View chart" }));
+    await waitFor(() => {
+      expect(window.location.hash).toBe(`#/runs/${run.run_id}/chart`);
+    });
+  });
 });
