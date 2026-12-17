@@ -1,6 +1,9 @@
 //! KTD4 HTTP client: manual redirects, retries, timeouts, header ceilings,
 //! decompression, cookie jar, challenge signals, and a streamed body cap.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -34,6 +37,30 @@ pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 const CHALLENGE_PREFIX_LIMIT: usize = 64 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static TEST_HOST_OVERRIDES: OnceLock<RwLock<HashMap<String, SocketAddr>>> = OnceLock::new();
+
+/// Register a loopback host override for fixture-server tests.
+///
+/// Only hosts explicitly registered here are overridden; production runs never
+/// register any.
+#[doc(hidden)]
+pub fn register_test_host_override(host: &str, addr: SocketAddr) {
+    let overrides = TEST_HOST_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut map) = overrides.write() {
+        map.insert(host.trim().to_ascii_lowercase(), addr);
+    }
+}
+
+/// Remove all fixture-server host overrides.
+#[doc(hidden)]
+pub fn clear_test_host_overrides() {
+    if let Some(overrides) = TEST_HOST_OVERRIDES.get()
+        && let Ok(mut map) = overrides.write()
+    {
+        map.clear();
+    }
+}
 
 /// Per-attempt timeout configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +249,7 @@ impl HttpSession {
             HttpTimeouts::default(),
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
+            true,
         )
     }
 
@@ -238,6 +266,28 @@ impl HttpSession {
             timeouts,
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
+            true,
+        )
+    }
+
+    /// Build a cookieless session for robots.txt fetches.
+    pub fn for_robots(spec: &CrawlRunSpec) -> Result<Self, CrawlError> {
+        Self::for_robots_with_timeouts(spec, HttpTimeouts::default())
+    }
+
+    /// Build a cookieless session for robots.txt fetches with custom timeouts.
+    pub fn for_robots_with_timeouts(
+        spec: &CrawlRunSpec,
+        timeouts: HttpTimeouts,
+    ) -> Result<Self, CrawlError> {
+        let start_url = normalize_root_url(&spec.root_url)?;
+        Self::build(
+            &start_url,
+            &RunSecrets::default(),
+            timeouts,
+            MAX_BODY_BYTES,
+            HTTP1_MAX_HEADERS,
+            false,
         )
     }
 
@@ -247,20 +297,28 @@ impl HttpSession {
         timeouts: HttpTimeouts,
         max_body_bytes: usize,
         http1_max_headers: usize,
+        use_cookies: bool,
     ) -> Result<Self, CrawlError> {
-        let cookie_jar = build_cookie_jar(start_url, secrets);
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .cookie_provider(cookie_jar)
             .user_agent(USER_AGENT)
             .http1_max_headers(http1_max_headers)
-            .connect_timeout(timeouts.connect)
-            .build()
-            .map_err(|error| CrawlError::Storage {
-                path: None,
-                message: format!("failed to build HTTP client: {error}"),
-            })?;
+            .connect_timeout(timeouts.connect);
+        if use_cookies {
+            builder = builder.cookie_provider(build_cookie_jar(start_url, secrets));
+        }
+        if let Some(overrides) = TEST_HOST_OVERRIDES.get()
+            && let Ok(map) = overrides.read()
+        {
+            for (host, addr) in map.iter() {
+                builder = builder.resolve(host, *addr);
+            }
+        }
+        let client = builder.build().map_err(|error| CrawlError::Storage {
+            path: None,
+            message: format!("failed to build HTTP client: {error}"),
+        })?;
         Ok(Self {
             client,
             timeouts,
@@ -270,13 +328,34 @@ impl HttpSession {
 
     /// Execute one HTTP request attempt without following redirects.
     pub async fn fetch_once(&self, url: &Url) -> AttemptOutcome {
-        match tokio::time::timeout(self.timeouts.total, self.fetch_once_inner(url)).await {
+        match tokio::time::timeout(
+            self.timeouts.total,
+            self.fetch_once_inner(url, BodyLimit::Cap),
+        )
+        .await
+        {
             Ok(outcome) => outcome,
             Err(_) => retry_timeout(TimeoutKind::Total, None, self.timeouts.total),
         }
     }
 
-    async fn fetch_once_inner(&self, url: &Url) -> AttemptOutcome {
+    /// Execute one request and keep at most `max_bytes` of the decoded body.
+    ///
+    /// Used for robots.txt, where RFC 9309 requires parsing at least the first
+    /// 500 KiB rather than discarding oversized 2xx files as failures.
+    pub async fn fetch_once_truncated(&self, url: &Url, max_bytes: usize) -> AttemptOutcome {
+        match tokio::time::timeout(
+            self.timeouts.total,
+            self.fetch_once_inner(url, BodyLimit::Truncate(max_bytes)),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => retry_timeout(TimeoutKind::Total, None, self.timeouts.total),
+        }
+    }
+
+    async fn fetch_once_inner(&self, url: &Url, body_limit: BodyLimit) -> AttemptOutcome {
         let request = self.client.get(url.clone());
         let response =
             match tokio::time::timeout(self.timeouts.response_headers, request.send()).await {
@@ -328,7 +407,7 @@ impl HttpSession {
                 });
             }
             if status == 403 {
-                return match self.read_body(response, status).await {
+                return match self.read_body(response, status, body_limit).await {
                     BodyRead::Complete(body) => {
                         if let Some(marker) = challenge_body_evidence(&body) {
                             AttemptOutcome::Challenge(ChallengeSignal {
@@ -378,7 +457,7 @@ impl HttpSession {
             });
         }
 
-        match self.read_body(response, status).await {
+        match self.read_body(response, status, body_limit).await {
             BodyRead::Complete(body) => AttemptOutcome::Response(FetchResponse {
                 status,
                 url: final_url,
@@ -389,8 +468,14 @@ impl HttpSession {
         }
     }
 
-    async fn read_body(&self, mut response: reqwest::Response, status: u16) -> BodyRead {
-        if let Some(length) = response.content_length()
+    async fn read_body(
+        &self,
+        mut response: reqwest::Response,
+        status: u16,
+        body_limit: BodyLimit,
+    ) -> BodyRead {
+        if matches!(body_limit, BodyLimit::Cap)
+            && let Some(length) = response.content_length()
             && length > self.max_body_bytes as u64
         {
             return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
@@ -412,15 +497,32 @@ impl HttpSession {
                     return BodyRead::Outcome(classify_body_error(error, Some(status)));
                 }
                 Ok(Ok(None)) => break,
-                Ok(Ok(Some(chunk))) => {
-                    if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
-                        return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
-                            kind: FetchFailureKind::BodyTooLarge,
-                            message: format!("response body exceeds {} bytes", self.max_body_bytes),
-                        }));
+                Ok(Ok(Some(chunk))) => match body_limit {
+                    BodyLimit::Cap => {
+                        if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
+                            return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
+                                kind: FetchFailureKind::BodyTooLarge,
+                                message: format!(
+                                    "response body exceeds {} bytes",
+                                    self.max_body_bytes
+                                ),
+                            }));
+                        }
+                        body.extend_from_slice(&chunk);
                     }
-                    body.extend_from_slice(&chunk);
-                }
+                    BodyLimit::Truncate(limit) => {
+                        let limit = limit.min(self.max_body_bytes);
+                        let remaining = limit.saturating_sub(body.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = chunk.len().min(remaining);
+                        body.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() || body.len() >= limit {
+                            break;
+                        }
+                    }
+                },
             }
         }
         BodyRead::Complete(body)
@@ -456,6 +558,12 @@ impl HttpSession {
         }
         PrefixRead::Prefix(prefix)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BodyLimit {
+    Cap,
+    Truncate(usize),
 }
 
 enum BodyRead {

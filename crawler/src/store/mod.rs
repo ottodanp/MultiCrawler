@@ -10,14 +10,16 @@ use std::thread::JoinHandle;
 use rusqlite::{Connection, OpenFlags};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::LinkRow;
+use crate::api::{LinkPage, LinkQuery, LinkRow, SubdomainList, SubdomainRecord};
 use crate::clock::now_timestamp;
 use crate::config::{RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
 
 pub use queries::{
-    AttemptRecord, ClaimedUrl, NewRun, StoredRun, UrlCompletion, load_run, load_run_snapshot,
+    ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
+    CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, NewRun,
+    PageCommitData, RobotsOutcome, StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot,
     max_event_seq, run_progress,
 };
 
@@ -310,8 +312,33 @@ impl Store {
         .await
     }
 
-    /// Record one HTTP attempt.
-    pub async fn record_attempt(&self, record: AttemptRecord) -> Result<u32, CrawlError> {
+    /// Release a claimed URL back to queued if its lease token still matches.
+    pub async fn release_url_claim(
+        &self,
+        url_key: &str,
+        lease_token: &str,
+        now: &str,
+    ) -> Result<bool, CrawlError> {
+        let url_key = url_key.to_owned();
+        let lease_token = lease_token.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            queries::release_url_fenced(connection, &url_key, &lease_token, &now)
+        })
+        .await
+    }
+
+    /// Commit a fenced page completion, link edges, and discovered URLs atomically.
+    pub async fn commit_page_result(
+        &self,
+        data: PageCommitData,
+    ) -> Result<CommitPageResult, CrawlError> {
+        self.write(move |connection| queries::commit_page_result(connection, &data))
+            .await
+    }
+
+    /// Record one HTTP attempt if the lease still matches.
+    pub async fn record_attempt(&self, record: AttemptRecord) -> Result<Option<u32>, CrawlError> {
         self.write(move |connection| queries::record_attempt(connection, &record))
             .await
     }
@@ -322,9 +349,91 @@ impl Store {
             .await
     }
 
-    /// Load all link edges.
+    /// Whether an internal redirect chain from `current_url` reaches `ancestor_url`.
+    pub fn redirect_chain_contains(
+        &self,
+        ancestor_url: &str,
+        current_url: &str,
+    ) -> Result<bool, CrawlError> {
+        let ancestor_url = ancestor_url.to_owned();
+        let current_url = current_url.to_owned();
+        self.read(move |connection| {
+            queries::redirect_chain_contains(connection, &ancestor_url, &current_url)
+        })
+    }
+
+    /// Load all raw link edges.
     pub fn links_all(&self) -> Result<Vec<LinkRow>, CrawlError> {
         self.read(queries::load_links)
+    }
+
+    /// Load all link edges classified under current exclusion policy.
+    pub fn links_classified(&self) -> Result<Vec<LinkRow>, CrawlError> {
+        self.read(queries::load_classified_links)
+    }
+
+    /// Cursor-page classified links with search.
+    pub fn query_links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
+        self.read(move |connection| queries::query_links(connection, &query))
+    }
+
+    /// Load active and excluded subdomain records.
+    pub fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
+        self.read(queries::load_subdomains)
+    }
+
+    /// Load one subdomain record.
+    pub fn subdomain_record(
+        &self,
+        host: &str,
+        root_host: &str,
+    ) -> Result<SubdomainRecord, CrawlError> {
+        let host = host.to_owned();
+        let root_host = root_host.to_owned();
+        self.read(move |connection| queries::load_subdomain_record(connection, &host, &root_host))
+    }
+
+    /// Exclude one exact host in a single transaction.
+    pub async fn exclude_host(
+        &self,
+        host: &str,
+        root_host: &str,
+        now: &str,
+    ) -> Result<ExcludeHostOutcome, CrawlError> {
+        let host = host.to_owned();
+        let root_host = root_host.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| queries::exclude_host(connection, &host, &root_host, &now))
+            .await
+    }
+
+    /// Return whether a host is currently excluded.
+    pub fn is_host_excluded(&self, host: &str) -> Result<bool, CrawlError> {
+        let host = host.to_owned();
+        self.read(move |connection| queries::is_host_excluded(connection, &host))
+    }
+
+    /// Load cached robots rules for an origin.
+    pub fn cached_robots(&self, origin: &str) -> Result<Option<CachedRobots>, CrawlError> {
+        let origin = origin.to_owned();
+        self.read(move |connection| queries::get_robots_cache(connection, &origin))
+    }
+
+    /// Cache robots rules for an origin.
+    pub async fn cache_robots(&self, cached: CachedRobots) -> Result<(), CrawlError> {
+        self.write(move |connection| queries::upsert_robots_cache(connection, &cached))
+            .await
+    }
+
+    /// Load committed artifact metadata for manifest generation.
+    pub fn committed_artifacts(&self) -> Result<Vec<ArtifactFile>, CrawlError> {
+        self.read(queries::load_committed_artifacts)
+    }
+
+    /// Count URLs skipped with a specific reason.
+    pub fn count_skipped_reason(&self, reason: &str) -> Result<u64, CrawlError> {
+        let reason = reason.to_owned();
+        self.read(move |connection| queries::count_skipped_reason(connection, &reason))
     }
 
     /// Append a redacted log entry and return the persisted entry.

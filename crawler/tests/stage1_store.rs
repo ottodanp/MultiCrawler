@@ -5,7 +5,7 @@ use multicrawler_crawler::api::{ExclusionReason, LinkKind, LinkRow};
 use multicrawler_crawler::events::{LogLevel, RunState};
 use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::outputs::csv::{EXCLUDED_LINK_CSV_HEADER, LINK_CSV_HEADER};
-use multicrawler_crawler::store::queries::NewRun;
+use multicrawler_crawler::store::queries::{AttemptRecord, NewRun};
 use multicrawler_crawler::store::{Store, UrlCompletion};
 use multicrawler_crawler::{CrawlError, CrawlRunSpec, RunConfigSnapshot, Scope};
 use rusqlite::params;
@@ -167,7 +167,11 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
             let user_version: i64 = connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .map_err(db_err)?;
-            assert_eq!(user_version, 1);
+            assert_eq!(
+                user_version,
+                multicrawler_crawler::store::schema::SCHEMA_VERSION
+            );
+            assert_eq!(user_version, 3);
 
             let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
             let tables = statement
@@ -185,6 +189,8 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 "links",
                 "run_events",
                 "run_logs",
+                "excluded_hosts",
+                "robots_cache",
             ] {
                 let found = tables
                     .iter()
@@ -231,7 +237,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(user_version, 1);
+    assert_eq!(user_version, 3);
     let logs = reopened.list_logs(None, 10).expect("logs");
     assert_eq!(logs.items.len(), 1);
     assert_eq!(logs.items[0].message, "persisted marker");
@@ -243,6 +249,89 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
         })
         .expect("url count");
     assert_eq!(url_count, 1, "reopen must not re-run migration");
+}
+
+#[tokio::test]
+async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
+    let temp = TempDir::new("store-upgrade");
+    let run_dir = temp.run_dir();
+    {
+        let store = initialized_store(&run_dir, "https://example.com/").await;
+        complete_seed(&store, "2026-12-16T00:00:02.000Z").await;
+        store
+            .insert_link(LinkRow {
+                source_url: "https://example.com/".to_owned(),
+                target_url: "https://example.com/about".to_owned(),
+                anchor_text: "About".to_owned(),
+                kind: LinkKind::Link,
+                source_host: "example.com".to_owned(),
+                target_host: "example.com".to_owned(),
+                source_depth: 0,
+                exclusion_reason: None,
+            })
+            .await
+            .expect("insert link");
+        store
+            .append_log(LogLevel::Info, "pre-upgrade log")
+            .await
+            .expect("log");
+    }
+
+    // Reconstruct a representative v1-shaped database from the current file.
+    {
+        let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open v1");
+        connection
+            .execute_batch(
+                "DROP TABLE excluded_hosts;
+                 DROP TABLE robots_cache;
+                 ALTER TABLE urls DROP COLUMN excluded_at;
+                 ALTER TABLE urls DROP COLUMN redirect_hops;
+                 PRAGMA user_version = 1;",
+            )
+            .expect("downgrade to v1 shape");
+    }
+
+    let upgraded = Store::open_in_run_dir(&run_dir).expect("upgrade store");
+    let version: i64 = upgraded
+        .read(|connection| {
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(db_err)
+        })
+        .expect("user_version");
+    assert_eq!(version, 3);
+    let run = upgraded.load_run().expect("run preserved");
+    assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
+    let logs = upgraded.list_logs(None, 10).expect("logs preserved");
+    assert_eq!(logs.items.len(), 1);
+    assert_eq!(logs.items[0].message, "pre-upgrade log");
+    let links = upgraded.links_all().expect("links preserved");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].anchor_text, "About");
+    upgraded
+        .write(|connection| {
+            let excluded_at: Option<String> = connection
+                .query_row("SELECT excluded_at FROM urls LIMIT 1", [], |row| row.get(0))
+                .map_err(db_err)?;
+            assert_eq!(excluded_at, None);
+            let excluded_hosts: i64 = connection
+                .query_row("SELECT COUNT(*) FROM excluded_hosts", [], |row| row.get(0))
+                .map_err(db_err)?;
+            assert_eq!(excluded_hosts, 0);
+            let robots: i64 = connection
+                .query_row("SELECT COUNT(*) FROM robots_cache", [], |row| row.get(0))
+                .map_err(db_err)?;
+            assert_eq!(robots, 0);
+            let redirect_hops: i64 = connection
+                .query_row("SELECT redirect_hops FROM urls LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .map_err(db_err)?;
+            assert_eq!(redirect_hops, 0);
+            Ok(())
+        })
+        .await
+        .expect("stage2 schema present");
 }
 
 #[tokio::test]
@@ -351,6 +440,198 @@ async fn stale_lease_completion_is_rejected_and_row_state_stays_unchanged() {
             .await
             .expect("late duplicate completion")
     );
+}
+
+#[tokio::test]
+async fn record_attempt_is_fenced_on_lease_and_in_flight_state() {
+    let temp = TempDir::new("store-attempt-fence");
+    let run_dir = temp.run_dir();
+    let store = initialized_store(&run_dir, "https://example.com/").await;
+    let claim = store
+        .claim_next_url(
+            "lease-a",
+            "2026-12-16T00:00:01.000Z",
+            "2026-12-16T00:00:11.000Z",
+        )
+        .await
+        .expect("claim")
+        .expect("seed queued");
+
+    let stale = store
+        .record_attempt(AttemptRecord {
+            url_key: claim.url_key.clone(),
+            lease_token: "wrong-lease".to_owned(),
+            started_at: "2026-12-16T00:00:01.500Z".to_owned(),
+            finished_at: "2026-12-16T00:00:02.000Z".to_owned(),
+            outcome: "response".to_owned(),
+            http_status: Some(200),
+            error: None,
+            retry_after_ms: None,
+            next_attempt_at: None,
+        })
+        .await
+        .expect("stale attempt");
+    assert_eq!(stale, None, "stale lease token must not record an attempt");
+
+    let counts = store
+        .read(|connection| {
+            connection
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM attempts),
+                            attempt_count, next_attempt_at
+                     FROM urls WHERE url_key = ?1",
+                    [&claim.url_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(db_err)
+        })
+        .expect("attempt counts after stale write");
+    assert_eq!(counts, (0, 0, None));
+
+    let next_at = "2026-12-16T00:00:05.000Z";
+    let recorded = store
+        .record_attempt(AttemptRecord {
+            url_key: claim.url_key.clone(),
+            lease_token: claim.lease_token.clone(),
+            started_at: "2026-12-16T00:00:01.500Z".to_owned(),
+            finished_at: "2026-12-16T00:00:02.000Z".to_owned(),
+            outcome: "retry".to_owned(),
+            http_status: Some(503),
+            error: Some("server error".to_owned()),
+            retry_after_ms: Some(3_000),
+            next_attempt_at: Some(next_at.to_owned()),
+        })
+        .await
+        .expect("fenced attempt")
+        .expect("matching in-flight lease records attempt");
+    assert_eq!(recorded, 1);
+
+    let after_valid = store
+        .read(|connection| {
+            connection
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM attempts),
+                            attempt_count, next_attempt_at
+                     FROM urls WHERE url_key = ?1",
+                    [&claim.url_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(db_err)
+        })
+        .expect("attempt counts after valid write");
+    assert_eq!(after_valid, (1, 1, Some(next_at.to_owned())));
+
+    let completed = store
+        .complete_url_claim(
+            &claim.url_key,
+            &claim.lease_token,
+            UrlCompletion {
+                http_status: Some(200),
+                content_type: Some("text/html".to_owned()),
+                body_size: Some(10),
+                final_url: Some(claim.canonical_url.clone()),
+            },
+            "2026-12-16T00:00:03.000Z",
+        )
+        .await
+        .expect("complete claimed url");
+    assert!(completed);
+
+    let late = store
+        .record_attempt(AttemptRecord {
+            url_key: claim.url_key.clone(),
+            lease_token: claim.lease_token.clone(),
+            started_at: "2026-12-16T00:00:02.500Z".to_owned(),
+            finished_at: "2026-12-16T00:00:04.000Z".to_owned(),
+            outcome: "late".to_owned(),
+            http_status: Some(200),
+            error: None,
+            retry_after_ms: None,
+            next_attempt_at: None,
+        })
+        .await
+        .expect("late attempt");
+    assert_eq!(late, None, "non-in_flight rows must not be updated");
+
+    let after_late = store
+        .read(|connection| {
+            connection
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM attempts), attempt_count
+                     FROM urls WHERE url_key = ?1",
+                    [&claim.url_key],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(db_err)
+        })
+        .expect("attempt counts after late write");
+    assert_eq!(after_late, (1, 1));
+}
+
+#[tokio::test]
+async fn link_edges_fill_empty_anchor_and_keep_first_non_empty() {
+    let temp = TempDir::new("store-anchor-fill");
+    let run_dir = temp.run_dir();
+    let store = initialized_store(&run_dir, "https://example.com/").await;
+    let link = |target: &str, anchor: &str| LinkRow {
+        source_url: "https://example.com/".to_owned(),
+        target_url: target.to_owned(),
+        anchor_text: anchor.to_owned(),
+        kind: LinkKind::Link,
+        source_host: "example.com".to_owned(),
+        target_host: "example.com".to_owned(),
+        source_depth: 0,
+        exclusion_reason: None,
+    };
+    store
+        .insert_link(link("https://example.com/fill", ""))
+        .await
+        .expect("empty anchor first");
+    store
+        .insert_link(link("https://example.com/fill", "First"))
+        .await
+        .expect("later non-empty anchor");
+    store
+        .insert_link(link("https://example.com/fill", "Second"))
+        .await
+        .expect("later anchor must not replace first");
+    store
+        .insert_link(link("https://example.com/keep", "Kept"))
+        .await
+        .expect("non-empty first");
+    store
+        .insert_link(link("https://example.com/keep", ""))
+        .await
+        .expect("empty later");
+    store
+        .insert_link(link("https://example.com/keep", "Later"))
+        .await
+        .expect("later non-empty must not replace first");
+
+    let links = store.links_all().expect("links");
+    assert_eq!(links.len(), 2, "one row per source/target pair");
+    let fill = links
+        .iter()
+        .find(|row| row.target_url.ends_with("/fill"))
+        .expect("fill row");
+    assert_eq!(fill.anchor_text, "First");
+    let keep = links
+        .iter()
+        .find(|row| row.target_url.ends_with("/keep"))
+        .expect("keep row");
+    assert_eq!(keep.anchor_text, "Kept");
 }
 
 #[tokio::test]
@@ -563,6 +844,11 @@ async fn formula_prefixes_are_neutralized_in_csv_while_sqlite_stays_raw() {
         "-2+3",
         "@SUM(1,2)",
         "=HYPERLINK(\"http://example.test\",\"click, me\")",
+        "  =SUM(A1:A2)",
+        "\n+cmd",
+        "\t-1+1",
+        "\r@SUM(1,2)",
+        "\u{000b}=1+1",
     ];
     for (index, anchor) in raw_anchors.iter().enumerate() {
         store
@@ -728,7 +1014,8 @@ async fn log_entries_have_increasing_seq_cursor_pages_and_redaction() {
     let mut appended = Vec::new();
     for index in 1..=25 {
         let message = if index == 25 {
-            "token canary-secret-value and Cookie: session=abc123".to_owned()
+            "token canary-secret-value and Cookie: session=abc123\nSet-Cookie: sid=cookie-canary-999"
+                .to_owned()
         } else {
             format!("message {index}")
         };
@@ -745,6 +1032,7 @@ async fn log_entries_have_increasing_seq_cursor_pages_and_redaction() {
     assert_eq!(appended[24].level, LogLevel::Info);
     assert!(!appended[24].message.contains("canary-secret-value"));
     assert!(!appended[24].message.contains("abc123"));
+    assert!(!appended[24].message.contains("cookie-canary-999"));
     assert!(appended[24].message.contains("[REDACTED]"));
 
     let newest = store.list_logs(None, 10).expect("newest page");
@@ -759,7 +1047,7 @@ async fn log_entries_have_increasing_seq_cursor_pages_and_redaction() {
     assert_eq!(newest.next_cursor.as_deref(), Some("16"));
     assert_eq!(
         newest.items.last().map(|entry| entry.message.as_str()),
-        Some("token [REDACTED] and Cookie: [REDACTED]")
+        Some("token [REDACTED] and Cookie: [REDACTED]\nSet-Cookie: [REDACTED]")
     );
 
     let middle = store

@@ -4,18 +4,22 @@
 //! and return a typed [`CrawlError::NotImplemented`] until wired.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
+use url::Url;
 
 use crate::Timestamp;
+use crate::clock::now_timestamp;
 use crate::config::{CrawlRunSpec, PatternKind, RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
-use crate::events::{LogPage, RunEvent, RunSnapshot};
+use crate::events::{DataKind, LogLevel, LogPage, RunEvent, RunSnapshot};
 use crate::gate::RequestGate;
+use crate::run::{EventEmitter, RunControl, emit_data_changed, emit_log};
 use crate::store::{Store, open_read_connection, queries};
+use crate::url_scope::{ScopeInfo, host_in_scope, scope_host_key};
 
 /// One subdomain row for a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +330,8 @@ pub(crate) struct HandleInner {
     pub(crate) run_id: crate::RunId,
     pub(crate) output_dir: PathBuf,
     pub(crate) completion: watch::Sender<Option<Result<(), CrawlError>>>,
+    pub(crate) emitter: Arc<EventEmitter>,
+    pub(crate) control: Arc<RunControl>,
 }
 
 /// Clonable control and live-query handle for an active run.
@@ -349,15 +355,111 @@ impl CrawlHandle {
         Err(stub("CrawlHandle::pause"))
     }
 
-    /// Cancel the run and return its updated snapshot.
+    /// Cancel the run, finalize partial outputs as cancelled, and return the snapshot.
     pub async fn cancel(&self) -> Result<RunSnapshot, CrawlError> {
-        Err(stub("CrawlHandle::cancel"))
+        let snapshot = self.inner.store.snapshot()?;
+        if snapshot.state.is_terminal() {
+            return Err(CrawlError::InvalidStateTransition {
+                state: snapshot.state,
+                action: "cancel a terminal run".to_owned(),
+            });
+        }
+        self.inner.control.request_cancel();
+        self.await_completion().await?;
+        self.inner.store.snapshot()
     }
 
     /// Exclude one exact non-root host from the run.
     pub async fn exclude_subdomain(&self, host: &str) -> Result<SubdomainRecord, CrawlError> {
-        let _ = host;
-        Err(stub("CrawlHandle::exclude_subdomain"))
+        let normalized = scope_host_key(host.trim());
+        if normalized.is_empty() {
+            return Err(CrawlError::InvalidConfig {
+                field: "host".to_owned(),
+                message: "host is required".to_owned(),
+            });
+        }
+        let run = self.inner.store.load_run()?;
+        let root_url = Url::parse(&run.root_url).map_err(|error| CrawlError::Storage {
+            path: None,
+            message: format!("stored root URL is invalid: {error}"),
+        })?;
+        let root_host = scope_host_key(root_url.host_str().unwrap_or_default());
+        if normalized == root_host {
+            return Err(CrawlError::InvalidConfig {
+                field: "host".to_owned(),
+                message: "the root host cannot be excluded".to_owned(),
+            });
+        }
+        let scope_info = ScopeInfo {
+            registrable_domain: run.registrable_domain.clone(),
+            scope: run.scope,
+        };
+        if !host_in_scope(&scope_info, &normalized) {
+            return Err(CrawlError::InvalidConfig {
+                field: "host".to_owned(),
+                message: "host is outside the run's registrable-domain scope".to_owned(),
+            });
+        }
+        let now = now_timestamp();
+        let outcome = self
+            .inner
+            .store
+            .exclude_host(&normalized, &root_host, &now)
+            .await?;
+        self.inner.control.mark_host_excluded(&normalized);
+        let mut cleanup_errors = Vec::new();
+        for pending in &outcome.pending_artifacts {
+            // Delete the temp path before the final path so a concurrent
+            // publish rename cannot leave an orphaned final file behind.
+            if let Some(temp_path) = &pending.temp_path
+                && let Err(error) = remove_pending_artifact(&self.inner.output_dir, temp_path)
+            {
+                cleanup_errors.push(format!("{temp_path}: {error}"));
+            }
+            if let Err(error) =
+                remove_pending_artifact(&self.inner.output_dir, &pending.relative_path)
+            {
+                cleanup_errors.push(format!("{}: {error}", pending.relative_path));
+            }
+        }
+        if outcome.already_excluded {
+            // Idempotent repeat: still retry cleanup and refresh exports.
+            for error in cleanup_errors {
+                emit_log(
+                    &self.inner.store,
+                    &self.inner.emitter,
+                    LogLevel::Warn,
+                    format!("Failed to remove pending artifact for excluded host: {error}"),
+                )
+                .await?;
+            }
+            self.inner.store.export_snapshot().await?;
+            return Ok(outcome.record);
+        }
+        emit_log(
+            &self.inner.store,
+            &self.inner.emitter,
+            LogLevel::Info,
+            format!("Excluded subdomain {normalized}"),
+        )
+        .await?;
+        for error in cleanup_errors {
+            emit_log(
+                &self.inner.store,
+                &self.inner.emitter,
+                LogLevel::Warn,
+                format!("Failed to remove pending artifact for excluded host: {error}"),
+            )
+            .await?;
+        }
+        self.inner.store.export_snapshot().await?;
+        emit_data_changed(
+            &self.inner.store,
+            &self.inner.emitter,
+            vec![DataKind::Subdomains, DataKind::Links],
+        )
+        .await?;
+        Ok(outcome.record)
     }
 
     /// Open the visible verification browser for the pending origin.
@@ -382,8 +484,13 @@ impl CrawlHandle {
 
     /// Wait for the run to reach a terminal state and return its snapshot.
     pub async fn wait(&self) -> Result<RunSnapshot, CrawlError> {
+        self.await_completion().await?;
+        self.inner.store.snapshot()
+    }
+
+    async fn await_completion(&self) -> Result<(), CrawlError> {
         let mut receiver = self.inner.completion.subscribe();
-        let result = receiver
+        receiver
             .wait_for(|value| value.is_some())
             .await
             .map_err(|_| CrawlError::Storage {
@@ -396,9 +503,7 @@ impl CrawlHandle {
                     path: Some(self.inner.store.db_path().to_path_buf()),
                     message: "run supervisor ended without a result".to_owned(),
                 })
-            });
-        result?;
-        self.snapshot().await
+            })
     }
 
     /// Return the run's configuration snapshot.
@@ -408,13 +513,12 @@ impl CrawlHandle {
 
     /// Return active and excluded subdomain records.
     pub async fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
-        Err(stub("CrawlHandle::subdomains"))
+        self.inner.store.subdomains()
     }
 
     /// Query link rows for a classification.
     pub async fn links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
-        let _ = query;
-        Err(stub("CrawlHandle::links"))
+        self.inner.store.query_links(query)
     }
 
     /// Query flag matches and scan coverage.
@@ -432,6 +536,32 @@ impl CrawlHandle {
     /// Query persisted run logs oldest-to-newest within a cursor page.
     pub async fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage, CrawlError> {
         self.inner.store.list_logs(cursor, limit)
+    }
+}
+
+fn remove_pending_artifact(run_dir: &Path, relative_path: &str) -> Result<(), CrawlError> {
+    let relative = Path::new(relative_path);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(CrawlError::Storage {
+            path: Some(relative.to_path_buf()),
+            message: "unsafe pending artifact path".to_owned(),
+        });
+    }
+    let target = run_dir.join(relative);
+    match std::fs::remove_file(&target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CrawlError::Storage {
+            path: Some(target),
+            message: error.to_string(),
+        }),
     }
 }
 
@@ -470,13 +600,14 @@ impl RunReader {
 
     /// Return persisted active and excluded subdomain records.
     pub fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
-        Err(stub("RunReader::subdomains"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::load_subdomains(&connection)
     }
 
     /// Query persisted link rows.
     pub fn links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
-        let _ = query;
-        Err(stub("RunReader::links"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::query_links(&connection, &query)
     }
 
     /// Query persisted flag matches and scan coverage.

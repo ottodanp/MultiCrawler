@@ -10,14 +10,13 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::api::{ExclusionReason, LinkRow};
+use crate::api::{LinkClassification, LinkRow};
 use crate::error::CrawlError;
 use crate::events::{LogEntry, RunProgress};
 use crate::store::queries;
-use crate::store::{Store, StoredRun};
-use crate::url_scope::{ScopeInfo, host_in_scope};
+use crate::store::{ArtifactFile, Store, StoredRun};
 
-pub use manifest::{MANIFEST_SCHEMA_VERSION, OutputFile, RunCounts, RunManifest};
+pub use manifest::{MANIFEST_SCHEMA_VERSION, ManifestFile, OutputFile, RunCounts, RunManifest};
 
 /// Export the terminal snapshot for a run and increment `export_generation`.
 pub async fn export_snapshot(store: &Store) -> Result<RunManifest, CrawlError> {
@@ -32,45 +31,60 @@ impl Store {
         crate::run_dir::create_run_layout(&run_dir)?;
 
         let export_data = self.read(|connection| {
-            let run = queries::load_run(connection)?;
-            let progress = queries::run_progress(connection)?;
-            let links = queries::load_links(connection)?;
-            let logs = queries::load_all_logs(connection)?;
-            let (saved_files, mirrored_files) = queries::committed_artifact_counts(connection)?;
-            let blocked_challenges = queries::count_blocked_challenges(connection)?;
-            Ok(ExportData {
-                run,
-                progress,
-                links,
-                logs,
-                saved_files,
-                mirrored_files,
-                blocked_challenges,
-            })
+            connection
+                .execute_batch("BEGIN")
+                .map_err(queries::storage_error)?;
+            let result = (|| -> Result<ExportData, CrawlError> {
+                let run = queries::load_run(connection)?;
+                let progress = queries::run_progress(connection)?;
+                let links = queries::load_links(connection)?;
+                let excluded_hosts = queries::load_excluded_hosts(connection)?;
+                let logs = queries::load_all_logs(connection)?;
+                let (saved_files, mirrored_files) = queries::committed_artifact_counts(connection)?;
+                let blocked_challenges = queries::count_blocked_challenges(connection)?;
+                let robots_skipped =
+                    queries::count_skipped_reason(connection, "robots_disallowed")?;
+                let artifacts = queries::load_committed_artifacts(connection)?;
+                Ok(ExportData {
+                    run,
+                    progress,
+                    links,
+                    excluded_hosts,
+                    logs,
+                    saved_files,
+                    mirrored_files,
+                    blocked_challenges,
+                    robots_skipped,
+                    artifacts,
+                })
+            })();
+            match result {
+                Ok(data) => {
+                    connection
+                        .execute_batch("COMMIT")
+                        .map_err(queries::storage_error)?;
+                    Ok(data)
+                }
+                Err(error) => {
+                    let _ = connection.execute_batch("ROLLBACK");
+                    Err(error)
+                }
+            }
         })?;
 
-        let scope_info = ScopeInfo {
-            registrable_domain: export_data.run.config.registrable_domain.clone(),
-            scope: export_data.run.config.scope,
-        };
         let mut internal = Vec::new();
         let mut external = Vec::new();
         let mut excluded = Vec::new();
-        for link in export_data.links {
-            let source_excluded = matches!(
-                link.exclusion_reason,
-                Some(ExclusionReason::SourceHostExcluded | ExclusionReason::BothHostsExcluded)
-            );
-            let target_excluded = matches!(
-                link.exclusion_reason,
-                Some(ExclusionReason::TargetHostExcluded | ExclusionReason::BothHostsExcluded)
-            );
-            if source_excluded || target_excluded {
-                excluded.push(link);
-            } else if host_in_scope(&scope_info, &link.target_host) {
-                internal.push(link);
-            } else {
-                external.push(link);
+        let scope_info = crate::url_scope::ScopeInfo {
+            registrable_domain: export_data.run.config.registrable_domain.clone(),
+            scope: export_data.run.config.scope,
+        };
+        for mut link in export_data.links {
+            match queries::classify_link_policy(&mut link, &scope_info, &export_data.excluded_hosts)
+            {
+                LinkClassification::Internal => internal.push(link),
+                LinkClassification::External => external.push(link),
+                LinkClassification::Excluded => excluded.push(link),
             }
         }
 
@@ -92,7 +106,7 @@ impl Store {
             scan_failed: 0,
             matches_truncated: 0,
             raw_skipped: 0,
-            robots_skipped: 0,
+            robots_skipped: export_data.robots_skipped,
             blocked_challenges: export_data.blocked_challenges,
             saved_files: export_data.saved_files,
             mirrored_files: export_data.mirrored_files,
@@ -129,6 +143,28 @@ impl Store {
         }
 
         let generation = export_data.run.export_generation + 1;
+        let files = export_data
+            .artifacts
+            .into_iter()
+            .map(|artifact| {
+                let ArtifactFile {
+                    relative_path,
+                    kind,
+                    size_bytes,
+                    sha256,
+                    excluded,
+                    host,
+                } = artifact;
+                ManifestFile {
+                    path: relative_path,
+                    kind,
+                    size_bytes,
+                    sha256,
+                    excluded,
+                    host,
+                }
+            })
+            .collect();
         let manifest = RunManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             run_id: export_data.run.run_id,
@@ -144,6 +180,7 @@ impl Store {
             config_snapshot: export_data.run.config,
             counts,
             outputs,
+            files,
         };
         let mut manifest_bytes =
             serde_json::to_vec_pretty(&manifest).map_err(|error| CrawlError::Storage {
@@ -165,10 +202,13 @@ struct ExportData {
     run: StoredRun,
     progress: RunProgress,
     links: Vec<LinkRow>,
+    excluded_hosts: std::collections::HashSet<String>,
     logs: Vec<LogEntry>,
     saved_files: u64,
     mirrored_files: u64,
     blocked_challenges: u64,
+    robots_skipped: u64,
+    artifacts: Vec<ArtifactFile>,
 }
 
 /// Write `final_path` through a synced `.tmp-<uuid>` file and atomic rename.

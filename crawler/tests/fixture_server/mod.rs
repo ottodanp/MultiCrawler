@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,8 +14,97 @@ use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, RETRY_A
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::stream;
+use multicrawler_crawler::http::register_test_host_override;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+
+/// Programmable response for one fixture host/path pair.
+#[derive(Debug, Clone)]
+pub struct RouteSpec {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+    /// Response content type (empty omits the header).
+    pub content_type: String,
+    /// Extra response headers.
+    pub headers: Vec<(String, String)>,
+    /// Delay before returning the response.
+    pub delay_ms: u64,
+}
+
+impl RouteSpec {
+    /// 200 HTML response.
+    #[must_use]
+    pub fn html(body: &str) -> Self {
+        Self {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            content_type: "text/html; charset=utf-8".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        }
+    }
+
+    /// 200 plain-text response.
+    #[must_use]
+    pub fn text(body: &str) -> Self {
+        Self {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            content_type: "text/plain; charset=utf-8".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        }
+    }
+
+    /// Empty response with the given status.
+    #[must_use]
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            body: Vec::new(),
+            content_type: String::new(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        }
+    }
+
+    /// Override the status code.
+    #[must_use]
+    pub fn status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Add a response header.
+    #[must_use]
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Delay the response by the given milliseconds.
+    #[must_use]
+    pub fn delay_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+
+    fn to_response(&self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::OK);
+        let mut builder = Response::builder().status(status);
+        if !self.content_type.is_empty() {
+            builder = builder.header(CONTENT_TYPE, &self.content_type);
+        }
+        for (name, value) in &self.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        builder
+            .body(Body::from(self.body.clone()))
+            .expect("build custom fixture response")
+    }
+}
 
 /// One request recorded by the fixture server.
 #[derive(Debug, Clone)]
@@ -27,11 +117,34 @@ pub struct RecordedRequest {
     pub at: Instant,
 }
 
+type RouteKey = (String, String);
+type SequenceState = (Vec<RouteSpec>, usize);
+
 struct FixtureState {
     requests: Mutex<Vec<RecordedRequest>>,
     retry_500_count: AtomicUsize,
     retry_429_count: AtomicUsize,
     retry_503_count: AtomicUsize,
+    routes: Mutex<HashMap<RouteKey, RouteSpec>>,
+    sequences: Mutex<HashMap<RouteKey, SequenceState>>,
+}
+
+impl FixtureState {
+    fn next_route(&self, host: &str, path: &str) -> Option<RouteSpec> {
+        let key = (host.to_owned(), path.to_owned());
+        if let Ok(mut sequences) = self.sequences.lock()
+            && let Some((routes, index)) = sequences.get_mut(&key)
+            && !routes.is_empty()
+        {
+            let chosen = routes[(*index).min(routes.len() - 1)].clone();
+            *index = index.saturating_add(1);
+            return Some(chosen);
+        }
+        self.routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.get(&key).cloned())
+    }
 }
 
 /// Local axum fixture server bound to a loopback port.
@@ -57,6 +170,8 @@ impl FixtureServer {
             retry_500_count: AtomicUsize::new(0),
             retry_429_count: AtomicUsize::new(0),
             retry_503_count: AtomicUsize::new(0),
+            routes: Mutex::new(HashMap::new()),
+            sequences: Mutex::new(HashMap::new()),
         });
         let app = Router::new()
             .fallback(handle_request)
@@ -115,6 +230,59 @@ impl FixtureServer {
         self.state.retry_429_count.store(0, Ordering::SeqCst);
         self.state.retry_503_count.store(0, Ordering::SeqCst);
     }
+
+    /// Register a programmable route for a virtual host and path.
+    pub fn set_route(&self, host: &str, path: &str, route: RouteSpec) {
+        let host = normalize_host(host);
+        register_test_host_override(&host, self.addr);
+        if let Ok(mut routes) = self.state.routes.lock() {
+            routes.insert((host, path.to_owned()), route);
+        }
+    }
+
+    /// Register a sequence of responses for a virtual host and path.
+    pub fn set_sequence(&self, host: &str, path: &str, routes: Vec<RouteSpec>) {
+        let host = normalize_host(host);
+        register_test_host_override(&host, self.addr);
+        if let Ok(mut sequences) = self.state.sequences.lock() {
+            sequences.insert((host, path.to_owned()), (routes, 0));
+        }
+    }
+
+    /// Register a 200 HTML page for a virtual host and path.
+    pub fn set_page(&self, host: &str, path: &str, body: &str) {
+        self.set_route(host, path, RouteSpec::html(body));
+    }
+
+    /// Register a redirect for a virtual host and path.
+    pub fn set_redirect(&self, host: &str, path: &str, location: &str) {
+        self.set_route(
+            host,
+            path,
+            RouteSpec::empty(302).header("location", location),
+        );
+    }
+
+    /// Register `/robots.txt` for a virtual host.
+    pub fn set_robots(&self, host: &str, status: u16, body: &str) {
+        self.set_route(host, "/robots.txt", RouteSpec::text(body).status(status));
+    }
+
+    /// Recorded requests for one exact host (port stripped, lowercase).
+    pub fn requests_for_host(&self, host: &str) -> Vec<RecordedRequest> {
+        let host = normalize_host(host);
+        self.state
+            .requests
+            .lock()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .filter(|request| request.host == host)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for FixtureServer {
@@ -125,12 +293,13 @@ impl Drop for FixtureServer {
 
 async fn handle_request(State(state): State<Arc<FixtureState>>, request: Request) -> Response {
     let method = request.method().to_string();
-    let host = request
-        .headers()
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
+    let host = normalize_host(
+        request
+            .headers()
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default(),
+    );
     let cookie = request
         .headers()
         .get("cookie")
@@ -142,17 +311,31 @@ async fn handle_request(State(state): State<Arc<FixtureState>>, request: Request
     if let Ok(mut requests) = state.requests.lock() {
         requests.push(RecordedRequest {
             method,
-            host,
+            host: host.clone(),
             path: path.clone(),
             query: query.clone(),
             cookie,
             at: Instant::now(),
         });
     }
-    route(&state, &path, query.as_deref()).await
+    route(&state, &host, &path, query.as_deref()).await
 }
 
-async fn route(state: &FixtureState, path: &str, query: Option<&str>) -> Response {
+fn normalize_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        return host;
+    }
+    host.split(':').next().unwrap_or_default().to_owned()
+}
+
+async fn route(state: &FixtureState, host: &str, path: &str, query: Option<&str>) -> Response {
+    if let Some(custom) = state.next_route(host, path) {
+        if custom.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(custom.delay_ms)).await;
+        }
+        return custom.to_response();
+    }
     match path {
         "/" => html_response(StatusCode::OK, "<html><body>home</body></html>"),
         "/landing" => html_response(StatusCode::OK, "<html><body>landing</body></html>"),
