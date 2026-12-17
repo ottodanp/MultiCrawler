@@ -38,13 +38,20 @@ export const EMPTY_SITE_FORM_VALUES: SiteFormValues = {
   url_include_patterns: "",
   url_exclude_patterns: "",
   respect_robots_txt: SITE_DEFAULTS.respect_robots_txt,
+  js_mode: SITE_DEFAULTS.js_mode,
+  save_raw_responses: SITE_DEFAULTS.save_raw_responses,
+  mirror_site: SITE_DEFAULTS.mirror_site,
+  pattern_set_ids: [...SITE_DEFAULTS.pattern_set_ids],
 };
 
 export function siteFormValuesFromSite(
   site?: SiteSummary | null,
 ): SiteFormValues {
   if (!site) {
-    return { ...EMPTY_SITE_FORM_VALUES };
+    return {
+      ...EMPTY_SITE_FORM_VALUES,
+      pattern_set_ids: [...EMPTY_SITE_FORM_VALUES.pattern_set_ids],
+    };
   }
   return {
     name: site.name,
@@ -57,6 +64,11 @@ export function siteFormValuesFromSite(
     url_exclude_patterns: joinPatternLines(site.url_exclude_patterns),
     respect_robots_txt:
       site.respect_robots_txt ?? SITE_DEFAULTS.respect_robots_txt,
+    js_mode: site.js_mode ?? SITE_DEFAULTS.js_mode,
+    save_raw_responses:
+      site.save_raw_responses ?? SITE_DEFAULTS.save_raw_responses,
+    mirror_site: site.mirror_site ?? SITE_DEFAULTS.mirror_site,
+    pattern_set_ids: [...(site.pattern_set_ids ?? SITE_DEFAULTS.pattern_set_ids)],
   };
 }
 
@@ -87,16 +99,13 @@ export function siteInputFromForm(
     url_include_patterns: splitPatternLines(values.url_include_patterns),
     url_exclude_patterns: splitPatternLines(values.url_exclude_patterns),
     respect_robots_txt: values.respect_robots_txt,
-    js_mode: baseSite?.js_mode ?? SITE_DEFAULTS.js_mode,
-    save_raw_responses:
-      baseSite?.save_raw_responses ?? SITE_DEFAULTS.save_raw_responses,
-    mirror_site: baseSite?.mirror_site ?? SITE_DEFAULTS.mirror_site,
+    js_mode: values.js_mode,
+    save_raw_responses: values.save_raw_responses,
+    mirror_site: values.mirror_site,
     browser_fallback_enabled:
       baseSite?.browser_fallback_enabled ??
       SITE_DEFAULTS.browser_fallback_enabled,
-    pattern_set_ids: [
-      ...(baseSite?.pattern_set_ids ?? SITE_DEFAULTS.pattern_set_ids),
-    ],
+    pattern_set_ids: [...values.pattern_set_ids],
   };
 }
 

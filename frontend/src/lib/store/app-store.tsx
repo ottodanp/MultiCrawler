@@ -35,6 +35,11 @@ export interface AppStoreState extends EventReducerState {
   settings: AppSettings | null;
   sites: SiteSummary[];
   patternSets: PatternSet[];
+  patternSetsLoading: boolean;
+  patternSetsError: string | null;
+  /** Incremented on every applied pattern-set list/mutation response so stale
+   *  list fetches cannot overwrite locally saved or deleted sets. */
+  patternSetsRevision: number;
   runs: RunSummary[];
   loading: boolean;
   error: string | null;
@@ -57,6 +62,9 @@ export const initialAppStoreState: AppStoreState = {
   settings: null,
   sites: [],
   patternSets: [],
+  patternSetsLoading: true,
+  patternSetsError: null,
+  patternSetsRevision: 0,
   runs: [],
   loading: true,
   error: null,
@@ -80,6 +88,8 @@ export type AppStoreAction =
       settings: AppSettings;
       sites: SiteSummary[];
       patternSets: PatternSet[];
+      patternSetsError: string | null;
+      patternSetsBaseRevision: number;
       runs: RunSummary[];
     }
   | { type: "load_failed"; message: string }
@@ -88,6 +98,19 @@ export type AppStoreAction =
   | { type: "event_received"; event: AppEvent }
   | { type: "site_saved"; site: SiteSummary }
   | { type: "site_deleted"; siteId: string }
+  | { type: "pattern_sets_load_started" }
+  | {
+      type: "pattern_sets_loaded";
+      patternSets: PatternSet[];
+      baseRevision: number;
+    }
+  | {
+      type: "pattern_sets_load_failed";
+      message: string;
+      baseRevision: number;
+    }
+  | { type: "pattern_set_saved"; patternSet: PatternSet }
+  | { type: "pattern_set_deleted"; patternSetId: string }
   | { type: "run_snapshot_loaded"; run: RunSummary }
   | { type: "run_config_loaded"; runId: string; config: RunConfigSnapshot }
   | {
@@ -119,7 +142,13 @@ export function appStoreReducer(
 ): AppStoreState {
   switch (action.type) {
     case "load_started":
-      return { ...state, loading: true, error: null };
+      return {
+        ...state,
+        loading: true,
+        error: null,
+        patternSetsLoading: true,
+        patternSetsError: null,
+      };
     case "snapshot_loaded": {
       const mergedRuns = [...action.runs];
       for (const existingRun of state.runs) {
@@ -127,12 +156,22 @@ export function appStoreReducer(
           mergedRuns.push(existingRun);
         }
       }
+      const patternSetsCurrent =
+        action.patternSetsBaseRevision === state.patternSetsRevision;
       return {
         ...state,
         appInfo: action.appInfo,
         settings: action.settings,
         sites: action.sites,
-        patternSets: action.patternSets,
+        patternSets: patternSetsCurrent
+          ? action.patternSets
+          : state.patternSets,
+        patternSetsLoading: patternSetsCurrent
+          ? false
+          : state.patternSetsLoading,
+        patternSetsError: patternSetsCurrent
+          ? action.patternSetsError
+          : state.patternSetsError,
         runs: mergedRuns,
         loading: false,
         error: null,
@@ -178,6 +217,55 @@ export function appStoreReducer(
       return {
         ...state,
         sites: state.sites.filter((site) => site.site_id !== action.siteId),
+      };
+    case "pattern_sets_load_started":
+      return {
+        ...state,
+        patternSetsLoading: true,
+        patternSetsError: null,
+      };
+    case "pattern_sets_loaded": {
+      if (action.baseRevision !== state.patternSetsRevision) {
+        return state;
+      }
+      return {
+        ...state,
+        patternSets: action.patternSets,
+        patternSetsLoading: false,
+        patternSetsError: null,
+      };
+    }
+    case "pattern_sets_load_failed": {
+      if (action.baseRevision !== state.patternSetsRevision) {
+        return state;
+      }
+      return {
+        ...state,
+        patternSetsLoading: false,
+        patternSetsError: action.message,
+      };
+    }
+    case "pattern_set_saved":
+      return {
+        ...state,
+        patternSets: upsertById(
+          state.patternSets,
+          "pattern_set_id",
+          action.patternSet,
+        ),
+        patternSetsLoading: false,
+        patternSetsError: null,
+        patternSetsRevision: state.patternSetsRevision + 1,
+      };
+    case "pattern_set_deleted":
+      return {
+        ...state,
+        patternSets: state.patternSets.filter(
+          (set) => set.pattern_set_id !== action.patternSetId,
+        ),
+        patternSetsLoading: false,
+        patternSetsError: null,
+        patternSetsRevision: state.patternSetsRevision + 1,
       };
     case "run_snapshot_loaded":
       return {
@@ -357,6 +445,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           sites,
           patternSets:
             patternSetsResult.status === "fulfilled" ? patternSetsResult.value : [],
+          patternSetsError:
+            patternSetsResult.status === "rejected"
+              ? describeError(patternSetsResult.reason)
+              : null,
+          patternSetsBaseRevision: 0,
           runs:
             runsResult.status === "fulfilled" ? runsResult.value.items : [],
         });

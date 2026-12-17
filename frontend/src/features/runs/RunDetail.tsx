@@ -24,6 +24,8 @@ import {
 import { describeError, useAppStore } from "@/lib/store/app-store";
 import { combineLogEntries, isTerminalRunState } from "@/lib/store/event-reducer";
 import { CancelRunDialog } from "./CancelRunDialog";
+import { FilesTab } from "./FilesTab";
+import { FindingsTab } from "./FindingsTab";
 import { LinksTab } from "./LinksTab";
 import { RunOverview } from "./RunOverview";
 import { RunTabs } from "./RunTabs";
@@ -37,20 +39,6 @@ function defaultNavigate(route: Route) {
       window.location.hash = hash;
     }
   }
-}
-
-function PlaceholderTab({ tab }: { tab: string }) {
-  return (
-    <Column fillWidth background="page" border radius="l" padding="20" gap="8">
-      <Heading as="h2" textVariant="display-strong-xs">
-        {tab}
-      </Heading>
-      <Text textVariant="body-default-s" onBackground="neutral-weak">
-        This run section is not available yet. It will be added in a later
-        stage.
-      </Text>
-    </Column>
-  );
 }
 
 function RunLogTab({ runId }: { runId: string }) {
@@ -197,7 +185,7 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
   return (
     <ViewShell
       title="Run details"
-      description="Live progress, subdomains, links, configuration, and logs."
+      description="Live progress, subdomains, links, findings, files, configuration, and logs."
     >
       <Column gap="16" fillWidth>
         <Row
@@ -276,10 +264,10 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
             <LinksTab runId={runId} />
           </TabPanel>
           <TabPanel value="findings">
-            <PlaceholderTab tab="findings" />
+            <FindingsTab runId={runId} />
           </TabPanel>
           <TabPanel value="files">
-            <PlaceholderTab tab="files" />
+            <FilesTab runId={runId} />
           </TabPanel>
           <TabPanel value="log">
             <RunLogTab runId={runId} />

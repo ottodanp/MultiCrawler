@@ -5,14 +5,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ViewShell } from "@/components/view-shell";
 import { RunLauncher } from "@/features/runs/RunLauncher";
 import { CrawlSettingsSection } from "./CrawlSettingsSection";
+import { OutputSettingsSection } from "./OutputSettingsSection";
+import { PatternSetSelector } from "./PatternSetSelector";
+import { RenderingSettingsSection } from "./RenderingSettingsSection";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
-import type { SiteSummary, StartRunResult } from "@/lib/ipc/types";
+import type { JsMode, SiteSummary, StartRunResult } from "@/lib/ipc/types";
 import {
   mapCmdErrorToSiteErrors,
   validateSiteForm,
   type SiteFieldKey,
   type SiteFormErrors,
   type SiteFormValues,
+  type SiteStringFieldKey,
 } from "@/lib/ipc/validation";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { describeError, useAppStore } from "@/lib/store/app-store";
@@ -92,8 +96,7 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
     [values, initialValues],
   );
 
-  function updateField(field: SiteFieldKey, value: string) {
-    setValues((current) => ({ ...current, [field]: value }));
+  function clearFieldError(field: SiteFieldKey) {
     setErrors((current) => {
       if (!(field in current)) {
         return current;
@@ -106,10 +109,35 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
     setSaveMessage(null);
   }
 
+  function updateValue<K extends SiteFieldKey>(
+    field: K,
+    value: SiteFormValues[K],
+  ) {
+    setValues((current) => ({ ...current, [field]: value }));
+    clearFieldError(field);
+  }
+
+  function updateField(field: SiteStringFieldKey, value: string) {
+    updateValue(field, value);
+  }
+
   function updateRobots(checked: boolean) {
-    setValues((current) => ({ ...current, respect_robots_txt: checked }));
-    setFormError(null);
-    setSaveMessage(null);
+    updateValue("respect_robots_txt", checked);
+  }
+
+  function updateJsMode(mode: JsMode) {
+    updateValue("js_mode", mode);
+  }
+
+  function updateOutputToggle(
+    field: "save_raw_responses" | "mirror_site",
+    checked: boolean,
+  ) {
+    updateValue(field, checked);
+  }
+
+  function updatePatternSetIds(ids: string[]) {
+    updateValue("pattern_set_ids", ids);
   }
 
   function validateForSubmit(): boolean {
@@ -240,6 +268,27 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
         disabled={saving}
         onFieldChange={updateField}
         onRobotsChange={updateRobots}
+      />
+
+      <RenderingSettingsSection
+        value={values.js_mode}
+        error={errors.js_mode}
+        disabled={saving}
+        onChange={updateJsMode}
+      />
+
+      <OutputSettingsSection
+        values={values}
+        errors={errors}
+        disabled={saving}
+        onToggle={updateOutputToggle}
+      />
+
+      <PatternSetSelector
+        selectedIds={values.pattern_set_ids}
+        error={errors.pattern_set_ids}
+        disabled={saving}
+        onChange={updatePatternSetIds}
       />
 
       {formError ? (
