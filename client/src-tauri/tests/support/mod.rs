@@ -43,6 +43,48 @@ impl Drop for TempDir {
     }
 }
 
+const TRANSIENT_LOCK_RETRY_BUDGET: Duration = Duration::from_secs(2);
+const TRANSIENT_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
+
+fn is_transient_file_lock_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) can be
+        // reported transiently while SQLite/WAL/SHM files are active.
+        matches!(error.raw_os_error(), Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Read a raw file for canary scans, retrying transient Windows sharing/lock
+/// violations (for example, active SQLite main/WAL/SHM files). Persistent
+/// failures panic with the path and caller context so a scan is never skipped.
+pub fn read_file_retrying_transient_locks(path: &Path, context: &str) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + TRANSIENT_LOCK_RETRY_BUDGET;
+    let mut retries = 0_u32;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return bytes,
+            Err(error)
+                if is_transient_file_lock_error(&error) && std::time::Instant::now() < deadline =>
+            {
+                retries += 1;
+                std::thread::sleep(TRANSIENT_LOCK_RETRY_DELAY);
+            }
+            Err(error) => panic!(
+                "failed to {context} {} after {retries} retries: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
 pub fn site_input(name: &str, root_url: &str) -> SiteInput {
     SiteInput {
         site_id: None,
