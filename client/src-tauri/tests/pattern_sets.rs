@@ -616,6 +616,169 @@ async fn delete_pattern_set_rejects_referencing_site_until_reference_removed() {
 }
 
 #[tokio::test]
+async fn save_site_validates_pattern_set_references_and_preserves_order() {
+    let temp = TempDir::new("pattern-sets-site-refs");
+    let db = AppDb::open(&temp.join("app.db")).expect("open db");
+    let set_a = db
+        .save_pattern_set(set_input("Set A", vec![literal("alpha", false)]))
+        .await
+        .expect("save A");
+    let set_b = db
+        .save_pattern_set(set_input("Set B", vec![regex("beta")]))
+        .await
+        .expect("save B");
+
+    let mut create = site_input("Ordered Site", "https://order.example/");
+    create.pattern_set_ids = vec![set_b.pattern_set_id.clone(), set_a.pattern_set_id.clone()];
+    let saved = db
+        .save_site(create.clone())
+        .await
+        .expect("save site with valid ordered references");
+    assert_eq!(
+        saved.pattern_set_ids,
+        vec![set_b.pattern_set_id.clone(), set_a.pattern_set_id.clone()]
+    );
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![saved.clone()]
+    );
+    let resolved = db
+        .resolve_run_snapshot(&saved.site_id)
+        .await
+        .expect("resolve ordered snapshot");
+    assert_eq!(
+        resolved.config.pattern_sets,
+        vec![set_b.clone(), set_a.clone()]
+    );
+
+    let missing_id = "01900000-0000-7000-8000-000000009999".to_owned();
+    let mut duplicate = site_input("Duplicate Site", "https://duplicate.example/");
+    duplicate.pattern_set_ids = vec![set_a.pattern_set_id.clone(), set_a.pattern_set_id.clone()];
+    let duplicate_error = db
+        .save_site(duplicate)
+        .await
+        .expect_err("duplicate references rejected");
+    assert_eq!(duplicate_error.code, "validation_error");
+    assert_eq!(duplicate_error.field.as_deref(), Some("pattern_set_ids"));
+    assert!(
+        duplicate_error.message.to_lowercase().contains("duplicate")
+            && duplicate_error.message.contains(&set_a.pattern_set_id),
+        "unexpected duplicate message: {}",
+        duplicate_error.message
+    );
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![saved.clone()]
+    );
+
+    let mut whitespace_duplicate =
+        site_input("Whitespace Duplicate", "https://whitespace.example/");
+    whitespace_duplicate.pattern_set_ids = vec![
+        format!("  {}  ", set_a.pattern_set_id),
+        set_a.pattern_set_id.clone(),
+    ];
+    let whitespace_error = db
+        .save_site(whitespace_duplicate)
+        .await
+        .expect_err("trimmed duplicate references rejected");
+    assert_eq!(whitespace_error.code, "validation_error");
+    assert_eq!(whitespace_error.field.as_deref(), Some("pattern_set_ids"));
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![saved.clone()]
+    );
+
+    let mut unknown = site_input("Unknown Site", "https://unknown.example/");
+    unknown.pattern_set_ids = vec![set_a.pattern_set_id.clone(), missing_id.clone()];
+    let unknown_error = db
+        .save_site(unknown)
+        .await
+        .expect_err("unknown reference rejected");
+    assert_eq!(unknown_error.code, "validation_error");
+    assert_eq!(unknown_error.field.as_deref(), Some("pattern_set_ids"));
+    assert!(
+        unknown_error.message.contains(&missing_id),
+        "message must name the missing set: {}",
+        unknown_error.message
+    );
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![saved.clone()]
+    );
+
+    let mut empty_reference = site_input("Empty Site", "https://empty.example/");
+    empty_reference.pattern_set_ids = vec!["   ".to_owned()];
+    let empty_error = db
+        .save_site(empty_reference)
+        .await
+        .expect_err("empty reference rejected");
+    assert_eq!(empty_error.code, "validation_error");
+    assert_eq!(empty_error.field.as_deref(), Some("pattern_set_ids"));
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![saved.clone()]
+    );
+
+    let saved_before_update = db
+        .get_site(&saved.site_id)
+        .await
+        .expect("get site")
+        .expect("site exists");
+    let mut update = create;
+    update.site_id = Some(saved.site_id.clone());
+    update.name = "Changed But Invalid".to_owned();
+    update.pattern_set_ids = vec![set_a.pattern_set_id.clone(), set_a.pattern_set_id.clone()];
+    let update_duplicate = db
+        .save_site(update.clone())
+        .await
+        .expect_err("update with duplicate references rejected");
+    assert_eq!(update_duplicate.code, "validation_error");
+    assert_eq!(update_duplicate.field.as_deref(), Some("pattern_set_ids"));
+    assert_eq!(
+        db.get_site(&saved.site_id)
+            .await
+            .expect("get site")
+            .expect("site exists"),
+        saved_before_update,
+        "rejected duplicate update must not mutate the saved site"
+    );
+
+    update.pattern_set_ids = vec![set_b.pattern_set_id.clone(), missing_id.clone()];
+    let update_unknown = db
+        .save_site(update.clone())
+        .await
+        .expect_err("update with unknown reference rejected");
+    assert_eq!(update_unknown.code, "validation_error");
+    assert_eq!(update_unknown.field.as_deref(), Some("pattern_set_ids"));
+    assert!(update_unknown.message.contains(&missing_id));
+    assert_eq!(
+        db.get_site(&saved.site_id)
+            .await
+            .expect("get site")
+            .expect("site exists"),
+        saved_before_update,
+        "rejected unknown-reference update must not mutate the saved site"
+    );
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    update.name = "Reordered Site".to_owned();
+    update.pattern_set_ids = vec![set_a.pattern_set_id.clone(), set_b.pattern_set_id.clone()];
+    let updated = db
+        .save_site(update)
+        .await
+        .expect("valid update with reordered references");
+    assert_eq!(updated.site_id, saved.site_id);
+    assert_eq!(updated.name, "Reordered Site");
+    assert_eq!(
+        updated.pattern_set_ids,
+        vec![set_a.pattern_set_id.clone(), set_b.pattern_set_id.clone()]
+    );
+    assert_eq!(updated.created_at, saved.created_at);
+    assert_ne!(updated.updated_at, saved_before_update.updated_at);
+    assert_eq!(db.list_sites().await.expect("list sites"), vec![updated]);
+}
+
+#[tokio::test]
 async fn snapshot_resolution_uses_reference_order_and_validates_loaded_sets() {
     let temp = TempDir::new("pattern-sets-snapshot");
     let db_path = temp.join("app.db");
@@ -708,12 +871,47 @@ async fn snapshot_resolution_uses_reference_order_and_validates_loaded_sets() {
         .expect("resolve after delete");
     assert_eq!(resolved_without_c.config.pattern_sets, vec![set_a.clone()]);
 
-    update.pattern_set_ids = vec!["01900000-0000-7000-8000-000000009999".to_owned()];
-    db.save_site(update).await.expect("save dangling reference");
+    let current_site = db
+        .get_site(&site.site_id)
+        .await
+        .expect("get site")
+        .expect("site exists");
+    let missing_id = "01900000-0000-7000-8000-000000009999".to_owned();
+    update.pattern_set_ids = vec![missing_id.clone()];
+    let rejected = db
+        .save_site(update)
+        .await
+        .expect_err("save_site rejects unknown pattern set references");
+    assert_eq!(rejected.code, "validation_error");
+    assert_eq!(rejected.field.as_deref(), Some("pattern_set_ids"));
+    assert!(rejected.message.contains(&missing_id));
+    assert_eq!(
+        db.get_site(&site.site_id)
+            .await
+            .expect("get site")
+            .expect("site exists"),
+        current_site,
+        "rejected update must not mutate the saved site"
+    );
+
+    {
+        let raw = Connection::open(&db_path).expect("open raw app db");
+        raw.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("set busy timeout");
+        let mut dangling_config = current_site.config();
+        dangling_config.pattern_set_ids = vec![missing_id];
+        let dangling_json =
+            serde_json::to_string(&dangling_config).expect("serialize dangling site config");
+        raw.execute(
+            "UPDATE saved_sites SET config_json = ?2 WHERE site_id = ?1",
+            params![site.site_id, dangling_json],
+        )
+        .expect("inject dangling site reference");
+    }
     let missing = db
         .resolve_run_snapshot(&site.site_id)
         .await
-        .expect_err("missing referenced set rejected");
+        .expect_err("missing referenced set rejected at resolution");
     assert_eq!(missing.code, "not_found");
     assert_eq!(missing.field.as_deref(), Some("pattern_set_ids"));
 

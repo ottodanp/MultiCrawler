@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use multicrawler_crawler::{Pattern, PatternSet};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -199,6 +199,56 @@ pub(crate) fn delete_pattern_set(conn: &Connection, pattern_set_id: &str) -> Res
         params![pattern_set_id],
     )
     .map_err(storage_error)?;
+    Ok(())
+}
+
+/// Validate that saved-site pattern-set references are unique, non-empty, and exist.
+///
+/// Called by `save_site` inside the app-DB actor before any site row is written.
+pub(crate) fn validate_site_references(
+    conn: &Connection,
+    pattern_set_ids: &[String],
+) -> Result<(), CmdError> {
+    if pattern_set_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut seen = HashSet::with_capacity(pattern_set_ids.len());
+    for raw_id in pattern_set_ids {
+        let reference = raw_id.trim();
+        if reference.is_empty() {
+            return Err(CmdError::validation(
+                "pattern_set_ids",
+                "pattern_set_ids must not contain an empty pattern set id",
+            ));
+        }
+        if !seen.insert(reference) {
+            return Err(CmdError::validation(
+                "pattern_set_ids",
+                format!("Duplicate pattern set id: {reference}"),
+            ));
+        }
+    }
+
+    let mut statement = conn
+        .prepare("SELECT pattern_set_id FROM pattern_sets")
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut available = HashSet::with_capacity(pattern_set_ids.len());
+    for row in rows {
+        available.insert(row.map_err(storage_error)?);
+    }
+    for raw_id in pattern_set_ids {
+        let reference = raw_id.trim();
+        if !available.contains(reference) {
+            return Err(CmdError::validation(
+                "pattern_set_ids",
+                format!("Unknown pattern set id: {reference}"),
+            ));
+        }
+    }
     Ok(())
 }
 

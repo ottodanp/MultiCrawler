@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::db::pattern_sets::validate_site_references;
 use crate::db::runs::has_non_terminal_run_for_site;
 use crate::db::storage_error;
 use crate::error::{CmdError, validation_from_crawl};
@@ -262,6 +263,7 @@ pub(crate) fn save_site(
     now: &str,
 ) -> Result<SiteSummary, CmdError> {
     let validated = validate_site_input(input)?;
+    validate_site_references(conn, &validated.config.pattern_set_ids)?;
     let config_json = serde_json::to_string(&validated.config)
         .map_err(|error| storage_error(format!("failed to serialize site config: {error}")))?;
 
