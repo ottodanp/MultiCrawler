@@ -17,9 +17,10 @@ use multicrawler_crawler::browser::{
     clear_test_browser_gateways, register_test_browser_unavailable,
 };
 use multicrawler_crawler::http::register_test_host_override;
+use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::{
-    CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunProgress, RunSnapshot,
-    RunState, VerificationReason,
+    CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunProgress, RunReader,
+    RunSnapshot, RunState, VerificationReason,
 };
 use rusqlite::{Connection, OpenFlags};
 use support::{EventCapture, TempDir, TestServer, site_input};
@@ -1533,6 +1534,8 @@ async fn clean_shutdown_pauses_active_runs_with_app_close_without_auto_resume() 
     let temp = TempDir::new("shutdown-hook");
     let fixture = setup_manager(&temp).await;
     let manager = &fixture.manager;
+    let (capture, channel) = EventCapture::new();
+    manager.subscribe_events(channel);
     let site = manager
         .db()
         .save_site(http_site("Shutdown Site", host, port, "/"))
@@ -1567,6 +1570,41 @@ async fn clean_shutdown_pauses_active_runs_with_app_close_without_auto_resume() 
         .expect("paused after shutdown");
     assert_eq!(paused.state, RunState::Paused);
     assert_eq!(paused.pause_reason, Some(PauseReason::AppClose));
+    let events = collect_until(
+        &capture,
+        |events| {
+            events.iter().any(|event| {
+                event["type"] == "run_state_changed"
+                    && event["run_id"] == run_id
+                    && event["state"] == "paused"
+                    && event["pause_reason"] == "app_close"
+            })
+        },
+        "app_close run_state_changed event",
+    )
+    .await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !(event["type"] == "run_state_changed"
+                && event["run_id"] == run_id
+                && event["state"] == "paused"
+                && event["pause_reason"] == "user")),
+        "shutdown must not emit a user pause reason: {events:?}"
+    );
+    let run_dir = PathBuf::from(&paused.output_dir);
+    let crawler_snapshot = RunReader::open(&run_dir)
+        .expect("open crawler run reader")
+        .snapshot()
+        .expect("crawler run snapshot");
+    assert_eq!(crawler_snapshot.state, RunState::Paused);
+    assert_eq!(crawler_snapshot.pause_reason, Some(PauseReason::AppClose));
+    assert_eq!(crawler_snapshot.pending_verification, None);
+    let manifest: RunManifest =
+        serde_json::from_slice(&fs::read(run_dir.join("run.json")).expect("read run manifest"))
+            .expect("parse run manifest");
+    assert_eq!(manifest.state, RunState::Paused);
+    assert_eq!(manifest.pause_reason, Some(PauseReason::AppClose));
     let requests_at_shutdown = server.requests_for_host(host).len();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(

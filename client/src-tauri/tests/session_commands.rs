@@ -17,8 +17,9 @@ use multicrawler_crawler::browser::{
     VerificationBrowserRequest, register_test_browser_gateway,
 };
 use multicrawler_crawler::http::register_test_host_override;
+use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::{
-    CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunState,
+    CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunReader, RunState,
     VerificationOutcome, VerificationReason,
 };
 use support::{EventCapture, TempDir, TestServer, site_input};
@@ -1134,6 +1135,19 @@ async fn pause_preserves_pending_and_resume_reeimits_required_without_increment(
         launches_before_resume,
         "resume must not launch a browser automatically"
     );
+    let stored_resumed = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored read after resume")
+        .expect("stored row after resume");
+    assert_eq!(stored_resumed.state, RunState::AwaitingVerification);
+    assert_eq!(stored_resumed.pause_reason, None);
+    let stored_pending = stored_resumed
+        .pending_verification
+        .expect("app DB persists pending after resume re-emit");
+    assert_eq!(stored_pending.attempt, 1);
+    assert_eq!(stored_pending.host, host);
     let live = manager.get_run(&run_id).await.expect("live after resume");
     assert_eq!(live.state, RunState::AwaitingVerification);
     assert_eq!(
@@ -1150,6 +1164,113 @@ async fn pause_preserves_pending_and_resume_reeimits_required_without_increment(
     let finished = wait_for_terminal(manager, &run_id).await;
     assert_eq!(finished.state, RunState::CompletedWithErrors);
     assert_eq!(finished.pending_verification, None);
+}
+
+#[tokio::test]
+async fn clean_shutdown_closes_verification_browser_and_preserves_pending_with_app_close() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.verifyshutdown.test";
+    register_host(&server, host);
+    set_challenge(&server, host, "/");
+    let gateway = FakeGateway::new();
+    register_gateway("verifyshutdown.test", &gateway);
+    let temp = TempDir::new("session-shutdown-pending");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let site = manager
+        .db()
+        .save_site(site_input(
+            "Verify Shutdown",
+            &format!("http://{host}:{port}/"),
+        ))
+        .await
+        .expect("save site");
+    let (capture, channel) = EventCapture::new();
+    manager.subscribe_events(channel);
+    let started = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start run");
+    let run_id = started.run.run_id.clone();
+    wait_for_required(&capture, &run_id, 1).await;
+    wait_for_stored_pending(manager, &run_id, Some(1)).await;
+    manager
+        .begin_verification(&run_id)
+        .await
+        .expect("begin verification");
+    assert!(gateway.is_open());
+    let launched_before_shutdown = gateway.launch_calls().len();
+    let shutdown_started = tokio::time::Instant::now();
+    manager
+        .shutdown()
+        .await
+        .expect("clean shutdown pause succeeds for awaiting verification run");
+    assert!(
+        shutdown_started.elapsed()
+            < multicrawler_client_lib::manager::lifecycle::SHUTDOWN_GRACE + Duration::from_secs(2),
+        "shutdown must be bounded"
+    );
+    assert!(
+        gateway.close_calls() >= 1,
+        "shutdown must close the visible verification browser"
+    );
+    assert!(!gateway.is_open());
+    assert_eq!(gateway.launch_calls().len(), launched_before_shutdown);
+    collect_until(
+        &capture,
+        |events| {
+            events.iter().any(|event| {
+                event["type"] == "run_state_changed"
+                    && event["run_id"] == run_id
+                    && event["state"] == "paused"
+                    && event["pause_reason"] == "app_close"
+            })
+        },
+        "app_close event for paused verification run",
+    )
+    .await;
+    let live = manager.get_run(&run_id).await.expect("run after shutdown");
+    assert_eq!(live.state, RunState::Paused);
+    assert_eq!(live.pause_reason, Some(PauseReason::AppClose));
+    let live_pending = live
+        .pending_verification
+        .expect("paused run keeps pending in summary");
+    assert_eq!(live_pending.attempt, 1);
+    assert_eq!(live_pending.host, host);
+    let stored = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored read after shutdown")
+        .expect("stored row after shutdown");
+    assert_eq!(stored.state, RunState::Paused);
+    assert_eq!(stored.pause_reason, Some(PauseReason::AppClose));
+    let stored_pending = stored
+        .pending_verification
+        .expect("app DB preserves pending verification on clean shutdown");
+    assert_eq!(stored_pending.attempt, 1);
+    assert_eq!(stored_pending.host, host);
+    let run_dir = PathBuf::from(&stored.output_dir);
+    let crawler_snapshot = RunReader::open(&run_dir)
+        .expect("open crawler run reader")
+        .snapshot()
+        .expect("crawler run snapshot");
+    assert_eq!(crawler_snapshot.state, RunState::Paused);
+    assert_eq!(crawler_snapshot.pause_reason, Some(PauseReason::AppClose));
+    let crawler_pending = crawler_snapshot
+        .pending_verification
+        .expect("crawler run keeps pending verification on clean shutdown");
+    assert_eq!(crawler_pending.attempt, 1);
+    assert_eq!(crawler_pending.host, host);
+    let manifest: RunManifest =
+        serde_json::from_slice(&fs::read(run_dir.join("run.json")).expect("read run manifest"))
+            .expect("parse run manifest");
+    assert_eq!(manifest.state, RunState::Paused);
+    assert_eq!(manifest.pause_reason, Some(PauseReason::AppClose));
 }
 
 #[tokio::test]

@@ -404,7 +404,7 @@ impl RunManager {
         for (run_id, handle) in handles {
             remaining.insert(run_id.clone());
             tasks.spawn(async move {
-                let result = handle.pause().await;
+                let result = handle.pause_with_reason(PauseReason::AppClose).await;
                 (run_id, result)
             });
         }
