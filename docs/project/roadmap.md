@@ -39,13 +39,13 @@ This is the persistent source of truth for project status, active work, blockers
 **Post-Stage-5 feature work completed (stage gates 0–5 remain complete):**
 - crawler challenge/retry fixes merged (`83a45dd`/`474859f`); live transfer telemetry contract + crawler/client implementation merged (`f5fd870`/`108cade`/`f5da11f`/`c145d6a`).
 - frontend chart view, chart review fixes, Links-tab live-refresh fix, Local only badge, and `#/active` Active runs page merged (`b7b7c4a`).
-- dead-code audit completed and unreferenced public API cleanup merged (`72102a7`); README build/installer tutorial added (`26e517b`); chart link pagination optimized (`1000`-row pages, no 500-page cap, adaptive crawler batch size; `e5cab6f`); release installer rebuilt (307,441,205 bytes, SHA-256 `F7D57A07E3CF505DBE77F2619FB996DC9967861FD77595CD77C642667F2EE303`).
-- not yet built: Dashboard in-flight/bandwidth summary UI (telemetry types/events/overlays are ready).
-Remaining release residuals/gaps stay in `known-issues.md` (KI-2/3/5/9/15/16/17/19/20/21/22/23).
+- dead-code audit completed and unreferenced public API cleanup merged (`72102a7`); README build/installer tutorial added (`26e517b`); chart link pagination optimized (`1000`-row pages, no 500-page cap, adaptive crawler batch size; `e5cab6f`); chart zoom to 32× (`ede0be7`); verification browser opens the triggering URL (`e13b85e`); full-screen chart, run chooser/past runs, History View chart, Dashboard downloaded total (`5fcb861`); stable UIA handles + debug test-instance handle (`b400221`); real-app Windows UIA usage smoke harness (`scripts/usage-smoke.ps1`, passed end-to-end) + rebuilt installer (307,446,303 bytes, SHA-256 `DFBEC7A0A64F13900EE92F78C19836858CF35D6254AB31E81EBD698B20705D52`, `b5db98e`).
+- not yet built: Dashboard in-flight/uploaded bandwidth summary UI (downloaded total shipped; telemetry types/events/overlays are ready).
+Remaining release residuals/gaps stay in `known-issues.md` (KI-2 partially reduced by the Windows UIA real-app usage smoke; remaining: clean-VM offline install, code signing, WebView2 console/CSP capture, native folder picker, manual accessibility/contrast/reduced-motion checks; KI-3/5/9/15/16/17/19/20/22/23).
 
 ## Blocked Work
 
-None for planned scope. External/manual-only items: clean Windows VM without WebView2 offline install, code signing certificate/SmartScreen, real WebView2 keyboard/contrast/reduced-motion manual verification, native folder picker manual interaction, clicked-UI E2E harness.
+None for planned scope. External/manual-only items: clean Windows VM without WebView2 offline install, code signing certificate/SmartScreen, WebView2 console/CSP capture, real WebView2 keyboard/contrast/reduced-motion manual verification, native folder picker manual interaction. (Basic clicked-UI real-app usage coverage is now provided by `scripts/usage-smoke.ps1`.)
 
 ## Next Steps
 
