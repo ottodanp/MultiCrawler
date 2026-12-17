@@ -131,7 +131,9 @@ function VerificationRow({
 
   function handleOpenBrowser() {
     void runCommand("begin", async () => {
-      await api.beginVerification(run.run_id);
+      // Mark waiting and clear any previous failure before awaiting begin so
+      // a verification_resolved event arriving while the command is in flight
+      // (for example outcome "failed") is never overwritten afterwards.
       dispatch({
         type: "verification_waiting_started",
         runId: run.run_id,
@@ -142,21 +144,39 @@ function VerificationRow({
         runId: run.run_id,
         host: pending.host,
       });
+      try {
+        await api.beginVerification(run.run_id);
+      } catch (caught: unknown) {
+        dispatch({ type: "verification_waiting_cleared", runId: run.run_id });
+        throw caught;
+      }
     });
   }
 
   function handleFinished() {
     void runCommand("complete", async () => {
-      await api.completeVerification(run.run_id);
-      dispatch({ type: "verification_waiting_cleared", runId: run.run_id });
+      try {
+        await api.completeVerification(run.run_id);
+      } finally {
+        // Clear the waiting state on both success and failure so Open/retry
+        // remains available if complete_verification rejects.
+        if (mountedRef.current) {
+          dispatch({ type: "verification_waiting_cleared", runId: run.run_id });
+        }
+      }
       await resyncRun();
     });
   }
 
   function handleSkip() {
     void runCommand("skip", async () => {
-      await api.skipVerification(run.run_id);
-      dispatch({ type: "verification_waiting_cleared", runId: run.run_id });
+      try {
+        await api.skipVerification(run.run_id);
+      } finally {
+        if (mountedRef.current) {
+          dispatch({ type: "verification_waiting_cleared", runId: run.run_id });
+        }
+      }
       await resyncRun();
     });
   }

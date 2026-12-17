@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -14,8 +15,9 @@ import {
 } from "@/features/sessions/SessionSettingsSection";
 import { COOKIE_UNSAVED_COPY } from "@/features/sessions/CookieImportField";
 import { SiteEditor } from "@/features/sites/SiteEditor";
-import { fixtureSiteDocs } from "@/lib/ipc/fixtures";
+import { fixtureSiteDocs, fixtureSiteIds } from "@/lib/ipc/fixtures";
 import { MockApi } from "@/lib/ipc/mock-api";
+import type { SessionStatus } from "@/lib/ipc/types";
 
 function renderNewSite(api: MockApi) {
   return render(
@@ -310,5 +312,157 @@ describe("Session settings", () => {
     ).toBeTruthy();
     expect(document.body.textContent).not.toContain(rejected);
     expect(screen.queryByText(new RegExp(rejected))).toBeNull();
+  });
+
+  it("shows clear failures inline and keeps the stored cookie status", async () => {
+    const api = new MockApi();
+    await api.setCookieHeader(fixtureSiteDocs.site_id, "session=stored");
+    vi.spyOn(api, "clearCookieHeader").mockRejectedValueOnce({
+      code: "storage_error",
+      message: "secret store locked",
+      field: null,
+    });
+    renderSavedSite(api);
+    expect(await screen.findByText("Stored (14 characters)")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm clear" }),
+    );
+    expect(
+      await within(dialog).findByText("Could not clear cookie header"),
+    ).toBeTruthy();
+    expect(within(dialog).getByText("secret store locked")).toBeTruthy();
+    expect(screen.getByText("Stored (14 characters)")).toBeTruthy();
+    expect(
+      (within(dialog).getByRole("button", {
+        name: "Confirm clear",
+      }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it("disables cookie controls after an initial status failure and recovers on Retry status", async () => {
+    const api = new MockApi();
+    vi.spyOn(api, "getSessionStatus").mockRejectedValueOnce({
+      code: "storage_error",
+      message: "session db offline",
+      field: null,
+    });
+    renderSavedSite(api);
+    expect(
+      await screen.findByText("Could not load session status"),
+    ).toBeTruthy();
+    expect(screen.getByText("session db offline")).toBeTruthy();
+    const cookieField = screen.getByLabelText("Cookie header") as HTMLInputElement;
+    expect(cookieField.disabled).toBe(true);
+    const save = screen.getByRole("button", {
+      name: "Save cookie",
+    }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry status" }));
+    expect(await screen.findByText("No imported cookie")).toBeTruthy();
+    expect(screen.queryByText("Could not load session status")).toBeNull();
+    expect(cookieField.disabled).toBe(false);
+    expect(
+      (screen.getByRole("button", { name: "Save cookie" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  it("does not let a stale initial status response overwrite a newer save status", async () => {
+    const api = new MockApi();
+    const originalGetStatus = api.getSessionStatus.bind(api);
+    let resolveInitial!: (status: SessionStatus) => void;
+    let firstCall = true;
+    vi.spyOn(api, "getSessionStatus").mockImplementation((siteId) => {
+      if (firstCall) {
+        firstCall = false;
+        return new Promise<SessionStatus>((resolve) => {
+          resolveInitial = resolve;
+        });
+      }
+      return originalGetStatus(siteId);
+    });
+    renderSavedSite(api);
+    const value = "session=fresh";
+    const cookieField = (await screen.findByLabelText(
+      "Cookie header",
+    )) as HTMLInputElement;
+    fireEvent.change(cookieField, { target: { value } });
+    fireEvent.click(screen.getByRole("button", { name: "Save cookie" }));
+    expect(
+      await screen.findByText(`Stored (${value.length} characters)`),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveInitial({
+        cookie_header_present: false,
+        cookie_header_length: 0,
+        profile_exists: true,
+      });
+    });
+    expect(
+      screen.getByText(`Stored (${value.length} characters)`),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Replace cookie" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Clear" })).toBeTruthy();
+    expect(screen.queryByText("No imported cookie")).toBeNull();
+  });
+
+  it("resets the cookie field and status when switching saved sites", async () => {
+    const api = new MockApi();
+    await api.setCookieHeader(fixtureSiteDocs.site_id, "session=stored");
+    const view = renderSavedSite(api);
+    expect(await screen.findByText("Stored (14 characters)")).toBeTruthy();
+    const field = screen.getByLabelText("Cookie header") as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "session=typed" } });
+    expect(field.value).toBe("session=typed");
+
+    view.rerender(
+      <Providers api={api}>
+        <SiteEditor siteId={fixtureSiteIds.xss} navigate={vi.fn()} />
+      </Providers>,
+    );
+    expect(await screen.findByText("No imported cookie")).toBeTruthy();
+    const nextField = screen.getByLabelText(
+      "Cookie header",
+    ) as HTMLInputElement;
+    expect(nextField.value).toBe("");
+    expect(screen.queryByText("Stored (14 characters)")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save cookie" })).toBeTruthy();
+  });
+
+  it("persists browser_fallback_enabled false when Start run saves a dirty site", async () => {
+    const api = new MockApi();
+    const saveSpy = vi.spyOn(api, "saveSite");
+    const startSpy = vi.spyOn(api, "startRun");
+    renderSavedSite(api);
+    expect(await screen.findByText("No imported cookie")).toBeTruthy();
+    const fallback = (await screen.findByRole("switch", {
+      name: /Browser fallback/i,
+    })) as HTMLInputElement;
+    fireEvent.click(fallback);
+    await waitFor(() => {
+      expect(fallback.getAttribute("aria-checked")).toBe("false");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(saveSpy.mock.calls[0]?.[0]).toMatchObject({
+      site_id: fixtureSiteDocs.site_id,
+      browser_fallback_enabled: false,
+    });
+    const storedSite = (await api.listSites()).find(
+      (site) => site.site_id === fixtureSiteDocs.site_id,
+    );
+    expect(storedSite?.browser_fallback_enabled).toBe(false);
+    const startedRunId = startSpy.mock.calls[0]?.[0]?.site_id;
+    expect(startedRunId).toBe(fixtureSiteDocs.site_id);
   });
 });

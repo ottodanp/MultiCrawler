@@ -32,6 +32,7 @@ import type {
   RunSummary,
   VerificationReason,
 } from "@/lib/ipc/types";
+import { useAppStore } from "@/lib/store/app-store";
 
 function renderAppAt(api: MockApi, hash: string) {
   window.history.replaceState(null, "", hash);
@@ -815,4 +816,220 @@ describe("Verification UI", () => {
       screen.getByRole("button", { name: "Verification: 1 pending" }),
     ).toBeTruthy();
   });
+
+  it("keeps a failed outcome that arrives before beginVerification resolves", async () => {
+    const api = new MockApi();
+    api.setPendingVerification(fixtureRunIds.primary, defaultPending);
+    let resolveBegin!: (value: null) => void;
+    vi.spyOn(api, "beginVerification").mockImplementationOnce(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveBegin = resolve;
+        }),
+    );
+    renderAppAt(api, `#/runs/${fixtureRunIds.primary}/overview`);
+    expect(
+      await screen.findByText("Verification pending: login.example.test"),
+    ).toBeTruthy();
+    const dialog = await openQueueFromAlert();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Open browser and verify" }),
+    );
+    expect(await within(dialog).findByText(/Waiting for you to finish/)).toBeTruthy();
+
+    act(() => {
+      api.emit({
+        type: "verification_resolved",
+        run_id: fixtureRunIds.primary,
+        seq: 50,
+        host: defaultPending.host,
+        outcome: "failed",
+      });
+    });
+    expect(
+      await within(dialog).findByText(VERIFICATION_OUTCOME_META.failed.title),
+    ).toBeTruthy();
+    expect(
+      within(dialog).queryByText(/Waiting for you to finish/),
+    ).toBeNull();
+
+    await act(async () => {
+      resolveBegin(null);
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText(/Waiting for you to finish/),
+      ).toBeNull();
+      expect(
+        (within(dialog).getByRole("button", {
+          name: "Open browser and verify",
+        }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    expect(
+      within(dialog).getByText(VERIFICATION_OUTCOME_META.failed.description),
+    ).toBeTruthy();
+  });
+
+  it("clears waiting and re-enables Open when completeVerification rejects", async () => {
+    const api = new MockApi();
+    api.setPendingVerification(fixtureRunIds.primary, defaultPending);
+    vi.spyOn(api, "completeVerification").mockRejectedValueOnce({
+      code: "invalid_state",
+      message: "complete verification failed",
+      field: "run_id",
+    });
+    renderAppAt(api, `#/runs/${fixtureRunIds.primary}/overview`);
+    expect(
+      await screen.findByText("Verification pending: login.example.test"),
+    ).toBeTruthy();
+    const dialog = await openQueueFromAlert();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Open browser and verify" }),
+    );
+    expect(await within(dialog).findByText(/Waiting for you to finish/)).toBeTruthy();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "I've finished" }),
+    );
+    expect(await within(dialog).findByText("complete verification failed")).toBeTruthy();
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText(/Waiting for you to finish/),
+      ).toBeNull();
+    });
+    expect(
+      (within(dialog).getByRole("button", {
+        name: "Open browser and verify",
+      }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it("clears a stale failed banner when an authoritative snapshot drops or changes the pending host", async () => {
+    const api = new MockApi();
+    api.setPendingVerification(fixtureRunIds.primary, defaultPending);
+    let capturedStore: ReturnType<typeof useAppStore> | undefined;
+    function CaptureStore() {
+      capturedStore = useAppStore();
+      return null;
+    }
+    window.history.replaceState(
+      null,
+      "",
+      `#/runs/${fixtureRunIds.primary}/overview`,
+    );
+    render(
+      <Providers api={api}>
+        <AppShell />
+        <CaptureStore />
+      </Providers>,
+    );
+    expect(
+      await screen.findByText("Verification pending: login.example.test"),
+    ).toBeTruthy();
+    act(() => {
+      api.emit({
+        type: "verification_resolved",
+        run_id: fixtureRunIds.primary,
+        seq: 50,
+        host: defaultPending.host,
+        outcome: "failed",
+      });
+    });
+    expect(
+      await screen.findByText(VERIFICATION_OUTCOME_META.failed.title),
+    ).toBeTruthy();
+
+    api.setPendingVerification(fixtureRunIds.primary, null);
+    const clearedSnapshot = await api.getRun(fixtureRunIds.primary);
+    act(() => {
+      capturedStore?.dispatch({
+        type: "run_snapshot_loaded",
+        run: clearedSnapshot,
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByText(VERIFICATION_OUTCOME_META.failed.title),
+      ).toBeNull();
+      expect(screen.queryByLabelText("Run verification status")).toBeNull();
+    });
+
+    api.setPendingVerification(fixtureRunIds.primary, defaultPending);
+    const pendingSnapshot = await api.getRun(fixtureRunIds.primary);
+    act(() => {
+      capturedStore?.dispatch({
+        type: "run_snapshot_loaded",
+        run: pendingSnapshot,
+      });
+    });
+    act(() => {
+      api.emit({
+        type: "verification_resolved",
+        run_id: fixtureRunIds.primary,
+        seq: 60,
+        host: defaultPending.host,
+        outcome: "failed",
+      });
+    });
+    expect(
+      await screen.findByText(VERIFICATION_OUTCOME_META.failed.title),
+    ).toBeTruthy();
+
+    const otherPending: PendingVerification = {
+      host: "other.example.test",
+      origin: "https://other.example.test",
+      attempt: 1,
+      reason: "login",
+    };
+    api.setPendingVerification(fixtureRunIds.primary, otherPending);
+    const otherSnapshot = await api.getRun(fixtureRunIds.primary);
+    act(() => {
+      capturedStore?.dispatch({
+        type: "run_snapshot_loaded",
+        run: otherSnapshot,
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByText(VERIFICATION_OUTCOME_META.failed.title),
+      ).toBeNull();
+      expect(
+        screen.getByText(`Verification pending: ${otherPending.host}`),
+      ).toBeTruthy();
+    });
+  });
+
+  it.each([
+    ["I've finished", "resumed"],
+    ["Skip this host", "skipped"],
+  ] as const)(
+    "surfaces the MockApi %s verification outcome and resyncs the run snapshot",
+    async (buttonLabel, outcome) => {
+      const api = new MockApi();
+      api.setPendingVerification(fixtureRunIds.primary, defaultPending);
+      renderAppAt(api, `#/runs/${fixtureRunIds.primary}/overview`);
+      expect(
+        await screen.findByText("Verification pending: login.example.test"),
+      ).toBeTruthy();
+      const dialog = await openQueueFromAlert();
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: buttonLabel }),
+      );
+      const meta = VERIFICATION_OUTCOME_META[outcome];
+      await waitFor(() => {
+        expect(
+          screen.queryByText("Verification pending: login.example.test"),
+        ).toBeNull();
+      });
+      expect(
+        await within(runVerificationRegion()).findByText(meta.title),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Verification: 0 pending" }),
+      ).toBeTruthy();
+      const stored = await api.getRun(fixtureRunIds.primary);
+      expect(stored.pending_verification).toBeNull();
+      expect(stored.state).toBe("running");
+    },
+  );
 });

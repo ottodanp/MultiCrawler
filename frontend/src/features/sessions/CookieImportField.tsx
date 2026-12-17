@@ -57,6 +57,7 @@ function CookieImportFieldInner({
   const api = useMultiCrawlerApi();
   const [status, setStatus] = useState<SessionStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(siteId !== null);
+  const [statusLoadFailed, setStatusLoadFailed] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -65,20 +66,41 @@ function CookieImportFieldInner({
   const [clearPending, setClearPending] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const statusRequestIdRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      statusRequestIdRef.current += 1;
     };
   }, []);
 
-  const refreshStatus = useCallback(
-    async (targetSiteId: string): Promise<void> => {
-      const next = await api.getSessionStatus(targetSiteId);
-      if (mountedRef.current) {
-        setStatus(next);
+  const loadStatus = useCallback(
+    async (
+      targetSiteId: string,
+      options?: { showLoading?: boolean },
+    ): Promise<void> => {
+      const requestId = ++statusRequestIdRef.current;
+      if (options?.showLoading) {
+        setStatusLoading(true);
+      }
+      try {
+        const result = await api.getSessionStatus(targetSiteId);
+        if (!mountedRef.current || statusRequestIdRef.current !== requestId) {
+          return;
+        }
+        setStatus(result);
         setStatusError(null);
+        setStatusLoadFailed(false);
+        setStatusLoading(false);
+      } catch (caught: unknown) {
+        if (!mountedRef.current || statusRequestIdRef.current !== requestId) {
+          return;
+        }
+        setStatusError(describeError(caught));
+        setStatusLoadFailed(true);
+        setStatusLoading(false);
       }
     },
     [api],
@@ -88,28 +110,29 @@ function CookieImportFieldInner({
     if (siteId === null) {
       return;
     }
-    let cancelled = false;
+    const requestId = ++statusRequestIdRef.current;
     (async () => {
       try {
         const result = await api.getSessionStatus(siteId);
-        if (cancelled) {
+        if (!mountedRef.current || statusRequestIdRef.current !== requestId) {
           return;
         }
         setStatus(result);
         setStatusError(null);
+        setStatusLoadFailed(false);
+        setStatusLoading(false);
       } catch (caught: unknown) {
-        if (cancelled) {
+        if (!mountedRef.current || statusRequestIdRef.current !== requestId) {
           return;
         }
         setStatusError(describeError(caught));
-      } finally {
-        if (!cancelled) {
-          setStatusLoading(false);
-        }
+        setStatusLoadFailed(true);
+        setStatusLoading(false);
       }
     })();
     return () => {
-      cancelled = true;
+      // Invalidate in-flight status loads when the field unmounts/site changes.
+      statusRequestIdRef.current += 1;
     };
   }, [api, siteId]);
 
@@ -129,13 +152,7 @@ function CookieImportFieldInner({
         setStatus(savedStatus);
         setStatusError(null);
       }
-      try {
-        await refreshStatus(targetSiteId);
-      } catch (caught: unknown) {
-        if (mountedRef.current) {
-          setStatusError(describeError(caught));
-        }
-      }
+      await loadStatus(targetSiteId);
     } catch (caught: unknown) {
       // Backend validation messages are shown as text; the header value is
       // never echoed into error text, console logs, or toasts.
@@ -165,13 +182,7 @@ function CookieImportFieldInner({
         setError(null);
         setClearOpen(false);
       }
-      try {
-        await refreshStatus(targetSiteId);
-      } catch (caught: unknown) {
-        if (mountedRef.current) {
-          setStatusError(describeError(caught));
-        }
-      }
+      await loadStatus(targetSiteId);
     } catch (caught: unknown) {
       if (mountedRef.current) {
         setClearError(describeError(caught));
@@ -191,8 +202,24 @@ function CookieImportFieldInner({
     setClearOpen(false);
   }
 
-  const controlsDisabled = disabled || siteId === null;
+  // When the initial status fetch failed, the stored cookie state is unknown:
+  // disable Save/Clear/field until a retry succeeds so Clear is not hidden and
+  // Save is not mislabeled.
+  const statusUnavailable =
+    siteId !== null &&
+    status === null &&
+    (statusLoadFailed || !statusLoading);
+  const controlsDisabled =
+    disabled || siteId === null || statusUnavailable;
   const saveLabel = status?.cookie_header_present ? "Replace cookie" : "Save cookie";
+
+  function handleRetryStatus() {
+    if (siteId === null) {
+      return;
+    }
+    setStatusError(null);
+    void loadStatus(siteId, { showLoading: true });
+  }
 
   return (
     <Column fillWidth gap="12">
@@ -218,11 +245,26 @@ function CookieImportFieldInner({
           </Text>
         ) : null}
         {statusError ? (
-          <Feedback
-            tone="danger"
-            title="Could not load session status"
-            description={statusError}
-          />
+          <Column gap="8" fillWidth>
+            <Feedback
+              tone="danger"
+              title="Could not load session status"
+              description={statusError}
+            />
+            {siteId !== null ? (
+              <Row>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="s"
+                  label="Retry status"
+                  aria-label="Retry status"
+                  loading={statusLoading}
+                  onClick={handleRetryStatus}
+                />
+              </Row>
+            ) : null}
+          </Column>
         ) : null}
         {status ? (
           <>
