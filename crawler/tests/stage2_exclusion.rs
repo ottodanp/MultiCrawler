@@ -349,14 +349,19 @@ async fn excluding_completed_host_moves_links_and_labels_or_removes_artifacts() 
     fixture.set_route(
         &shop,
         "/s",
-        RouteSpec::html("<html>shop</html>").delay_ms(1000),
+        RouteSpec::html("<html>shop</html>").delay_ms(2000),
     );
 
     let temp = TempDir::new("stage2-excl-complete");
     let run_dir = temp.run_dir("run");
-    let (handle, _events) = start_run(&run_dir, &root).await;
+    // One worker pins claim order: `/b` (first link on the root) commits before
+    // the slow `/s` starts, so excluding the completed blog host is deterministic
+    // while the shop request is still in flight.
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    let (handle, _events) = start_run_with_spec(&run_dir, spec).await;
     wait_for_request(&fixture, "/s", Duration::from_secs(5)).await;
-    // Blog has completed while shop is still in flight.
+    // Blog has committed while shop is still delayed in flight.
     let blog_row = {
         let connection = rusqlite::Connection::open_with_flags(
             run_dir.join("run.db"),
@@ -651,12 +656,17 @@ async fn excluding_second_host_produces_both_hosts_excluded_and_is_idempotent() 
     fixture.set_route(
         &shop,
         "/s",
-        RouteSpec::html("<html>shop</html>").delay_ms(1200),
+        RouteSpec::html("<html>shop</html>").delay_ms(2000),
     );
 
     let temp = TempDir::new("stage2-excl-both");
     let run_dir = temp.run_dir("run");
-    let (handle, _events) = start_run(&run_dir, &root).await;
+    // One worker pins ordering: the root's first link `/b` commits and
+    // discovers the blog->shop edge before slow `/s` is claimed, so blog is
+    // completed while both exclusion commands execute during shop's delay.
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    let (handle, _events) = start_run_with_spec(&run_dir, spec).await;
     wait_for_request(&fixture, "/s", Duration::from_secs(5)).await;
     let blog_record = handle.exclude_subdomain(&blog).await.expect("exclude blog");
     let blog_record_repeat = handle

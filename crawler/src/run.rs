@@ -1,4 +1,5 @@
-//! Recursive BFS supervisor, event bridge, cancellation, and pacing for Stage 2.
+//! Recursive BFS supervisor, event bridge, run controls, browser/session
+//! handoff, pacing, concurrency gates, and crash/storage recovery.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

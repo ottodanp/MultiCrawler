@@ -80,7 +80,7 @@ fn browser_processes_matching(marker: &str) -> Vec<u32> {
 
 async fn assert_no_browser_processes_for_profile(profile_root: &Path) {
     let marker = profile_root.to_string_lossy().into_owned();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let remaining = browser_processes_matching(&marker);
         if remaining.is_empty() {

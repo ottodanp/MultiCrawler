@@ -48,11 +48,6 @@ pub enum CrawlError {
         /// Human-readable failure message without secret values.
         message: String,
     },
-    /// The API entry point exists but its implementation lands in a later stage.
-    NotImplemented {
-        /// Fully qualified method name.
-        method: &'static str,
-    },
 }
 
 impl CrawlError {
@@ -66,7 +61,6 @@ impl CrawlError {
             Self::InvalidStateTransition { .. } => "invalid_state_transition",
             Self::BrowserUnavailable { .. } => "browser_unavailable",
             Self::Verification { .. } => "verification_failed",
-            Self::NotImplemented { .. } => "not_implemented",
         }
     }
 
@@ -102,7 +96,6 @@ impl fmt::Display for CrawlError {
                 write!(f, "browser unavailable: {message}")
             }
             Self::Verification { message } => write!(f, "verification failed: {message}"),
-            Self::NotImplemented { method } => write!(f, "{method} is not implemented yet"),
         }
     }
 }
