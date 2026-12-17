@@ -7,6 +7,7 @@ import {
   fixtureBatchSummary,
   fixtureEvents,
   fixtureFileListing,
+  fixtureInterruptedRun,
   fixtureLinkPage,
   fixtureLogEntries,
   fixtureLogEntry,
@@ -72,6 +73,37 @@ const OPEN_RUN_FOLDER_SUBPATHS: ReadonlySet<string> = new Set([
   "mirror",
   "logs",
 ]);
+
+// Fixture-only subset of common private suffixes so MockApi-backed UI tests
+// can model distinct backend-computed registrable domains for private-suffix
+// hosts (production uses the real PSL).
+const MOCK_PRIVATE_SUFFIXES: ReadonlySet<string> = new Set([
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "netlify.app",
+  "vercel.app",
+  "appspot.com",
+  "blogspot.com",
+]);
+
+function mockRegistrableDomain(hostname: string): string {
+  const normalizedHost = hostname.toLowerCase().replace(/\.$/, "");
+  const labels = normalizedHost.split(".");
+  if (
+    labels.length <= 2 ||
+    normalizedHost === "localhost" ||
+    normalizedHost.includes(":") ||
+    /^\d+(?:\.\d+)+$/.test(normalizedHost)
+  ) {
+    return normalizedHost;
+  }
+  const lastTwo = labels.slice(-2).join(".");
+  if (labels.length >= 3 && MOCK_PRIVATE_SUFFIXES.has(lastTwo)) {
+    return labels.slice(-3).join(".");
+  }
+  return lastTwo;
+}
 
 export const MOCK_LOG_PAGE_SIZE = 3;
 
@@ -559,6 +591,21 @@ export class MockApi implements MultiCrawlerApi {
     });
   }
 
+  /** Test helper: insert a deterministic run summary into mock state. */
+  seedRun(overrides: Partial<RunSummary> = {}): RunSummary {
+    const base: RunSummary = clone(fixtureRunSummary);
+    base.run_id = this.nextMockId();
+    base.batch_id = this.nextMockId();
+    const run: RunSummary = { ...base, ...clone(overrides) };
+    this.runs.unshift(run);
+    return clone(run);
+  }
+
+  /** Test helper: seed an interrupted run for recovery-banner tests. */
+  seedInterruptedRun(overrides: Partial<RunSummary> = {}): RunSummary {
+    return this.seedRun({ ...clone(fixtureInterruptedRun), ...overrides });
+  }
+
   /** Test helper: set deterministic session status (never holds a secret). */
   seedSessionStatus(siteId: string, status: SessionStatus): void {
     this.requireSite(siteId);
@@ -674,18 +721,11 @@ export class MockApi implements MultiCrawlerApi {
       this.failure("not_found", `Site not found: ${input.site_id}`, "site_id");
     }
     const siteId = existing ? existing.site_id : this.nextMockId();
-    // Fixture-only approximation (last two labels). Production derives the
-    // registrable domain with the public suffix list, including private
-    // suffixes; MockApi deliberately does not implement PSL parsing.
-    const normalizedHost = host.replace(/\.$/, "");
-    const labels = normalizedHost.split(".");
-    const domain =
-      labels.length <= 2 ||
-      normalizedHost === "localhost" ||
-      normalizedHost.includes(":") ||
-      /^\d+(?:\.\d+)+$/.test(normalizedHost)
-        ? normalizedHost
-        : labels.slice(-2).join(".");
+    // Fixture-only approximation (last two labels, plus a small private-suffix
+    // subset for tests). Production derives the registrable domain with the
+    // public suffix list, including private suffixes; MockApi does not
+    // implement full PSL parsing.
+    const domain = mockRegistrableDomain(host);
     const summary: SiteSummary = {
       site_id: siteId,
       name: input.name,
