@@ -3,7 +3,6 @@
 import {
   Column,
   Feedback,
-  Heading,
   Line,
   Logo,
   Nav,
@@ -20,7 +19,10 @@ import {
   ThemeSwitcher,
   type IconName,
 } from "@once-ui-system/core";
-import type { ReactNode } from "react";
+import { ViewShell } from "@/components/view-shell";
+import { SiteEditor } from "@/features/sites/SiteEditor";
+import { SiteList } from "@/features/sites/SiteList";
+import { RunOverview } from "@/features/runs/RunOverview";
 import {
   RUN_TABS,
   routeNavKey,
@@ -52,33 +54,6 @@ const TERMINAL_STATES = new Set([
   "completed_with_errors",
   "failed",
 ]);
-
-function ViewShell({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description: string;
-  children?: ReactNode;
-}) {
-  return (
-    <Column gap="24" fillWidth>
-      <Column gap="8">
-        <Text textVariant="label-default-s" onBackground="brand-medium">
-          MULTICRAWLER
-        </Text>
-        <Heading as="h1" textVariant="display-strong-xs">
-          {title}
-        </Heading>
-        <Text textVariant="body-default-m" onBackground="neutral-weak">
-          {description}
-        </Text>
-      </Column>
-      {children}
-    </Column>
-  );
-}
 
 function SummaryTile({ label, value }: { label: string; value: string | number }) {
   return (
@@ -126,68 +101,6 @@ function DashboardView({ state }: { state: AppStoreState }) {
           value={state.appInfo ? `v${state.appInfo.contract_version}` : "—"}
         />
       </Row>
-    </ViewShell>
-  );
-}
-
-function SitesView({ state }: { state: AppStoreState }) {
-  return (
-    <ViewShell
-      title="Sites"
-      description="Saved site configurations and their crawl scope."
-    >
-      {state.loading && state.sites.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          Loading saved sites…
-        </Text>
-      ) : null}
-      {state.error ? (
-        <Feedback tone="danger" title="Could not load sites" description={state.error} />
-      ) : null}
-      {!state.loading && !state.error && state.sites.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          No saved sites yet.
-        </Text>
-      ) : null}
-      {state.sites.length > 0 ? (
-        <Column fillWidth border radius="l" paddingX="16" paddingY="4">
-          {state.sites.map((site, index) => (
-            <Column
-              key={site.site_id}
-              fillWidth
-              gap="4"
-              paddingY="12"
-              borderTop={index > 0}
-            >
-              <Row gap="8" vertical="center" wrap>
-                <Text textVariant="body-strong-m">{site.name}</Text>
-                <Tag size="s" label={site.registrable_domain} tone="brand" />
-                <Tag size="s" label={`JS ${site.js_mode}`} />
-              </Row>
-              <Text textVariant="body-default-s" onBackground="neutral-weak">
-                {site.root_url}
-              </Text>
-              <Text textVariant="label-default-xs" onBackground="neutral-weak">
-                {site.site_id}
-              </Text>
-            </Column>
-          ))}
-        </Column>
-      ) : null}
-    </ViewShell>
-  );
-}
-
-function SiteDetailPlaceholder({ siteId, state }: { siteId: string; state: AppStoreState }) {
-  const site = state.sites.find((candidate) => candidate.site_id === siteId);
-  return (
-    <ViewShell title="Site" description="Saved site configuration.">
-      <Column fillWidth border radius="l" padding="16" gap="8">
-        <Text textVariant="body-strong-m">{site ? site.name : "Site not loaded"}</Text>
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          Site ID: {siteId}
-        </Text>
-      </Column>
     </ViewShell>
   );
 }
@@ -242,25 +155,24 @@ function PatternsPlaceholder({ state }: { state: AppStoreState }) {
   );
 }
 
-function RouteView({ route, state }: { route: Route; state: AppStoreState }) {
+function RouteView({
+  route,
+  state,
+  navigate,
+}: {
+  route: Route;
+  state: AppStoreState;
+  navigate: (route: Route) => void;
+}) {
   switch (route.view) {
     case "dashboard":
       return <DashboardView state={state} />;
     case "sites":
-      return <SitesView state={state} />;
+      return <SiteList navigate={navigate} />;
     case "site-new":
-      return (
-        <ViewShell
-          title="New site"
-          description="Configure a site URL, crawl limits, rendering, outputs, and session options."
-        >
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            Site editor placeholder.
-          </Text>
-        </ViewShell>
-      );
+      return <SiteEditor key="new" siteId={null} navigate={navigate} />;
     case "site":
-      return <SiteDetailPlaceholder siteId={route.siteId} state={state} />;
+      return <SiteEditor key={route.siteId} siteId={route.siteId} navigate={navigate} />;
     case "batch":
       return (
         <ViewShell title="Batch" description="Member runs and live batch progress.">
@@ -270,6 +182,9 @@ function RouteView({ route, state }: { route: Route; state: AppStoreState }) {
         </ViewShell>
       );
     case "run":
+      if (route.tab === "overview") {
+        return <RunOverview key={route.runId} runId={route.runId} navigate={navigate} />;
+      }
       return (
         <ViewShell title="Run details" description="Run progress, links, findings, files, and logs.">
           <Column fillWidth border radius="l" padding="16" gap="8">
@@ -401,7 +316,7 @@ export function AppShell() {
           </Row>
           <Line />
           <Column maxWidth="xl" paddingX="24" paddingY="24" gap="24" fitHeight>
-            <RouteView route={route} state={state} />
+            <RouteView route={route} state={state} navigate={navigate} />
           </Column>
         </Column>
       </Row>

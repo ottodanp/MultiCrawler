@@ -163,13 +163,13 @@ export const fixtureSiteInput = {
 } satisfies SiteInput;
 
 export const fixtureRunProgress = {
-  queued: 2,
-  in_flight: 1,
-  done: 14,
+  queued: 0,
+  in_flight: 0,
+  done: 19,
   failed: 1,
   skipped: 2,
   excluded: 1,
-  pages_per_second: 3.5,
+  pages_per_second: null,
   active_hosts: 2,
 } satisfies RunProgress;
 
@@ -189,12 +189,12 @@ export const fixtureRunSummary = {
   registrable_domain: fixtureSiteDocs.registrable_domain,
   output_dir:
     "C:\\Users\\demo\\Documents\\MultiCrawler\\example-test_20260115-120000_0193f0c0",
-  state: "running",
+  state: "completed",
   pause_reason: null,
   error_summary: null,
   created_at: FIXTURE_CREATED_AT,
   started_at: "2026-01-15T12:00:01.000Z",
-  finished_at: null,
+  finished_at: "2026-01-15T12:03:00.000Z",
   progress: fixtureRunProgress,
   pending_verification: null,
 } satisfies RunSummary;
@@ -234,9 +234,9 @@ export const fixtureBatchSummary = {
   created_at: FIXTURE_CREATED_AT,
   global_concurrency: fixtureAppSettings.global_concurrency,
   total_runs: 1,
-  active_runs: 1,
+  active_runs: 0,
   queued_runs: 0,
-  completed_runs: 0,
+  completed_runs: 1,
   failed_runs: 0,
   runs: [fixtureRunSummary],
 } satisfies BatchSummary;
@@ -334,9 +334,38 @@ export const fixtureLogEntry = {
   message: "Run queued",
 } satisfies LogEntry;
 
+export const fixtureLogEntries = [
+  fixtureLogEntry,
+  {
+    seq: 2,
+    at: "2026-01-15T12:00:02.000Z",
+    level: "info",
+    message: "Run started",
+  },
+  {
+    seq: 3,
+    at: "2026-01-15T12:00:05.000Z",
+    level: "info",
+    message: "Fetched https://docs.example.test/",
+  },
+  {
+    seq: 4,
+    at: "2026-01-15T12:00:08.000Z",
+    level: "debug",
+    message: "Scanned page content",
+  },
+  {
+    seq: 5,
+    at: "2026-01-15T12:00:10.000Z",
+    level: "warn",
+    message: "Skipped /private/ by exclude pattern",
+  },
+] satisfies LogEntry[];
+
+// Newest page returned by list_run_logs without a cursor (oldest-to-newest within the page).
 export const fixtureLogPage = {
-  items: [fixtureLogEntry],
-  next_cursor: null,
+  items: [fixtureLogEntries[2], fixtureLogEntries[3], fixtureLogEntries[4]],
+  next_cursor: "logs:2",
 } satisfies LogPage;
 
 export const fixtureSessionStatus = {
@@ -408,14 +437,14 @@ export const fixtureRunProgressEvent = {
   run_id: fixtureRunSummary.run_id,
   seq: 2,
   state: "running",
-  queued: fixtureRunProgress.queued,
-  in_flight: fixtureRunProgress.in_flight,
-  done: fixtureRunProgress.done,
-  failed: fixtureRunProgress.failed,
-  skipped: fixtureRunProgress.skipped,
-  excluded: fixtureRunProgress.excluded,
-  pages_per_second: fixtureRunProgress.pages_per_second,
-  active_hosts: fixtureRunProgress.active_hosts,
+  queued: 2,
+  in_flight: 1,
+  done: 14,
+  failed: 1,
+  skipped: 2,
+  excluded: 1,
+  pages_per_second: 3.5,
+  active_hosts: 2,
 } satisfies RunProgressEvent;
 
 export const fixtureRunLogEvent = {
