@@ -182,51 +182,46 @@ async fn frozen_api_signature_check(
 }
 
 #[tokio::test]
-async fn start_and_resume_validate_then_return_typed_not_implemented() {
+async fn start_validates_and_requires_run_dir_while_resume_remains_a_stub() {
     let (events_tx, _events_rx) = mpsc::channel(4);
     let gate = RequestGate::new(2);
     let spec = valid_spec();
 
     let error = CrawlRun::start(
-        Path::new("run-dir"),
+        Path::new("missing-run-dir"),
         spec.clone(),
         RunSecrets::default(),
         Arc::clone(&gate),
         events_tx.clone(),
     )
     .await
-    .expect_err("U1 stub returns typed error");
-    assert!(matches!(
-        error,
-        CrawlError::NotImplemented {
-            method: "CrawlRun::start"
-        }
-    ));
-    assert_eq!(error.code(), "not_implemented");
+    .expect_err("missing run directory is rejected");
+    assert!(matches!(error, CrawlError::NotFound { .. }));
+    assert_eq!(error.code(), "not_found");
 
     let mut invalid = spec.clone();
     invalid.per_site_concurrency = 0;
     let error = CrawlRun::start(
-        Path::new("run-dir"),
+        Path::new("missing-run-dir"),
         invalid,
         RunSecrets::default(),
         Arc::clone(&gate),
         events_tx.clone(),
     )
     .await
-    .expect_err("invalid spec rejected by start");
+    .expect_err("invalid spec rejected before touching run directory");
     assert!(matches!(error, CrawlError::InvalidConfig { .. }));
     assert_eq!(error.field(), Some("per_site_concurrency"));
 
     let error = CrawlRun::resume(
-        Path::new("run-dir"),
+        Path::new("missing-run-dir"),
         spec,
         RunSecrets::default(),
         gate,
         events_tx,
     )
     .await
-    .expect_err("U1 stub returns typed error");
+    .expect_err("resume arrives in a later stage");
     assert!(matches!(
         error,
         CrawlError::NotImplemented {
@@ -236,15 +231,10 @@ async fn start_and_resume_validate_then_return_typed_not_implemented() {
 }
 
 #[test]
-fn run_reader_open_is_a_typed_stub_without_touching_disk() {
-    let error = RunReader::open(Path::new("missing-run-dir")).expect_err("U1 stub");
-    assert!(matches!(
-        error,
-        CrawlError::NotImplemented {
-            method: "RunReader::open"
-        }
-    ));
-    assert_eq!(error.code(), "not_implemented");
+fn run_reader_open_rejects_missing_run_directories_with_not_found() {
+    let error = RunReader::open(Path::new("missing-run-dir")).expect_err("missing directory");
+    assert!(matches!(error, CrawlError::NotFound { .. }));
+    assert_eq!(error.code(), "not_found");
     assert_eq!(error.field(), None);
 }
 

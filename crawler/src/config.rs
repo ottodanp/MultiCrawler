@@ -144,6 +144,17 @@ impl PatternSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlRunSpec {
+    /// Client-generated UUIDv7 run identifier, when provided by the caller.
+    ///
+    /// The engine falls back to a generated UUIDv7 when this is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<crate::RunId>,
+    /// Client-generated UUIDv7 site identifier, carried into the manifest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<String>,
+    /// Client-generated UUIDv7 batch identifier, carried into the manifest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// Start URL, `http` or `https` only.
     pub root_url: String,
     /// Maximum in-flight HTTP requests for this run, 1-32.
@@ -175,6 +186,9 @@ pub struct CrawlRunSpec {
 impl Default for CrawlRunSpec {
     fn default() -> Self {
         Self {
+            run_id: None,
+            site_id: None,
+            batch_id: None,
             root_url: String::new(),
             per_site_concurrency: 4,
             request_delay_ms: 0,

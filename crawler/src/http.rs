@@ -1,0 +1,668 @@
+//! KTD4 HTTP client: manual redirects, retries, timeouts, header ceilings,
+//! decompression, cookie jar, challenge signals, and a streamed body cap.
+
+use std::time::Duration;
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use reqwest::header::HeaderMap;
+use url::Url;
+
+use crate::config::{CrawlRunSpec, RunSecrets};
+use crate::cookies::build_cookie_jar;
+use crate::error::CrawlError;
+use crate::events::VerificationReason;
+use crate::url_scope::normalize_root_url;
+
+/// Fixed maximum decoded response body size (10 MiB).
+pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum redirect hops followed for one page.
+pub const MAX_REDIRECT_HOPS: usize = 10;
+/// Maximum attempts for retryable failures.
+pub const MAX_ATTEMPTS: u32 = 3;
+/// Maximum honored `Retry-After` delay.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Raised HTTP/1 header count limit.
+pub const HTTP1_MAX_HEADERS: usize = 1024;
+/// Default connect timeout.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default response headers timeout.
+pub const DEFAULT_RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default idle timeout between body chunks.
+pub const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total timeout for one HTTP attempt.
+pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+const CHALLENGE_PREFIX_LIMIT: usize = 64 * 1024;
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Per-attempt timeout configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    /// TCP/TLS connect timeout.
+    pub connect: Duration,
+    /// Time allowed until response headers arrive.
+    pub response_headers: Duration,
+    /// Idle time allowed between body chunks.
+    pub body_idle: Duration,
+    /// Total time allowed for one HTTP attempt.
+    pub total: Duration,
+}
+
+impl Default for HttpTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: DEFAULT_CONNECT_TIMEOUT,
+            response_headers: DEFAULT_RESPONSE_HEADERS_TIMEOUT,
+            body_idle: DEFAULT_BODY_IDLE_TIMEOUT,
+            total: DEFAULT_TOTAL_TIMEOUT,
+        }
+    }
+}
+
+/// Kind of timeout that ended an HTTP attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutKind {
+    /// Connect phase timed out.
+    Connect,
+    /// Response headers timed out.
+    ResponseHeaders,
+    /// Body idle timeout elapsed between chunks.
+    BodyIdle,
+    /// Total request timeout elapsed.
+    Total,
+}
+
+impl TimeoutKind {
+    /// Short label for logs and errors.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect timeout",
+            Self::ResponseHeaders => "response headers timeout",
+            Self::BodyIdle => "body idle timeout",
+            Self::Total => "total request timeout",
+        }
+    }
+}
+
+/// Classification of a retryable attempt failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryKind {
+    /// Retryable HTTP status (408, 429, or 5xx).
+    HttpStatus,
+    /// Request timed out.
+    Timeout(TimeoutKind),
+    /// Network or transport error.
+    Network,
+    /// Response body was truncated.
+    TruncatedBody,
+}
+
+impl RetryKind {
+    /// Short label for logs and errors.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::HttpStatus => "retryable HTTP status".to_owned(),
+            Self::Timeout(kind) => kind.as_str().to_owned(),
+            Self::Network => "network error".to_owned(),
+            Self::TruncatedBody => "truncated body".to_owned(),
+        }
+    }
+}
+
+/// Retryable attempt failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryableFailure {
+    /// Failure classification.
+    pub kind: RetryKind,
+    /// HTTP status when a response was received.
+    pub status: Option<u16>,
+    /// Honored `Retry-After` delay when supplied and valid.
+    pub retry_after: Option<Duration>,
+    /// Secret-free error message.
+    pub message: String,
+}
+
+impl RetryableFailure {
+    /// Human-readable summary for logs and persisted errors.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self.status {
+            Some(status) => format!("{} (HTTP {status})", self.kind.label()),
+            None => self.kind.label(),
+        }
+    }
+}
+
+/// Non-retryable attempt failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchFailureKind {
+    /// Decoded response body exceeded the 10 MiB cap.
+    BodyTooLarge,
+    /// Redirect Location could not be resolved.
+    InvalidRedirect,
+}
+
+/// Non-retryable attempt failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchFailure {
+    /// Failure classification.
+    pub kind: FetchFailureKind,
+    /// Secret-free error message.
+    pub message: String,
+}
+
+/// Typed challenge signal for the session/verification flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeSignal {
+    /// HTTP status that triggered detection.
+    pub status: u16,
+    /// Challenge or login reason.
+    pub reason: VerificationReason,
+    /// Non-secret evidence description.
+    pub evidence: String,
+}
+
+/// Final HTTP response captured for one hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchResponse {
+    /// Final status code.
+    pub status: u16,
+    /// Final URL for this response.
+    pub url: Url,
+    /// Response content type header.
+    pub content_type: Option<String>,
+    /// Decoded response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl FetchResponse {
+    /// Decoded body size in bytes.
+    #[must_use]
+    pub fn body_size(&self) -> u64 {
+        self.body.len() as u64
+    }
+}
+
+/// Typed outcome of one HTTP request attempt (one redirect hop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// Final non-redirect HTTP response.
+    Response(FetchResponse),
+    /// Redirect response with a resolved target URL.
+    Redirect {
+        /// Redirect status code.
+        status: u16,
+        /// Resolved redirect target.
+        target: Url,
+    },
+    /// Retryable failure (status, timeout, network, truncated body).
+    Retryable(RetryableFailure),
+    /// Challenge or login signal for the later session/verification flow.
+    Challenge(ChallengeSignal),
+    /// Non-retryable failure.
+    Failure(FetchFailure),
+}
+
+/// Per-run HTTP session with an isolated cookie jar.
+pub struct HttpSession {
+    client: reqwest::Client,
+    timeouts: HttpTimeouts,
+    max_body_bytes: usize,
+}
+
+impl HttpSession {
+    /// Build a session with the contract default timeouts and body cap.
+    pub fn new(spec: &CrawlRunSpec, secrets: &RunSecrets) -> Result<Self, CrawlError> {
+        let start_url = normalize_root_url(&spec.root_url)?;
+        Self::build(
+            &start_url,
+            secrets,
+            HttpTimeouts::default(),
+            MAX_BODY_BYTES,
+            HTTP1_MAX_HEADERS,
+        )
+    }
+
+    /// Build a session with custom timeouts (used by timeout tests).
+    pub fn with_timeouts(
+        spec: &CrawlRunSpec,
+        secrets: &RunSecrets,
+        timeouts: HttpTimeouts,
+    ) -> Result<Self, CrawlError> {
+        let start_url = normalize_root_url(&spec.root_url)?;
+        Self::build(
+            &start_url,
+            secrets,
+            timeouts,
+            MAX_BODY_BYTES,
+            HTTP1_MAX_HEADERS,
+        )
+    }
+
+    fn build(
+        start_url: &Url,
+        secrets: &RunSecrets,
+        timeouts: HttpTimeouts,
+        max_body_bytes: usize,
+        http1_max_headers: usize,
+    ) -> Result<Self, CrawlError> {
+        let cookie_jar = build_cookie_jar(start_url, secrets);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .cookie_provider(cookie_jar)
+            .user_agent(USER_AGENT)
+            .http1_max_headers(http1_max_headers)
+            .connect_timeout(timeouts.connect)
+            .build()
+            .map_err(|error| CrawlError::Storage {
+                path: None,
+                message: format!("failed to build HTTP client: {error}"),
+            })?;
+        Ok(Self {
+            client,
+            timeouts,
+            max_body_bytes,
+        })
+    }
+
+    /// Execute one HTTP request attempt without following redirects.
+    pub async fn fetch_once(&self, url: &Url) -> AttemptOutcome {
+        match tokio::time::timeout(self.timeouts.total, self.fetch_once_inner(url)).await {
+            Ok(outcome) => outcome,
+            Err(_) => retry_timeout(TimeoutKind::Total, None, self.timeouts.total),
+        }
+    }
+
+    async fn fetch_once_inner(&self, url: &Url) -> AttemptOutcome {
+        let request = self.client.get(url.clone());
+        let response =
+            match tokio::time::timeout(self.timeouts.response_headers, request.send()).await {
+                Err(_) => {
+                    return retry_timeout(
+                        TimeoutKind::ResponseHeaders,
+                        None,
+                        self.timeouts.response_headers,
+                    );
+                }
+                Ok(Err(error)) => return classify_send_error(error),
+                Ok(Ok(response)) => response,
+            };
+
+        let status = response.status().as_u16();
+        let final_url = response.url().clone();
+        let headers = response.headers().clone();
+        let content_type = header_string(&headers, "content-type");
+        let retry_after = header_string(&headers, "retry-after")
+            .as_deref()
+            .and_then(parse_retry_after);
+
+        if status == 401 {
+            return AttemptOutcome::Challenge(ChallengeSignal {
+                status,
+                reason: VerificationReason::Login,
+                evidence: "status 401".to_owned(),
+            });
+        }
+
+        if is_redirect_status(status)
+            && let Some(location) = header_string(&headers, "location")
+        {
+            return match final_url.join(&location) {
+                Ok(target) => AttemptOutcome::Redirect { status, target },
+                Err(_) => AttemptOutcome::Failure(FetchFailure {
+                    kind: FetchFailureKind::InvalidRedirect,
+                    message: format!("invalid redirect location from {final_url}"),
+                }),
+            };
+        }
+
+        if matches!(status, 403 | 429 | 503) {
+            if let Some(evidence) = challenge_header_evidence(&headers) {
+                return AttemptOutcome::Challenge(ChallengeSignal {
+                    status,
+                    reason: VerificationReason::Challenge,
+                    evidence,
+                });
+            }
+            if status == 403 {
+                return match self.read_body(response, status).await {
+                    BodyRead::Complete(body) => {
+                        if let Some(marker) = challenge_body_evidence(&body) {
+                            AttemptOutcome::Challenge(ChallengeSignal {
+                                status,
+                                reason: VerificationReason::Challenge,
+                                evidence: format!("body marker: {marker}"),
+                            })
+                        } else {
+                            AttemptOutcome::Response(FetchResponse {
+                                status,
+                                url: final_url,
+                                content_type,
+                                body,
+                            })
+                        }
+                    }
+                    BodyRead::Outcome(outcome) => outcome,
+                };
+            }
+            return match self.read_prefix(response).await {
+                PrefixRead::Prefix(bytes) => {
+                    if let Some(marker) = challenge_body_evidence(&bytes) {
+                        AttemptOutcome::Challenge(ChallengeSignal {
+                            status,
+                            reason: VerificationReason::Challenge,
+                            evidence: format!("body marker: {marker}"),
+                        })
+                    } else {
+                        AttemptOutcome::Retryable(RetryableFailure {
+                            kind: RetryKind::HttpStatus,
+                            status: Some(status),
+                            retry_after,
+                            message: format!("HTTP {status}"),
+                        })
+                    }
+                }
+                PrefixRead::Outcome(outcome) => outcome,
+            };
+        }
+
+        if is_retryable_status(status) {
+            return AttemptOutcome::Retryable(RetryableFailure {
+                kind: RetryKind::HttpStatus,
+                status: Some(status),
+                retry_after,
+                message: format!("HTTP {status}"),
+            });
+        }
+
+        match self.read_body(response, status).await {
+            BodyRead::Complete(body) => AttemptOutcome::Response(FetchResponse {
+                status,
+                url: final_url,
+                content_type,
+                body,
+            }),
+            BodyRead::Outcome(outcome) => outcome,
+        }
+    }
+
+    async fn read_body(&self, mut response: reqwest::Response, status: u16) -> BodyRead {
+        if let Some(length) = response.content_length()
+            && length > self.max_body_bytes as u64
+        {
+            return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
+                kind: FetchFailureKind::BodyTooLarge,
+                message: format!("response body exceeds {} bytes", self.max_body_bytes),
+            }));
+        }
+        let mut body = Vec::new();
+        loop {
+            match tokio::time::timeout(self.timeouts.body_idle, response.chunk()).await {
+                Err(_) => {
+                    return BodyRead::Outcome(retry_timeout(
+                        TimeoutKind::BodyIdle,
+                        Some(status),
+                        self.timeouts.body_idle,
+                    ));
+                }
+                Ok(Err(error)) => {
+                    return BodyRead::Outcome(classify_body_error(error, Some(status)));
+                }
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(chunk))) => {
+                    if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
+                        return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
+                            kind: FetchFailureKind::BodyTooLarge,
+                            message: format!("response body exceeds {} bytes", self.max_body_bytes),
+                        }));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
+        }
+        BodyRead::Complete(body)
+    }
+
+    async fn read_prefix(&self, mut response: reqwest::Response) -> PrefixRead {
+        let mut prefix = Vec::new();
+        while prefix.len() < CHALLENGE_PREFIX_LIMIT {
+            match tokio::time::timeout(self.timeouts.body_idle, response.chunk()).await {
+                Err(_) => {
+                    return PrefixRead::Outcome(retry_timeout(
+                        TimeoutKind::BodyIdle,
+                        Some(response.status().as_u16()),
+                        self.timeouts.body_idle,
+                    ));
+                }
+                Ok(Err(error)) => {
+                    return PrefixRead::Outcome(classify_body_error(
+                        error,
+                        Some(response.status().as_u16()),
+                    ));
+                }
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(chunk))) => {
+                    let remaining = CHALLENGE_PREFIX_LIMIT - prefix.len();
+                    let take = chunk.len().min(remaining);
+                    prefix.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        PrefixRead::Prefix(prefix)
+    }
+}
+
+enum BodyRead {
+    Complete(Vec<u8>),
+    Outcome(AttemptOutcome),
+}
+
+enum PrefixRead {
+    Prefix(Vec<u8>),
+    Outcome(AttemptOutcome),
+}
+
+/// Whether a status is a redirect status with standard Location semantics.
+#[must_use]
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Whether a status is retryable according to KTD4.
+#[must_use]
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..=599).contains(&status)
+}
+
+/// Parse a `Retry-After` header value (seconds or HTTP-date), capped at 60 seconds.
+#[must_use]
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let parsed = if let Ok(seconds) = value.parse::<u64>() {
+        Duration::from_secs(seconds)
+    } else {
+        let target: Option<DateTime<Utc>> = DateTime::parse_from_rfc2822(value)
+            .ok()
+            .map(|date| date.with_timezone(&Utc))
+            .or_else(|| {
+                NaiveDateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S GMT")
+                    .ok()
+                    .map(|naive| naive.and_utc())
+            });
+        let target = target?;
+        let now = Utc::now();
+        if target <= now {
+            Duration::ZERO
+        } else {
+            (target - now).to_std().unwrap_or(Duration::ZERO)
+        }
+    };
+    Some(parsed.min(MAX_RETRY_AFTER))
+}
+
+/// Jittered exponential backoff used when no `Retry-After` is supplied.
+#[must_use]
+pub fn jittered_backoff(attempt: u32, seed: u64) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(4);
+    let base_ms = 100_u64.saturating_mul(1_u64 << exponent);
+    let jitter_span = (base_ms / 2).max(1);
+    let jitter = seed % jitter_span;
+    Duration::from_millis(base_ms + jitter)
+}
+
+fn retry_timeout(kind: TimeoutKind, status: Option<u16>, timeout: Duration) -> AttemptOutcome {
+    AttemptOutcome::Retryable(RetryableFailure {
+        kind: RetryKind::Timeout(kind),
+        status,
+        retry_after: None,
+        message: format!("{} after {} ms", kind.as_str(), timeout.as_millis()),
+    })
+}
+
+fn classify_send_error(error: reqwest::Error) -> AttemptOutcome {
+    let chain = error_chain_text(&error).to_ascii_lowercase();
+    let kind = if error.is_timeout() {
+        if error.is_connect() {
+            RetryKind::Timeout(TimeoutKind::Connect)
+        } else {
+            RetryKind::Timeout(TimeoutKind::ResponseHeaders)
+        }
+    } else if looks_truncated(&error, &chain) {
+        RetryKind::TruncatedBody
+    } else {
+        RetryKind::Network
+    };
+    AttemptOutcome::Retryable(RetryableFailure {
+        kind,
+        status: None,
+        retry_after: None,
+        message: error.to_string(),
+    })
+}
+
+fn classify_body_error(error: reqwest::Error, status: Option<u16>) -> AttemptOutcome {
+    let message = error.to_string();
+    let chain = error_chain_text(&error).to_ascii_lowercase();
+    let kind = if error.is_timeout() {
+        RetryKind::Timeout(TimeoutKind::BodyIdle)
+    } else if looks_truncated(&error, &chain) {
+        RetryKind::TruncatedBody
+    } else {
+        RetryKind::Network
+    };
+    AttemptOutcome::Retryable(RetryableFailure {
+        kind,
+        status,
+        retry_after: None,
+        message,
+    })
+}
+
+fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(current) = source {
+        text.push(' ');
+        text.push_str(&current.to_string());
+        source = current.source();
+    }
+    text
+}
+
+fn looks_truncated(error: &reqwest::Error, chain_lower: &str) -> bool {
+    error.is_body()
+        || chain_lower.contains("end of file")
+        || chain_lower.contains("unexpected eof")
+        || chain_lower.contains("incomplete")
+        || chain_lower.contains("early eof")
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn challenge_header_evidence(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers.get("cf-mitigated") {
+        let text = value.to_str().unwrap_or_default().to_ascii_lowercase();
+        if text.contains("challenge") {
+            return Some("challenge header: cf-mitigated".to_owned());
+        }
+    }
+    for name in ["cf-challenge", "x-challenge"] {
+        if headers.contains_key(name) {
+            return Some(format!("challenge header: {name}"));
+        }
+    }
+    None
+}
+
+fn challenge_body_evidence(body: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "just a moment",
+        "checking your browser",
+        "cf-chl",
+        "challenge-platform",
+        "captcha",
+        "verify you are human",
+        "__cf_chl",
+        "attention required! | cloudflare",
+    ];
+    MARKERS.iter().copied().find(|marker| text.contains(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_seconds_are_capped_at_sixty() {
+        assert_eq!(parse_retry_after("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after("120"), Some(Duration::from_secs(60)));
+        assert_eq!(parse_retry_after("not a delay"), None);
+        assert_eq!(parse_retry_after(""), None);
+    }
+
+    #[test]
+    fn jittered_backoff_is_bounded_and_deterministic() {
+        for attempt in 1..=3 {
+            let first = jittered_backoff(attempt, 7);
+            let second = jittered_backoff(attempt, 7);
+            assert_eq!(first, second);
+            let base = 100_u64 << (attempt - 1);
+            assert!(first >= Duration::from_millis(base));
+            assert!(first <= Duration::from_millis(base + base / 2));
+        }
+    }
+
+    #[test]
+    fn body_challenge_markers_are_detected() {
+        assert_eq!(
+            challenge_body_evidence(b"<title>Just a moment...</title>"),
+            Some("just a moment")
+        );
+        assert_eq!(challenge_body_evidence(b"<html>normal</html>"), None);
+    }
+
+    #[test]
+    fn retryable_status_classifier_matches_contract() {
+        assert!(is_retryable_status(408));
+        assert!(is_retryable_status(429));
+        assert!(is_retryable_status(500));
+        assert!(is_retryable_status(503));
+        assert!(!is_retryable_status(404));
+        assert!(!is_retryable_status(200));
+    }
+}

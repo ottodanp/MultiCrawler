@@ -29,6 +29,27 @@ pub enum Scope {
     HostExact,
 }
 
+impl Scope {
+    /// Snake-case scope name matching the contract wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RegistrableDomain => "registrable_domain",
+            Self::HostExact => "host_exact",
+        }
+    }
+
+    /// Parse a snake-case scope name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "registrable_domain" => Some(Self::RegistrableDomain),
+            "host_exact" => Some(Self::HostExact),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved scope for a validated root URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeInfo {

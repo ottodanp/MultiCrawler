@@ -7,10 +7,17 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+mod clock;
 pub mod config;
+mod cookies;
 pub mod error;
 pub mod events;
 pub mod gate;
+pub mod http;
+pub mod outputs;
+mod run;
+pub mod run_dir;
+pub mod store;
 pub mod url_scope;
 
 /// Client-generated UUIDv7 run identifier string.

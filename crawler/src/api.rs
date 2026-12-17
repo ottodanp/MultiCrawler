@@ -3,17 +3,19 @@
 //! Entry points whose behavior arrives in later stages validate their inputs
 //! and return a typed [`CrawlError::NotImplemented`] until wired.
 
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::Timestamp;
 use crate::config::{CrawlRunSpec, PatternKind, RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{LogPage, RunEvent, RunSnapshot};
 use crate::gate::RequestGate;
+use crate::store::{Store, open_read_connection, queries};
 
 /// One subdomain row for a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,27 @@ pub enum LinkKind {
     Redirect,
 }
 
+impl LinkKind {
+    /// Snake-case kind name matching the contract wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Redirect => "redirect",
+        }
+    }
+
+    /// Parse a snake-case link kind.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "link" => Some(Self::Link),
+            "redirect" => Some(Self::Redirect),
+            _ => None,
+        }
+    }
+}
+
 /// Why an edge belongs to the excluded output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +82,29 @@ pub enum ExclusionReason {
     TargetHostExcluded,
     /// Both the source and target hosts are excluded.
     BothHostsExcluded,
+}
+
+impl ExclusionReason {
+    /// Snake-case reason name matching the contract wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceHostExcluded => "source_host_excluded",
+            Self::TargetHostExcluded => "target_host_excluded",
+            Self::BothHostsExcluded => "both_hosts_excluded",
+        }
+    }
+
+    /// Parse a snake-case exclusion reason.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "source_host_excluded" => Some(Self::SourceHostExcluded),
+            "target_host_excluded" => Some(Self::TargetHostExcluded),
+            "both_hosts_excluded" => Some(Self::BothHostsExcluded),
+            _ => None,
+        }
+    }
 }
 
 /// Link output classification queried for a run.
@@ -258,9 +304,7 @@ impl CrawlRun {
         gate: Arc<RequestGate>,
         events: mpsc::Sender<RunEvent>,
     ) -> Result<CrawlHandle, CrawlError> {
-        spec.validate()?;
-        let _ = (run_dir, secrets, gate, events);
-        Err(stub("CrawlRun::start"))
+        crate::run::start_run(run_dir, spec, secrets, gate, events).await
     }
 
     /// Resume a paused or interrupted run from durable state.
@@ -277,10 +321,26 @@ impl CrawlRun {
     }
 }
 
+pub(crate) struct HandleInner {
+    pub(crate) store: Store,
+    pub(crate) run_id: crate::RunId,
+    pub(crate) output_dir: PathBuf,
+    pub(crate) completion: watch::Sender<Option<Result<(), CrawlError>>>,
+}
+
 /// Clonable control and live-query handle for an active run.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CrawlHandle {
-    _private: (),
+    pub(crate) inner: Arc<HandleInner>,
+}
+
+impl fmt::Debug for CrawlHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrawlHandle")
+            .field("run_id", &self.inner.run_id)
+            .field("output_dir", &self.inner.output_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CrawlHandle {
@@ -317,17 +377,33 @@ impl CrawlHandle {
 
     /// Return the current run snapshot.
     pub async fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
-        Err(stub("CrawlHandle::snapshot"))
+        self.inner.store.snapshot()
     }
 
     /// Wait for the run to reach a terminal state and return its snapshot.
     pub async fn wait(&self) -> Result<RunSnapshot, CrawlError> {
-        Err(stub("CrawlHandle::wait"))
+        let mut receiver = self.inner.completion.subscribe();
+        let result = receiver
+            .wait_for(|value| value.is_some())
+            .await
+            .map_err(|_| CrawlError::Storage {
+                path: Some(self.inner.store.db_path().to_path_buf()),
+                message: "run supervisor ended without a result".to_owned(),
+            })?
+            .clone()
+            .unwrap_or_else(|| {
+                Err(CrawlError::Storage {
+                    path: Some(self.inner.store.db_path().to_path_buf()),
+                    message: "run supervisor ended without a result".to_owned(),
+                })
+            });
+        result?;
+        self.snapshot().await
     }
 
     /// Return the run's configuration snapshot.
     pub async fn config(&self) -> Result<RunConfigSnapshot, CrawlError> {
-        Err(stub("CrawlHandle::config"))
+        self.inner.store.config()
     }
 
     /// Return active and excluded subdomain records.
@@ -355,32 +431,41 @@ impl CrawlHandle {
 
     /// Query persisted run logs oldest-to-newest within a cursor page.
     pub async fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage, CrawlError> {
-        let _ = (cursor, limit);
-        Err(stub("CrawlHandle::logs"))
+        self.inner.store.list_logs(cursor, limit)
     }
 }
 
 /// Read-only access to a run directory's `run.db` without an active supervisor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RunReader {
-    _private: (),
+    db_path: PathBuf,
 }
 
 impl RunReader {
     /// Open a run directory for read-only queries.
     pub fn open(run_dir: &Path) -> Result<Self, CrawlError> {
-        let _ = run_dir;
-        Err(stub("RunReader::open"))
+        crate::run_dir::validate_run_dir(run_dir)?;
+        let db_path = crate::run_dir::database_path(run_dir);
+        if !db_path.is_file() {
+            return Err(CrawlError::NotFound {
+                message: format!("run database does not exist: {}", db_path.display()),
+            });
+        }
+        let connection = open_read_connection(&db_path)?;
+        queries::load_run(&connection)?;
+        Ok(Self { db_path })
     }
 
     /// Return the persisted run snapshot.
     pub fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
-        Err(stub("RunReader::snapshot"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::load_run_snapshot(&connection)
     }
 
     /// Return the persisted configuration snapshot.
     pub fn config(&self) -> Result<RunConfigSnapshot, CrawlError> {
-        Err(stub("RunReader::config"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::load_run(&connection).map(|run| run.config)
     }
 
     /// Return persisted active and excluded subdomain records.
@@ -408,8 +493,8 @@ impl RunReader {
 
     /// Query persisted run logs oldest-to-newest within a cursor page.
     pub fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage, CrawlError> {
-        let _ = (cursor, limit);
-        Err(stub("RunReader::logs"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::list_logs(&connection, cursor, limit)
     }
 }
 
