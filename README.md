@@ -97,6 +97,20 @@ npm.cmd --prefix client run tauri -- build --debug --no-bundle
 
 The Tauri client embeds `frontend/out` at compile time, so build the frontend export before running client `cargo test`/`cargo clippy`/Tauri builds; the debug binary is written to `client/src-tauri/target/debug/multicrawler-client.exe`. Rust fmt and clippy are part of the branch plans' verification contracts.
 
+## Full Usage Smoke Test
+
+The real desktop app can be driven through Windows UI Automation using the stable `mc-*` DOM handles documented in [frontend/README.md](frontend/README.md). The debug build also accepts `MULTICRAWLER_TEST_INSTANCE=1` (debug-only; release builds always enforce single-instance) so an isolated test instance can run alongside your open app.
+
+Build the debug app, then run the end-to-end usage script from the repository root:
+
+```powershell
+npm.cmd --prefix frontend run build
+npm.cmd --prefix client run tauri -- build --debug --no-bundle
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/usage-smoke.ps1
+```
+
+The script starts a loopback fixture site and an isolated app-data tree, then drives the real app through pattern-set creation, settings, site setup, batch crawl, every Run Details tab (links, chart, external links, full-screen chart, findings, files, log), dashboard downloaded total, active runs, history view-chart, past-run chooser switching, verification queue/open-browser trigger URL/skip, pause/resume/cancel, and settings persistence. It never reads or writes your real app data; temporary artifacts are removed on success (`-KeepArtifacts` keeps them for inspection).
+
 ## Core Behavior
 
 - **Scope:** every hostname under the start URL's registrable domain, with a Details tab listing subdomains, URL counts, and an Exclude action per non-root subdomain.
