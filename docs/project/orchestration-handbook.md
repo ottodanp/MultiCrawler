@@ -113,7 +113,7 @@ Run full regression (`crawler` tests, `client` tests, `frontend` typecheck/lint/
 
 ## 9. Current Program Snapshot (verify against repo/worktrees before acting)
 
-**Always-current handoff lives in [current-state.md](current-state.md); read it before this section.** As of 2026-12-17, Stages 0–3 are merged, reviewed, gate-verified, and documented on `main`; no subagents are running. Stage 4 (sessions/concurrency/batches/resume) and Stage 5 (hardening/installer) remain. Earlier quota/recovery notes are historical. Prior snapshot retained for context:
+**Always-current handoff lives in [current-state.md](current-state.md); read it before this section.** As of 2026-12-17, Stages 0–4 are merged, reviewed, gate-verified, and documented on `main`; no subagents are running. Stage 5 (hardening/accessibility/CSP, NSIS offline installer, final docs) remains. Earlier quota/recovery notes are historical. Prior snapshot retained for context:
 
 Earlier (pre-quota) snapshot:
 

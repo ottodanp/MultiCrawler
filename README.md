@@ -6,7 +6,7 @@ Stack: **Rust** crawl engine (`reqwest`, `chromiumoxide`, `rusqlite`), **Tauri 2
 
 ## Status
 
-Stages 0 and 1 are implemented on `main`: the Tauri desktop shell launches, sites can be saved and validated, and a single-page HTTP run completes through the crawler, client, and UI layers with live events, logs, and output files. Stage 2 (recursive crawl, links, robots, subdomains, exclusion) and later stages are in progress according to the plans in `docs/plans/`.
+Stages 0–4 are implemented on `main` and gate-verified: the Tauri desktop shell launches, sites/pattern sets are managed, recursive multi-host crawls run with robots/links/subdomain exclusion, flags/raw saving/mirroring/browser rendering work, and Stage 4 adds batches under an app-wide concurrency gate, DPAPI-protected Cookie import, visible user-driven verification handoff, pause/resume/cancel, history, crash/storage recovery, and shell recovery/verification UI. Clicked-UI automation and a live UI-driven verification smoke remain recorded gaps; Stage 5 (hardening, accessibility/CSP checks, NSIS installer) is next per `docs/plans/`.
 
 Project knowledge: [documentation index](docs/README.md), [current project state — read first](docs/project/current-state.md), [orchestration handbook](docs/project/orchestration-handbook.md), [roadmap and status](docs/project/roadmap.md), [decision log](docs/project/decisions.md), [known issues and risks](docs/project/known-issues.md), [test results by stage](docs/test-results/README.md), and the [AI Software Development Constitution](docs/project/ai-software-development-constitution.md).
 
