@@ -40,6 +40,21 @@ pub async fn get_run_config(
     state.manager.get_run_config(&run_id).await
 }
 
+/// Pause an active run and persist its paused state.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pause_run(state: State<'_, AppState>, run_id: String) -> Result<RunSummary, CmdError> {
+    state.manager.pause_run(&run_id).await
+}
+
+/// Resume a paused or interrupted run from durable state.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn resume_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<RunSummary, CmdError> {
+    state.manager.resume_run(&run_id).await
+}
+
 /// Cancel an active run, finalize partial outputs, and return the run summary.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn cancel_run(

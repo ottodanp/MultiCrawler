@@ -171,6 +171,14 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
         "delete_pattern_set",
         "list_run_matches",
         "list_run_files",
+        "start_batch",
+        "get_batch",
+        "pause_run",
+        "resume_run",
+        "set_cookie_header",
+        "clear_cookie_header",
+        "get_session_status",
+        "list_runs",
     ]
     .into_iter()
     .map(str::to_owned)

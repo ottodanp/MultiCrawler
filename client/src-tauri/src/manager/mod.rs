@@ -1,28 +1,34 @@
 //! Run manager: active crawler handles, shared gate, event pump, and run commands.
 
+pub mod batch;
 pub mod dirs;
+pub mod history;
+pub mod lifecycle;
 pub mod queries;
+pub mod recovery;
 pub mod run_handle;
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use multicrawler_crawler::{
-    CrawlHandle, CrawlRun, CrawlRunSpec, LogPage, RequestGate, RunConfigSnapshot, RunEvent,
-    RunProgress, RunReader, RunSecrets,
+    CrawlHandle, LogPage, RequestGate, RunConfigSnapshot, RunEvent, RunProgress, RunReader,
+    RunState,
 };
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use crate::clock::now_timestamp;
-use crate::db::{AppDb, NewRunRecord};
-use crate::error::{CmdError, validation_from_crawl};
+use crate::db::{AppDb, StoredRun};
+use crate::error::CmdError;
 use crate::events::{AppEvent, EVENT_FLUSH_INTERVAL, EventPump};
+use crate::secrets::{SecretStore, default_local_data_root};
 
-use self::run_handle::{RunSummary, StartRunRequest, StartRunResult};
+pub use batch::{BatchSummary, StartBatchRequest, StartBatchResult};
+pub use history::RunPage;
+pub use run_handle::{RunSummary, StartRunRequest, StartRunResult};
 
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
 const MIN_PER_SITE_CONCURRENCY: u32 = 1;
@@ -51,8 +57,9 @@ impl FolderOpener for SystemFolderOpener {
     }
 }
 
-struct ActiveRun {
-    handle: CrawlHandle,
+pub(super) struct ActiveRun {
+    pub(super) handle: CrawlHandle,
+    pub(super) generation: u64,
 }
 
 #[derive(Default)]
@@ -65,9 +72,13 @@ struct RunManagerInner {
     db: AppDb,
     gate: Arc<RequestGate>,
     opener: Arc<dyn FolderOpener>,
+    secrets: Arc<SecretStore>,
+    retained_output_roots: Mutex<HashSet<PathBuf>>,
+    next_generation: AtomicU64,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
-    subscriber: Mutex<SubscriberSlot>,
+    subscriber: Arc<Mutex<SubscriberSlot>>,
     event_tx: mpsc::Sender<RunEvent>,
+    batch_progress_tx: mpsc::UnboundedSender<Vec<String>>,
     start_lock: tokio::sync::Mutex<()>,
 }
 
@@ -78,26 +89,59 @@ pub struct RunManager {
 
 impl RunManager {
     /// Create a manager with an explicit shared gate and folder opener.
+    ///
+    /// The store uses the default local app data directory. Startup
+    /// reconciliation runs before any command can observe the new manager.
     pub fn new(db: AppDb, gate: Arc<RequestGate>, opener: Arc<dyn FolderOpener>) -> Self {
+        Self::new_with_local_data(db, gate, opener, default_local_data_root())
+    }
+
+    /// Create a manager with an explicit local data root for DPAPI secrets and
+    /// browser profiles. Tests use an isolated temporary root.
+    pub fn new_with_local_data(
+        db: AppDb,
+        gate: Arc<RequestGate>,
+        opener: Arc<dyn FolderOpener>,
+        local_data_root: PathBuf,
+    ) -> Self {
+        if let Err(error) = recovery::reconcile_startup(&db) {
+            eprintln!("failed to reconcile run history on startup: {error}");
+        }
         let (event_tx, event_rx) = mpsc::channel::<RunEvent>(EVENT_CHANNEL_CAPACITY);
+        let (batch_progress_tx, batch_progress_rx) = mpsc::unbounded_channel::<Vec<String>>();
+        let subscriber = Arc::new(Mutex::new(SubscriberSlot::default()));
         let inner = Arc::new(RunManagerInner {
-            db,
+            db: db.clone(),
             gate,
             opener,
+            secrets: Arc::new(SecretStore::new(local_data_root)),
+            retained_output_roots: Mutex::new(HashSet::new()),
+            next_generation: AtomicU64::new(1),
             active: Arc::new(Mutex::new(HashMap::new())),
-            subscriber: Mutex::new(SubscriberSlot::default()),
+            subscriber: Arc::clone(&subscriber),
             event_tx,
+            batch_progress_tx,
             start_lock: tokio::sync::Mutex::new(()),
         });
+        tauri::async_runtime::spawn(batch_progress_worker(batch_progress_rx, db, subscriber));
         tauri::async_runtime::spawn(run_event_pump(event_rx, Arc::downgrade(&inner)));
         Self { inner }
     }
 
     /// Create a manager whose shared gate is initialized from stored app settings.
     pub fn bootstrap(db: AppDb, opener: Arc<dyn FolderOpener>) -> Result<Self, CmdError> {
+        Self::bootstrap_with_local_data(db, opener, default_local_data_root())
+    }
+
+    /// Create a manager with an explicit local data root for secrets/profiles.
+    pub fn bootstrap_with_local_data(
+        db: AppDb,
+        opener: Arc<dyn FolderOpener>,
+        local_data_root: PathBuf,
+    ) -> Result<Self, CmdError> {
         let settings = db.get_app_settings_blocking()?;
         let gate = RequestGate::new(settings.global_concurrency as usize);
-        Ok(Self::new(db, gate, opener))
+        Ok(Self::new_with_local_data(db, gate, opener, local_data_root))
     }
 
     /// Access the app database handle used by this manager.
@@ -112,6 +156,12 @@ impl RunManager {
         Arc::clone(&self.inner.gate)
     }
 
+    /// Access the DPAPI secret store used by this manager.
+    #[must_use]
+    pub fn secrets(&self) -> Arc<SecretStore> {
+        Arc::clone(&self.inner.secrets)
+    }
+
     /// Replace the active event subscriber with the latest WebView channel.
     pub fn subscribe_events(&self, channel: Channel<AppEvent>) {
         let mut slot = self
@@ -123,247 +173,102 @@ impl RunManager {
         slot.channel = Some(channel);
     }
 
-    /// Start one run from a saved site.
-    pub async fn start_run(&self, request: StartRunRequest) -> Result<StartRunResult, CmdError> {
-        let _start_guard = self.inner.start_lock.lock().await;
-
-        let site_id = request.site_id.trim();
-        if site_id.is_empty() {
-            return Err(CmdError::validation("site_id", "site_id is required"));
-        }
-        if let Some(limit) = request.per_site_concurrency
-            && !(MIN_PER_SITE_CONCURRENCY..=MAX_PER_SITE_CONCURRENCY).contains(&limit)
-        {
-            return Err(CmdError::validation(
-                "per_site_concurrency",
-                format!(
-                    "per_site_concurrency must be between {MIN_PER_SITE_CONCURRENCY} and {MAX_PER_SITE_CONCURRENCY}"
-                ),
-            ));
-        }
-        if let Some(limit) = request.global_concurrency
-            && !(MIN_GLOBAL_CONCURRENCY..=MAX_GLOBAL_CONCURRENCY).contains(&limit)
-        {
-            return Err(CmdError::validation(
-                "global_concurrency",
-                format!(
-                    "global_concurrency must be between {MIN_GLOBAL_CONCURRENCY} and {MAX_GLOBAL_CONCURRENCY}"
-                ),
-            ));
-        }
-
-        let settings = self.inner.db.get_app_settings().await?;
-        let effective_output_root =
-            resolve_output_root(&settings.output_root, request.output_root.as_deref())?;
-        let mut resolved = self.inner.db.resolve_run_snapshot(site_id).await?;
-
-        let mut domain_in_use = false;
-        let blocking_run_ids = self
+    pub(super) fn active_handle(&self, run_id: &str) -> Option<CrawlHandle> {
+        let active = self
             .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.get(run_id).map(|run| run.handle.clone())
+    }
+
+    pub(super) fn next_generation(&self) -> u64 {
+        self.inner.next_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn remove_active(&self, run_id: &str) {
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(run_id);
+    }
+
+    pub(super) async fn stored_run_or_not_found(
+        &self,
+        run_id: &str,
+    ) -> Result<StoredRun, CmdError> {
+        let run_id = run_id.trim();
+        self.inner
             .db
-            .non_terminal_run_ids_for_domain(&resolved.site.registrable_domain)
-            .await?;
-        for blocking_id in blocking_run_ids {
-            let handle = {
-                let active = self
-                    .inner
-                    .active
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                active.get(&blocking_id).map(|run| run.handle.clone())
-            };
-            match handle {
-                Some(handle) => {
-                    let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
-                    if !snapshot.state.is_terminal() {
-                        domain_in_use = true;
-                        break;
-                    }
-                }
-                None => {
-                    domain_in_use = true;
-                    break;
-                }
-            }
-        }
-        if domain_in_use {
-            return Err(CmdError {
-                code: "domain_in_use".to_owned(),
-                message: format!(
-                    "A non-terminal run already exists for {}",
-                    resolved.site.registrable_domain
-                ),
-                field: Some("site_id".to_owned()),
-            });
-        }
+            .get_run(run_id)
+            .await?
+            .ok_or_else(|| run_not_found(run_id))
+    }
 
-        let run_id = Uuid::now_v7().to_string();
-        let batch_id = Uuid::now_v7().to_string();
-        resolved.spec.run_id = Some(run_id.clone());
-        resolved.spec.site_id = Some(resolved.site.site_id.clone());
-        resolved.spec.batch_id = Some(batch_id.clone());
-        if let Some(limit) = request.per_site_concurrency {
-            resolved.spec.per_site_concurrency = limit;
-        }
-        resolved.spec.validate().map_err(validation_from_crawl)?;
-        let config = resolved.spec.snapshot().map_err(validation_from_crawl)?;
+    /// Set or replace a saved site's DPAPI-protected imported Cookie header.
+    pub async fn set_cookie_header(
+        &self,
+        site_id: &str,
+        cookie_header: &str,
+    ) -> Result<crate::secrets::SessionStatus, CmdError> {
+        let site = self.saved_site_for_session(site_id).await?;
+        self.inner.secrets.write_cookie_header(&site, cookie_header)
+    }
 
-        let created_at = now_timestamp();
-        let output_dir =
-            dirs::allocate_run_dir(&effective_output_root, &resolved.site.slug, &run_id)?;
-        let output_dir_string = output_dir.to_string_lossy().into_owned();
-        let effective_global = request
-            .global_concurrency
-            .unwrap_or(settings.global_concurrency);
+    /// Clear a saved site's imported Cookie header.
+    pub async fn clear_cookie_header(
+        &self,
+        site_id: &str,
+    ) -> Result<crate::secrets::SessionStatus, CmdError> {
+        let site = self.saved_site_for_session(site_id).await?;
+        self.inner.secrets.clear_cookie_header(&site)
+    }
 
-        let record = NewRunRecord {
-            run_id: run_id.clone(),
-            batch_id: batch_id.clone(),
-            site_id: resolved.site.site_id.clone(),
-            site_name: resolved.site.name.clone(),
-            root_url: config.root_url.clone(),
-            registrable_domain: config.registrable_domain.clone(),
-            output_dir: output_dir_string,
-            config: config.clone(),
-            created_at,
-            batch_global_concurrency: effective_global,
-            update_global_concurrency: request.global_concurrency,
-        };
+    /// Return session metadata without ever returning the Cookie header value.
+    pub async fn get_session_status(
+        &self,
+        site_id: &str,
+    ) -> Result<crate::secrets::SessionStatus, CmdError> {
+        let site = self.saved_site_for_session(site_id).await?;
+        self.inner.secrets.session_status(&site)
+    }
 
-        if let Err(error) = self.inner.db.insert_run_with_batch(record).await {
-            let _ = fs::remove_dir(&output_dir);
-            return Err(error);
-        }
-
-        let initial_summary = match self.inner.db.get_run(&run_id).await {
-            Ok(Some(stored)) => RunSummary::from(stored),
-            Ok(None) => {
-                let _ = self
-                    .inner
-                    .db
-                    .rollback_started_run(
-                        &run_id,
-                        &batch_id,
-                        request
-                            .global_concurrency
-                            .map(|_| settings.global_concurrency),
-                    )
-                    .await;
-                let _ = fs::remove_dir(&output_dir);
-                return Err(CmdError::new("storage_error", "run row was not persisted"));
-            }
-            Err(error) => {
-                let _ = self
-                    .inner
-                    .db
-                    .rollback_started_run(
-                        &run_id,
-                        &batch_id,
-                        request
-                            .global_concurrency
-                            .map(|_| settings.global_concurrency),
-                    )
-                    .await;
-                let _ = fs::remove_dir(&output_dir);
-                return Err(error);
-            }
-        };
-
-        let previous_gate_limit = settings.global_concurrency;
-        if let Some(limit) = request.global_concurrency {
-            self.inner.gate.set_limit(limit as usize);
-        }
-
-        let spec_for_crawler: CrawlRunSpec = resolved.spec;
-        match CrawlRun::start(
-            &output_dir,
-            spec_for_crawler,
-            RunSecrets::default(),
-            Arc::clone(&self.inner.gate),
-            self.inner.event_tx.clone(),
-        )
-        .await
-        {
-            Ok(handle) => {
-                {
-                    let mut active = self
-                        .inner
-                        .active
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    active.insert(
-                        run_id.clone(),
-                        ActiveRun {
-                            handle: handle.clone(),
-                        },
-                    );
-                }
-
-                let active = Arc::clone(&self.inner.active);
-                let db = self.inner.db.clone();
-                let monitor_run_id = run_id.clone();
-                tauri::async_runtime::spawn(async move {
-                    let wait_result = handle.wait().await;
-                    let finished_at = now_timestamp();
-                    match handle.snapshot().await {
-                        Ok(snapshot) => {
-                            if let Err(error) = db
-                                .sync_run_snapshot(&monitor_run_id, snapshot, &finished_at)
-                                .await
-                            {
-                                eprintln!(
-                                    "failed to sync terminal snapshot for run {monitor_run_id}: {error}"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            let message = match wait_result {
-                                Ok(_) => error.to_string(),
-                                Err(wait_error) => wait_error.to_string(),
-                            };
-                            if let Err(sync_error) = db
-                                .mark_run_failed(&monitor_run_id, &message, &finished_at)
-                                .await
-                            {
-                                eprintln!(
-                                    "failed to mark run {monitor_run_id} failed: {sync_error}"
-                                );
-                            }
-                        }
-                    }
-                    let mut active = active
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    active.remove(&monitor_run_id);
-                });
-
-                Ok(StartRunResult {
-                    batch_id,
-                    run: initial_summary,
-                })
-            }
-            Err(error) => {
-                if request.global_concurrency.is_some() {
-                    self.inner.gate.set_limit(previous_gate_limit as usize);
-                }
-                let _ = self
-                    .inner
-                    .db
-                    .rollback_started_run(
-                        &run_id,
-                        &batch_id,
-                        request.global_concurrency.map(|_| previous_gate_limit),
-                    )
-                    .await;
-                let _ = fs::remove_dir_all(&output_dir);
-                Err(CmdError::from(error))
-            }
-        }
+    async fn saved_site_for_session(
+        &self,
+        site_id: &str,
+    ) -> Result<crate::db::SiteSummary, CmdError> {
+        let canonical = SecretStore::validate_site_id(site_id)?;
+        self.inner.db.get_site(&canonical).await?.ok_or_else(|| {
+            CmdError::not_found(Some("site_id"), format!("Site not found: {canonical}"))
+        })
     }
 
     /// Delete a saved site while serialized against run-start snapshot resolution.
+    ///
+    /// Clears the site's encrypted Cookie blob and browser profile only after
+    /// the app DB confirms no non-terminal run references the site.
     pub async fn delete_site(&self, site_id: &str) -> Result<(), CmdError> {
         let _site_guard = self.inner.start_lock.lock().await;
+        let site_id = site_id.trim();
+        if site_id.is_empty() {
+            return Err(CmdError::validation("site_id", "site_id is required"));
+        }
+        let site = self.inner.db.get_site(site_id).await?.ok_or_else(|| {
+            CmdError::not_found(Some("site_id"), format!("Site not found: {site_id}"))
+        })?;
+        if self.inner.db.has_non_terminal_run_for_site(site_id).await? {
+            return Err(CmdError {
+                code: "site_in_use".to_owned(),
+                message: "Site cannot be deleted while a non-terminal run uses it".to_owned(),
+                field: Some("site_id".to_owned()),
+            });
+        }
+        self.inner.secrets.remove_cookie_blob(&site.site_id)?;
+        self.inner
+            .secrets
+            .remove_profile_for_domain(&site.registrable_domain)?;
         self.inner.db.delete_site(site_id).await
     }
 
@@ -471,55 +376,70 @@ fn run_not_found(run_id: &str) -> CmdError {
     CmdError::not_found(Some("run_id"), format!("Run not found: {run_id}"))
 }
 
-fn resolve_output_root(saved_root: &str, override_raw: Option<&str>) -> Result<PathBuf, CmdError> {
-    let saved = PathBuf::from(saved_root);
-    if saved_root.trim().is_empty() {
-        return Err(CmdError::storage(
-            Some(saved.as_path()),
-            "saved output_root is empty",
-        ));
-    }
-    let Some(raw) = override_raw else {
-        return Ok(saved);
-    };
-    if raw.trim().is_empty() {
-        return Err(CmdError::validation(
-            "output_root",
-            "output_root must not be empty",
-        ));
-    }
-    let raw_path = PathBuf::from(raw);
-    if !raw_path.is_absolute() {
-        return Err(CmdError::validation(
-            "output_root",
-            "output_root must match the saved output root",
-        ));
-    }
-    let canonical_override = fs::canonicalize(&raw_path).map_err(|_| {
-        CmdError::validation(
-            "output_root",
-            "output_root must be an existing directory equal to the saved output root",
-        )
-    })?;
-    if !canonical_override.is_dir() {
-        return Err(CmdError::validation(
-            "output_root",
-            "output_root must be a directory",
-        ));
-    }
-    let canonical_saved = fs::canonicalize(&saved).map_err(|_| {
-        CmdError::validation(
-            "output_root",
-            "output_root must match the saved output root",
-        )
-    })?;
-    if canonical_override != canonical_saved {
-        return Err(CmdError::validation(
-            "output_root",
-            "output_root must match the saved output root",
-        ));
-    }
-    Ok(saved)
+pub(super) fn spawn_run_monitor(
+    db: AppDb,
+    active: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    monitor_run_id: String,
+    handle: CrawlHandle,
+    generation: u64,
+) {
+    tauri::async_runtime::spawn(async move {
+        let wait_result = handle.wait().await;
+        let finished_at = now_timestamp();
+        let is_current = {
+            let map = active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.get(&monitor_run_id)
+                .is_some_and(|run| run.generation == generation)
+        };
+        if is_current {
+            let wait_error_message = wait_result.as_ref().err().map(ToString::to_string);
+            match handle.snapshot().await {
+                Ok(snapshot) => {
+                    // Non-terminal paused snapshots are checkpointed by the
+                    // command/shutdown paths (which record reasons such as
+                    // `app_close`), and their state changes are mirrored from
+                    // events; only terminal snapshots are finalized here.
+                    if snapshot.state.is_terminal() {
+                        if let Err(error) = db
+                            .sync_run_snapshot(&monitor_run_id, snapshot, &finished_at)
+                            .await
+                        {
+                            eprintln!(
+                                "failed to sync terminal snapshot for run {monitor_run_id}: {error}"
+                            );
+                        }
+                    } else if let Some(message) = wait_error_message
+                        && snapshot.state != RunState::Paused
+                        && let Err(sync_error) = db
+                            .mark_run_failed(&monitor_run_id, &message, &finished_at)
+                            .await
+                    {
+                        eprintln!("failed to mark run {monitor_run_id} failed: {sync_error}");
+                    }
+                }
+                Err(error) => {
+                    let message = wait_error_message.unwrap_or_else(|| error.to_string());
+                    if let Err(sync_error) = db
+                        .mark_run_failed(&monitor_run_id, &message, &finished_at)
+                        .await
+                    {
+                        eprintln!("failed to mark run {monitor_run_id} failed: {sync_error}");
+                    }
+                }
+            }
+            let mut map = active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&monitor_run_id)
+                .is_some_and(|run| run.generation == generation)
+            {
+                map.remove(&monitor_run_id);
+            }
+        }
+    });
 }
 
 async fn run_event_pump(mut receiver: mpsc::Receiver<RunEvent>, inner: Weak<RunManagerInner>) {
@@ -561,12 +481,56 @@ async fn process_and_emit(inner: &RunManagerInner, events: Vec<AppEvent>) {
     if events.is_empty() {
         return;
     }
+    let mut changed_run_ids = Vec::new();
     for event in &events {
         if let Err(error) = mirror_app_event(&inner.db, event).await {
             eprintln!("failed to mirror app event: {error}");
         }
+        match event {
+            AppEvent::RunStateChanged { run_id, .. } | AppEvent::RunFinished { run_id, .. } => {
+                changed_run_ids.push(run_id.clone());
+            }
+            _ => {}
+        }
     }
     emit_events(inner, events);
+    if !changed_run_ids.is_empty() {
+        let _ = inner.batch_progress_tx.send(changed_run_ids);
+    }
+}
+
+async fn batch_progress_worker(
+    mut receiver: mpsc::UnboundedReceiver<Vec<String>>,
+    db: AppDb,
+    subscriber: Arc<Mutex<SubscriberSlot>>,
+) {
+    let mut seen_batches: Vec<String> = Vec::new();
+    while let Some(run_ids) = receiver.recv().await {
+        seen_batches.clear();
+        let mut output = Vec::new();
+        for run_id in run_ids {
+            let Ok(Some(batch_id)) = db.run_batch_id(&run_id).await else {
+                continue;
+            };
+            if seen_batches.contains(&batch_id) {
+                continue;
+            }
+            seen_batches.push(batch_id.clone());
+            if let Ok(Some(counts)) = db.batch_counts(&batch_id).await {
+                output.push(AppEvent::BatchProgress {
+                    batch_id,
+                    total_runs: counts.total_runs,
+                    active_runs: counts.active_runs,
+                    queued_runs: counts.queued_runs,
+                    completed_runs: counts.completed_runs,
+                    failed_runs: counts.failed_runs,
+                });
+            }
+        }
+        if !output.is_empty() {
+            emit_events_to(&subscriber, output);
+        }
+    }
 }
 
 async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> {
@@ -635,22 +599,24 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
 }
 
 fn emit_events(inner: &RunManagerInner, events: Vec<AppEvent>) {
+    emit_events_to(&inner.subscriber, events);
+}
+
+fn emit_events_to(subscriber: &Mutex<SubscriberSlot>, events: Vec<AppEvent>) {
     for event in events {
-        let subscriber = {
-            let slot = inner
-                .subscriber
+        let subscriber_state = {
+            let slot = subscriber
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.channel
                 .as_ref()
                 .map(|channel| (slot.generation, channel.clone()))
         };
-        let Some((generation, channel)) = subscriber else {
+        let Some((generation, channel)) = subscriber_state else {
             continue;
         };
         if channel.send(event).is_err() {
-            let mut slot = inner
-                .subscriber
+            let mut slot = subscriber
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot.generation == generation {

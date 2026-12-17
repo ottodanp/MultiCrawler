@@ -1,6 +1,8 @@
 //! Thin Tauri shell for the MultiCrawler desktop application.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+// Only `secrets::dpapi` (Windows DPAPI FFI) carries a narrowly scoped
+// `#[allow(unsafe_code)]`; every other module keeps unsafe code denied.
 
 pub mod app_info;
 pub mod clock;
@@ -9,11 +11,13 @@ pub mod db;
 pub mod error;
 pub mod events;
 pub mod manager;
+pub mod secrets;
 pub mod slug;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 
 use crate::db::AppDb;
 use crate::manager::{RunManager, SystemFolderOpener};
@@ -22,6 +26,8 @@ use crate::manager::{RunManager, SystemFolderOpener};
 pub struct AppState {
     pub manager: Arc<RunManager>,
 }
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Builds and runs the MultiCrawler application.
 pub fn run() {
@@ -65,7 +71,38 @@ pub fn run() {
             commands::pattern_sets::delete_pattern_set,
             commands::findings::list_run_matches,
             commands::files::list_run_files,
+            commands::batches::start_batch,
+            commands::batches::get_batch,
+            commands::runs::pause_run,
+            commands::runs::resume_run,
+            commands::session::set_cookie_header,
+            commands::session::clear_cookie_header,
+            commands::session::get_session_status,
+            commands::history::list_runs,
         ])
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() != "main" {
+                    return;
+                }
+                api.prevent_close();
+                if SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let app = window.app_handle().clone();
+                let manager = app
+                    .try_state::<AppState>()
+                    .map(|state| Arc::clone(&state.manager));
+                tauri::async_runtime::spawn(async move {
+                    if let Some(manager) = manager
+                        && let Err(error) = manager.shutdown().await
+                    {
+                        eprintln!("clean shutdown completed with errors: {error}");
+                    }
+                    app.exit(0);
+                });
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running MultiCrawler");
 }

@@ -24,6 +24,14 @@
     "allow-save-pattern-set",
     "allow-delete-pattern-set",
     "allow-list-run-matches",
-    "allow-list-run-files"
+    "allow-list-run-files",
+    "allow-start-batch",
+    "allow-get-batch",
+    "allow-pause-run",
+    "allow-resume-run",
+    "allow-set-cookie-header",
+    "allow-clear-cookie-header",
+    "allow-get-session-status",
+    "allow-list-runs"
   ]
 }
