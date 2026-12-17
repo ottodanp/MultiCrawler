@@ -10,7 +10,10 @@ use std::thread::JoinHandle;
 use rusqlite::{Connection, OpenFlags};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::{LinkPage, LinkQuery, LinkRow, SubdomainList, SubdomainRecord};
+use crate::api::{
+    FileListing, LinkPage, LinkQuery, LinkRow, MatchPage, MatchQuery, SubdomainList,
+    SubdomainRecord,
+};
 use crate::clock::now_timestamp;
 use crate::config::{RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
@@ -18,9 +21,9 @@ use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
 
 pub use queries::{
     ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
-    CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, NewRun,
-    PageCommitData, RobotsOutcome, StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot,
-    max_event_seq, run_progress,
+    CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, FinalPageAccount,
+    NewRun, PageCommitData, PendingArtifact, PendingArtifactOutcome, RobotsOutcome, ScanInsert,
+    StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot, max_event_seq, run_progress,
 };
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -251,6 +254,22 @@ impl Store {
         .await
     }
 
+    /// Claim the next eligible asset URL under a lease.
+    pub async fn claim_next_asset(
+        &self,
+        lease_token: &str,
+        now: &str,
+        lease_expires_at: &str,
+    ) -> Result<Option<ClaimedUrl>, CrawlError> {
+        let lease_token = lease_token.to_owned();
+        let now = now.to_owned();
+        let lease_expires_at = lease_expires_at.to_owned();
+        self.write(move |connection| {
+            queries::claim_next_asset(connection, &lease_token, &now, &lease_expires_at)
+        })
+        .await
+    }
+
     /// Complete a claimed URL if its lease token still matches.
     pub async fn complete_url_claim(
         &self,
@@ -377,6 +396,11 @@ impl Store {
         self.read(move |connection| queries::query_links(connection, &query))
     }
 
+    /// Cursor-page active flag matches with filters, search, and scan coverage.
+    pub fn query_matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
+        self.read(move |connection| queries::query_matches(connection, &query))
+    }
+
     /// Load active and excluded subdomain records.
     pub fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
         self.read(queries::load_subdomains)
@@ -428,6 +452,67 @@ impl Store {
     /// Load committed artifact metadata for manifest generation.
     pub fn committed_artifacts(&self) -> Result<Vec<ArtifactFile>, CrawlError> {
         self.read(queries::load_committed_artifacts)
+    }
+
+    /// Reserve a collision-free mirror path for a URL and artifact kind.
+    pub async fn reserve_mirror_path(
+        &self,
+        url_key: &str,
+        kind: &str,
+        url: &str,
+        host: &str,
+        base_relative: &str,
+    ) -> Result<String, CrawlError> {
+        let url_key = url_key.to_owned();
+        let kind = kind.to_owned();
+        let url = url.to_owned();
+        let host = host.to_owned();
+        let base_relative = base_relative.to_owned();
+        let now = now_timestamp();
+        self.write(move |connection| {
+            queries::reserve_mirror_path(
+                connection,
+                &url_key,
+                &kind,
+                &url,
+                &host,
+                &base_relative,
+                &now,
+            )
+        })
+        .await
+    }
+
+    /// Insert a pending artifact row under the claim's lease.
+    pub async fn begin_pending_artifact(
+        &self,
+        pending: PendingArtifact,
+    ) -> Result<PendingArtifactOutcome, CrawlError> {
+        self.write(move |connection| queries::begin_pending_artifact(connection, &pending))
+            .await
+    }
+
+    /// Whether a claim is still owned by the supplied lease token.
+    pub fn claim_is_owned(&self, url_key: &str, lease_token: &str) -> Result<bool, CrawlError> {
+        let url_key = url_key.to_owned();
+        let lease_token = lease_token.to_owned();
+        self.read(move |connection| queries::claim_is_owned(connection, &url_key, &lease_token))
+    }
+
+    /// Mark a pending artifact row removed after a fenced or excluded publish.
+    pub async fn mark_artifact_removed(&self, artifact_id: &str) -> Result<bool, CrawlError> {
+        let artifact_id = artifact_id.to_owned();
+        self.write(move |connection| queries::mark_artifact_removed(connection, &artifact_id))
+            .await
+    }
+
+    /// List committed files under `saved/`, `mirror/`, or a safe subdirectory.
+    pub fn list_files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
+        let directory = directory.map(str::to_owned);
+        let run_dir = self.run_dir().to_path_buf();
+        self.read(move |connection| {
+            crate::outputs::files::list_files(&run_dir, connection, directory.as_deref())
+        })
     }
 
     /// Count URLs skipped with a specific reason.
@@ -521,6 +606,12 @@ impl Store {
     /// Update manifest export generation.
     pub async fn set_export_generation(&self, generation: u64) -> Result<(), CrawlError> {
         self.write(move |connection| queries::set_export_generation(connection, generation))
+            .await
+    }
+
+    /// Record the detected browser version label.
+    pub async fn set_browser_version(&self, version: Option<String>) -> Result<(), CrawlError> {
+        self.write(move |connection| queries::set_browser_version(connection, version.as_deref()))
             .await
     }
 

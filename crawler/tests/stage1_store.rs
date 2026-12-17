@@ -5,7 +5,9 @@ use multicrawler_crawler::api::{ExclusionReason, LinkKind, LinkRow};
 use multicrawler_crawler::events::{LogLevel, RunState};
 use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::outputs::csv::{EXCLUDED_LINK_CSV_HEADER, LINK_CSV_HEADER};
-use multicrawler_crawler::store::queries::{AttemptRecord, NewRun};
+use multicrawler_crawler::store::queries::{
+    AttemptRecord, CommitOutcome, FinalPageAccount, NewRun, PageCommitData,
+};
 use multicrawler_crawler::store::{Store, UrlCompletion};
 use multicrawler_crawler::{CrawlError, CrawlRunSpec, RunConfigSnapshot, Scope};
 use rusqlite::params;
@@ -171,7 +173,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 user_version,
                 multicrawler_crawler::store::schema::SCHEMA_VERSION
             );
-            assert_eq!(user_version, 3);
+            assert_eq!(user_version, 4);
 
             let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
             let tables = statement
@@ -237,7 +239,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(user_version, 3);
+    assert_eq!(user_version, 4);
     let logs = reopened.list_logs(None, 10).expect("logs");
     assert_eq!(logs.items.len(), 1);
     assert_eq!(logs.items[0].message, "persisted marker");
@@ -282,8 +284,14 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
         let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open v1");
         connection
             .execute_batch(
-                "DROP TABLE excluded_hosts;
+                "DROP TABLE matches;
+                 DROP TABLE scan_results;
+                 DROP TABLE mirror_paths;
+                 DROP TABLE excluded_hosts;
                  DROP TABLE robots_cache;
+                 ALTER TABLE artifacts DROP COLUMN content_type;
+                 ALTER TABLE urls DROP COLUMN raw_skipped;
+                 ALTER TABLE urls DROP COLUMN css_depth;
                  ALTER TABLE urls DROP COLUMN excluded_at;
                  ALTER TABLE urls DROP COLUMN redirect_hops;
                  PRAGMA user_version = 1;",
@@ -299,7 +307,7 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let run = upgraded.load_run().expect("run preserved");
     assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
     let logs = upgraded.list_logs(None, 10).expect("logs preserved");
@@ -332,6 +340,227 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
         })
         .await
         .expect("stage2 schema present");
+}
+
+#[tokio::test]
+async fn upgrading_v2_and_v3_databases_applies_v4_migration_preserving_rows_and_defaults() {
+    for target_version in [2_i64, 3_i64] {
+        let temp = TempDir::new(&format!("store-upgrade-v{target_version}"));
+        let run_dir = temp.run_dir();
+        {
+            let store = initialized_store(&run_dir, "https://example.com/").await;
+            complete_seed(&store, "2026-12-16T00:00:02.000Z").await;
+            store
+                .insert_link(LinkRow {
+                    source_url: "https://example.com/".to_owned(),
+                    target_url: "https://example.com/about".to_owned(),
+                    anchor_text: "About".to_owned(),
+                    kind: LinkKind::Link,
+                    source_host: "example.com".to_owned(),
+                    target_host: "example.com".to_owned(),
+                    source_depth: 0,
+                    exclusion_reason: None,
+                })
+                .await
+                .expect("insert link");
+            let log_message = format!("pre-v{target_version} log");
+            store
+                .append_log(LogLevel::Info, &log_message)
+                .await
+                .expect("log");
+            let root_key =
+                multicrawler_crawler::store::queries::url_key_for("https://example.com/");
+            store
+                .write(move |connection| {
+                    connection
+                        .execute(
+                            "INSERT INTO artifacts (
+                                artifact_id, url_key, kind, relative_path, temp_path, sha256,
+                                size_bytes, state, host, excluded, created_at, committed_at,
+                                content_type
+                             ) VALUES ('pre-v4-artifact', ?1, 'raw', 'saved/pre-v4',
+                                       NULL, 'abc123', 4, 'committed', 'example.com', 0,
+                                       't0', 't0', 'text/html; charset=windows-1252')",
+                            params![root_key],
+                        )
+                        .map_err(db_err)?;
+                    Ok(())
+                })
+                .await
+                .expect("insert artifact");
+        }
+        {
+            let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open");
+            let mut downgrade = String::from(
+                "DROP TABLE matches;
+                 DROP TABLE scan_results;
+                 DROP TABLE mirror_paths;
+                 ALTER TABLE artifacts DROP COLUMN content_type;
+                 ALTER TABLE urls DROP COLUMN raw_skipped;
+                 ALTER TABLE urls DROP COLUMN css_depth;",
+            );
+            if target_version == 2 {
+                downgrade.push_str("ALTER TABLE urls DROP COLUMN redirect_hops;");
+            }
+            downgrade.push_str(&format!("PRAGMA user_version = {target_version};"));
+            connection
+                .execute_batch(&downgrade)
+                .expect("downgrade to target version");
+        }
+        let upgraded = Store::open_in_run_dir(&run_dir).expect("upgrade store");
+        let version: i64 = upgraded
+            .read(|connection| {
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(db_err)
+            })
+            .expect("user_version");
+        assert_eq!(version, 4, "target version {target_version}");
+        let run = upgraded.load_run().expect("run preserved");
+        assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
+        let logs = upgraded.list_logs(None, 10).expect("logs preserved");
+        assert!(
+            logs.items
+                .iter()
+                .any(|entry| entry.message == format!("pre-v{target_version} log"))
+        );
+        assert_eq!(upgraded.links_all().expect("links preserved").len(), 1);
+        upgraded
+            .write(|connection| {
+                let tables = {
+                    let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
+                    let rows = statement
+                        .query_map([], |row| row.get::<_, String>(1))
+                        .map_err(db_err)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+                };
+                for expected in ["matches", "scan_results", "mirror_paths"] {
+                    assert!(tables.iter().any(|name| name == expected));
+                }
+                let artifact: (String, i64, Option<String>) = connection
+                    .query_row(
+                        "SELECT state, size_bytes, content_type FROM artifacts
+                         WHERE artifact_id = 'pre-v4-artifact'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(artifact, ("committed".to_owned(), 4, None));
+                let (raw_skipped, css_depth, redirect_hops): (i64, i64, i64) = connection
+                    .query_row(
+                        "SELECT raw_skipped, css_depth, redirect_hops FROM urls LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!((raw_skipped, css_depth, redirect_hops), (0, 0, 0));
+                Ok(())
+            })
+            .await
+            .expect("v4 schema defaults and preserved rows");
+    }
+}
+
+#[tokio::test]
+async fn final_page_upsert_promotes_existing_asset_row_and_clears_skip_metadata() {
+    let temp = TempDir::new("store-final-page-upsert");
+    let run_dir = temp.run_dir();
+    let store = initialized_store(&run_dir, "https://example.com/").await;
+    let claim = store
+        .claim_next_url(
+            "root-lease",
+            "2026-12-16T00:00:01.000Z",
+            "2026-12-16T00:05:01.000Z",
+        )
+        .await
+        .expect("claim root")
+        .expect("root queued");
+    let final_host = "blog.example.com";
+    let final_url = "https://blog.example.com/landing";
+    let final_key = multicrawler_crawler::store::queries::url_key_for(final_url);
+    let insert_key = final_key.clone();
+    store
+        .write(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO urls (
+                        url_key, original_url, canonical_url, host, kind, depth, state,
+                        skip_reason, excluded_at, created_at, updated_at, completed_at
+                     ) VALUES (?1, ?2, ?2, ?3, 'asset', 9, 'skipped',
+                               'url_exclude_pattern', '2026-12-16T00:00:01.000Z',
+                               '2026-12-16T00:00:01.000Z', '2026-12-16T00:00:01.000Z',
+                               '2026-12-16T00:00:01.000Z')",
+                    params![insert_key, final_url, final_host],
+                )
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .expect("insert asset row");
+    let result = store
+        .commit_page_result(PageCommitData {
+            url_key: claim.url_key.clone(),
+            lease_token: claim.lease_token.clone(),
+            host: claim.host.clone(),
+            completion: UrlCompletion {
+                http_status: Some(200),
+                content_type: Some("text/html; charset=utf-8".to_owned()),
+                body_size: Some(42),
+                final_url: Some(final_url.to_owned()),
+            },
+            links: Vec::new(),
+            discovered: Vec::new(),
+            max_pages: 0,
+            matches: Vec::new(),
+            scan: None,
+            raw_skipped: false,
+            completed_artifacts: Vec::new(),
+            final_page: Some(FinalPageAccount {
+                url_key: final_key.clone(),
+                url: final_url.to_owned(),
+                host: final_host.to_owned(),
+                depth: 1,
+            }),
+            now: "2026-12-16T00:00:02.000Z".to_owned(),
+        })
+        .await
+        .expect("commit page result");
+    assert_eq!(result.outcome, CommitOutcome::Committed);
+    let query_key = final_key.clone();
+    let row = store
+        .read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT kind, state, skip_reason, excluded_at, host, depth, http_status
+                     FROM urls WHERE url_key = ?1",
+                    params![query_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    },
+                )
+                .map_err(db_err)
+        })
+        .expect("query final page row");
+    assert_eq!(
+        row,
+        (
+            "page".to_owned(),
+            "done".to_owned(),
+            None,
+            None,
+            final_host.to_owned(),
+            1,
+            Some(200),
+        )
+    );
 }
 
 #[tokio::test]

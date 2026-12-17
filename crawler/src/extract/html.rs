@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 
 use scraper::{Html, Selector};
 
+use super::css::extract_css_urls;
+
 /// Raw anchor before URL resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawLink {
@@ -22,6 +24,130 @@ pub struct RawDocument {
     pub links: Vec<RawLink>,
     /// Raw asset URL references in document order.
     pub assets: Vec<String>,
+    /// Meta-refresh navigation URLs in document order.
+    pub navigations: Vec<String>,
+}
+
+/// Extract visible text in document order, skipping script/style/noscript/
+/// template/SVG/head subtrees and hidden elements. Inline elements concatenate
+/// without separators so text split across inline tags matches as rendered.
+#[must_use]
+pub fn html_visible_text(html: &str) -> String {
+    let document = Html::parse_document(html);
+    let mut output = String::new();
+    let mut last_block = None;
+    for node in document.tree.nodes() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let mut skip = false;
+        let mut block_id = None;
+        let mut ancestor = node.parent();
+        while let Some(parent) = ancestor {
+            if let Some(element) = parent.value().as_element() {
+                let name = element.name();
+                if matches!(
+                    name,
+                    "script"
+                        | "style"
+                        | "noscript"
+                        | "template"
+                        | "svg"
+                        | "head"
+                        | "title"
+                        | "textarea"
+                ) {
+                    skip = true;
+                    break;
+                }
+                if is_hidden_element(element) {
+                    skip = true;
+                    break;
+                }
+                if block_id.is_none() && is_block_tag(name) {
+                    block_id = Some(parent.id());
+                }
+            }
+            ancestor = parent.parent();
+        }
+        if skip {
+            continue;
+        }
+        if block_id != last_block {
+            output.push('\n');
+            last_block = block_id;
+        }
+        output.push_str(text);
+    }
+    output
+}
+
+fn is_hidden_element(element: &scraper::node::Element) -> bool {
+    if element.attr("hidden").is_some() {
+        return true;
+    }
+    if element
+        .attr("aria-hidden")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = element.attr("style") {
+        let compact = style
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    false
+}
+
+#[must_use]
+pub fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
 }
 
 /// Parse an HTML document and extract links, base href, and asset references.
@@ -90,11 +216,66 @@ pub fn extract_document(html: &str) -> RawDocument {
             }
         }
     }
+    if let Some(selector) = poster_selector() {
+        for element in document.select(selector) {
+            if let Some(poster) = element.value().attr("poster") {
+                assets.push(poster.to_owned());
+            }
+        }
+    }
+    if let Some(selector) = style_attribute_selector() {
+        for element in document.select(selector) {
+            if let Some(style) = element.value().attr("style") {
+                assets.extend(extract_css_urls(style));
+            }
+        }
+    }
+    if let Some(selector) = style_tag_selector() {
+        for element in document.select(selector) {
+            let css = element.text().collect::<String>();
+            assets.extend(extract_css_urls(&css));
+        }
+    }
+    let mut navigations = Vec::new();
+    if let Some(selector) = meta_selector() {
+        for element in document.select(selector) {
+            let is_refresh = element
+                .value()
+                .attr("http-equiv")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("refresh"));
+            if !is_refresh {
+                continue;
+            }
+            if let Some(content) = element.value().attr("content")
+                && let Some(target) = parse_meta_refresh(content)
+            {
+                navigations.push(target);
+            }
+        }
+    }
 
     RawDocument {
         base_href,
         links,
         assets,
+        navigations,
+    }
+}
+
+fn parse_meta_refresh(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    let url_position = lower.find("url")?;
+    let rest = &content[url_position + 3..];
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let target = rest
+        .trim()
+        .trim_matches(|character| matches!(character, '\'' | '"'))
+        .trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_owned())
     }
 }
 
@@ -186,6 +367,30 @@ fn srcset_selector() -> Option<&'static Selector> {
     static SELECTOR: OnceLock<Option<Selector>> = OnceLock::new();
     SELECTOR
         .get_or_init(|| parse_selector("img[srcset], source[srcset]"))
+        .as_ref()
+}
+
+fn poster_selector() -> Option<&'static Selector> {
+    static SELECTOR: OnceLock<Option<Selector>> = OnceLock::new();
+    SELECTOR
+        .get_or_init(|| parse_selector("video[poster]"))
+        .as_ref()
+}
+
+fn style_attribute_selector() -> Option<&'static Selector> {
+    static SELECTOR: OnceLock<Option<Selector>> = OnceLock::new();
+    SELECTOR.get_or_init(|| parse_selector("[style]")).as_ref()
+}
+
+fn style_tag_selector() -> Option<&'static Selector> {
+    static SELECTOR: OnceLock<Option<Selector>> = OnceLock::new();
+    SELECTOR.get_or_init(|| parse_selector("style")).as_ref()
+}
+
+fn meta_selector() -> Option<&'static Selector> {
+    static SELECTOR: OnceLock<Option<Selector>> = OnceLock::new();
+    SELECTOR
+        .get_or_init(|| parse_selector("meta[http-equiv]"))
         .as_ref()
 }
 

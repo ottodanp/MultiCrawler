@@ -1,7 +1,12 @@
 //! Atomic run exporters for link CSVs, flag matches, logs, and `run.json`.
 
 pub mod csv;
+pub mod files;
 pub mod manifest;
+pub mod mirror;
+pub mod publish;
+pub mod raw;
+pub(crate) mod safe_fs;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read as _;
@@ -45,6 +50,9 @@ impl Store {
                 let robots_skipped =
                     queries::count_skipped_reason(connection, "robots_disallowed")?;
                 let artifacts = queries::load_committed_artifacts(connection)?;
+                let matches = queries::load_active_matches(connection)?;
+                let coverage = queries::load_scan_coverage(connection)?;
+                let raw_skipped = queries::count_raw_skipped(connection)?;
                 Ok(ExportData {
                     run,
                     progress,
@@ -56,6 +64,9 @@ impl Store {
                     blocked_challenges,
                     robots_skipped,
                     artifacts,
+                    matches,
+                    coverage,
+                    raw_skipped,
                 })
             })();
             match result {
@@ -99,13 +110,13 @@ impl Store {
             links_internal: internal.len() as u64,
             links_external: external.len() as u64,
             links_excluded: excluded.len() as u64,
-            matches: 0,
-            pages_scanned: 0,
-            pages_partial: 0,
-            non_text_skipped: 0,
-            scan_failed: 0,
-            matches_truncated: 0,
-            raw_skipped: 0,
+            matches: export_data.matches.len() as u64,
+            pages_scanned: export_data.coverage.pages_scanned,
+            pages_partial: export_data.coverage.pages_partial,
+            non_text_skipped: export_data.coverage.non_text_skipped,
+            scan_failed: export_data.coverage.scan_failed,
+            matches_truncated: export_data.coverage.matches_truncated,
+            raw_skipped: export_data.raw_skipped,
             robots_skipped: export_data.robots_skipped,
             blocked_challenges: export_data.blocked_challenges,
             saved_files: export_data.saved_files,
@@ -122,7 +133,7 @@ impl Store {
         csv::write_links_csv_atomic(&internal_path, false, &internal)?;
         csv::write_links_csv_atomic(&external_path, false, &external)?;
         csv::write_links_csv_atomic(&excluded_path, true, &excluded)?;
-        csv::write_matches_jsonl_atomic(&matches_path)?;
+        csv::write_matches_jsonl_atomic(&matches_path, &export_data.matches)?;
         csv::write_log_atomic(&log_path, &export_data.logs)?;
 
         let mut outputs = Vec::new();
@@ -178,6 +189,7 @@ impl Store {
             error_summary: export_data.run.error_summary,
             export_generation: generation,
             config_snapshot: export_data.run.config,
+            browser_version: export_data.run.browser_version,
             counts,
             outputs,
             files,
@@ -209,6 +221,9 @@ struct ExportData {
     blocked_challenges: u64,
     robots_skipped: u64,
     artifacts: Vec<ArtifactFile>,
+    matches: Vec<crate::api::MatchRow>,
+    coverage: crate::api::ScanCoverage,
+    raw_skipped: u64,
 }
 
 /// Write `final_path` through a synced `.tmp-<uuid>` file and atomic rename.
@@ -274,4 +289,8 @@ fn storage_error(path: &Path, error: impl std::fmt::Display) -> CrawlError {
         path: Some(path.to_path_buf()),
         message: error.to_string(),
     }
+}
+
+pub(crate) fn stage_error(path: &Path, error: impl std::fmt::Display) -> CrawlError {
+    storage_error(path, error)
 }

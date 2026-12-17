@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use crate::error::CrawlError;
 
 /// Current schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE run (
@@ -147,6 +147,51 @@ const SCHEMA_V3: &str = r#"
 ALTER TABLE urls ADD COLUMN redirect_hops INTEGER NOT NULL DEFAULT 0;
 "#;
 
+const SCHEMA_V4: &str = r#"
+ALTER TABLE urls ADD COLUMN raw_skipped INTEGER NOT NULL DEFAULT 0 CHECK (raw_skipped IN (0, 1));
+ALTER TABLE urls ADD COLUMN css_depth INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE artifacts ADD COLUMN content_type TEXT;
+
+CREATE TABLE matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url_key TEXT NOT NULL REFERENCES urls(url_key) ON DELETE CASCADE,
+    pattern_set TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('literal', 'regex')),
+    url TEXT NOT NULL,
+    host TEXT NOT NULL,
+    match_text TEXT NOT NULL,
+    context TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX matches_host_idx ON matches (host, id);
+
+CREATE TABLE scan_results (
+    url_key TEXT PRIMARY KEY REFERENCES urls(url_key) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    host TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('scanned', 'partial', 'non_text', 'failed')),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+    encoding TEXT,
+    replacement_chars INTEGER NOT NULL DEFAULT 0 CHECK (replacement_chars IN (0, 1)),
+    scanned_at TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX scan_results_host_idx ON scan_results (host);
+
+CREATE TABLE mirror_paths (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path_key TEXT NOT NULL UNIQUE,
+    relative_path TEXT NOT NULL UNIQUE,
+    url_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('mirror', 'asset')),
+    url TEXT NOT NULL,
+    host TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (url_key, kind)
+) STRICT;
+"#;
+
 /// Configure every writer connection with the contract pragmas.
 pub(crate) fn configure_writer(conn: &Connection, db_path: &Path) -> Result<(), CrawlError> {
     let journal_mode: String = conn
@@ -210,6 +255,11 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Crawl
     if version < 3 {
         transaction
             .execute_batch(SCHEMA_V3)
+            .map_err(|error| storage_error(db_path, error))?;
+    }
+    if version < 4 {
+        transaction
+            .execute_batch(SCHEMA_V4)
             .map_err(|error| storage_error(db_path, error))?;
     }
     transaction

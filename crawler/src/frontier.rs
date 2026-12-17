@@ -58,18 +58,32 @@ impl FrontierPolicy {
         self.max_pages
     }
 
-    /// Apply depth and pattern filters to a discovered page URL.
+    /// Whether URL include/exclude patterns allow this URL.
     #[must_use]
-    pub fn precheck_page(&self, canonical_url: &str, depth: u32) -> Precheck {
-        if self.max_depth > 0 && depth > self.max_depth {
-            return Precheck::Skip("max_depth");
-        }
+    pub fn url_pattern_allows(&self, canonical_url: &str) -> bool {
         if self
             .exclude
             .iter()
             .any(|regex| regex.is_match(canonical_url))
         {
-            return Precheck::Skip("url_exclude_pattern");
+            return false;
+        }
+        self.include.is_empty()
+            || self
+                .include
+                .iter()
+                .any(|regex| regex.is_match(canonical_url))
+    }
+
+    /// Apply only URL include/exclude patterns to a discovered URL.
+    #[must_use]
+    pub fn pattern_precheck(&self, canonical_url: &str) -> Option<&'static str> {
+        if self
+            .exclude
+            .iter()
+            .any(|regex| regex.is_match(canonical_url))
+        {
+            return Some("url_exclude_pattern");
         }
         if !self.include.is_empty()
             && !self
@@ -77,7 +91,19 @@ impl FrontierPolicy {
                 .iter()
                 .any(|regex| regex.is_match(canonical_url))
         {
-            return Precheck::Skip("url_include_pattern");
+            return Some("url_include_pattern");
+        }
+        None
+    }
+
+    /// Apply depth and pattern filters to a discovered page URL.
+    #[must_use]
+    pub fn precheck_page(&self, canonical_url: &str, depth: u32) -> Precheck {
+        if self.max_depth > 0 && depth > self.max_depth {
+            return Precheck::Skip("max_depth");
+        }
+        if let Some(reason) = self.pattern_precheck(canonical_url) {
+            return Precheck::Skip(reason);
         }
         Precheck::Eligible
     }

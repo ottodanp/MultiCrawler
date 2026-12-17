@@ -10,23 +10,31 @@ use tokio::sync::{Mutex, mpsc, watch};
 use url::Url;
 use uuid::Uuid;
 
-use crate::api::{CrawlHandle, HandleInner, LinkKind, LinkRow};
+use crate::api::{CrawlHandle, HandleInner, LinkKind, LinkRow, MatchRow};
+use crate::browser::chromium::ChromiumGateway;
+use crate::browser::render::RunRenderPolicy;
+use crate::browser::{
+    BrowserGateway, BrowserRenderError, BrowserRequestPolicy, RenderOutcome, RenderRequest,
+    TestBrowserEntry, detect_installed_browser, profile_directory, test_browser_for,
+};
 use crate::clock::{now_timestamp, timestamp_after};
-use crate::config::{CrawlRunSpec, RunSecrets};
+use crate::config::{CrawlRunSpec, JsMode, RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{DataKind, LogEntry, LogLevel, PauseReason, RunEvent, RunProgress, RunState};
 use crate::extract::{ExtractedPage, extract_page};
+use crate::flags::{CompiledPatternSets, ScanOutcome};
 use crate::frontier::{FrontierPolicy, Precheck};
 use crate::gate::{RequestGate, RequestPermit};
 use crate::http::{
     AttemptOutcome, FetchFailureKind, HttpSession, MAX_ATTEMPTS, MAX_REDIRECT_HOPS,
     MAX_RETRY_AFTER, jittered_backoff,
 };
+use crate::outputs::publish::{StageOutcome, StagedArtifact, cleanup_staged_artifact};
 use crate::robots::{RobotsLoader, RobotsRules, origin_key};
 use crate::run_dir;
 use crate::store::queries::{
-    AttemptRecord, CommitOutcome, DiscoveredItem, DiscoveryDisposition, NewRun, PageCommitData,
-    UrlCompletion, UrlKind,
+    AttemptRecord, CommitOutcome, DiscoveredItem, DiscoveryDisposition, FinalPageAccount, NewRun,
+    PageCommitData, ScanInsert, UrlCompletion, UrlKind,
 };
 use crate::store::{ClaimedUrl, Store};
 use crate::url_scope::{ScopeInfo, canonicalize_url, is_in_scope, scope_host_key};
@@ -231,6 +239,133 @@ pub(crate) async fn emit_data_changed(
     Ok(())
 }
 
+struct BrowserProvision {
+    gateway: Option<Arc<dyn BrowserGateway>>,
+    version: Option<String>,
+    unavailable: bool,
+}
+
+fn provision_browser(
+    spec: &CrawlRunSpec,
+    config: &RunConfigSnapshot,
+) -> Result<BrowserProvision, CrawlError> {
+    if spec.js_mode == JsMode::Never {
+        return Ok(BrowserProvision {
+            gateway: None,
+            version: None,
+            unavailable: false,
+        });
+    }
+    match test_browser_for(&config.registrable_domain) {
+        Some(TestBrowserEntry::Gateway(gateway)) => Ok(BrowserProvision {
+            version: gateway.browser_version(),
+            gateway: Some(gateway),
+            unavailable: false,
+        }),
+        Some(TestBrowserEntry::Unavailable) => {
+            if spec.js_mode == JsMode::Always {
+                Err(CrawlError::BrowserUnavailable {
+                    message: "no Chromium browser (Chrome, Edge, or Chromium) is available for js_mode=always".to_owned(),
+                })
+            } else {
+                Ok(BrowserProvision {
+                    gateway: None,
+                    version: None,
+                    unavailable: true,
+                })
+            }
+        }
+        None => match detect_installed_browser() {
+            Some(installation) => {
+                let version = installation.version_label();
+                let profile = profile_directory(&config.registrable_domain);
+                let gateway: Arc<dyn BrowserGateway> =
+                    Arc::new(ChromiumGateway::new(installation, profile));
+                Ok(BrowserProvision {
+                    gateway: Some(gateway),
+                    version: Some(version),
+                    unavailable: false,
+                })
+            }
+            None => {
+                if spec.js_mode == JsMode::Always {
+                    Err(CrawlError::BrowserUnavailable {
+                        message: "no Chromium browser (Chrome, Edge, or Chromium) is installed for js_mode=always".to_owned(),
+                    })
+                } else {
+                    Ok(BrowserProvision {
+                        gateway: None,
+                        version: None,
+                        unavailable: true,
+                    })
+                }
+            }
+        },
+    }
+}
+
+struct BrowserRuntime {
+    mode: JsMode,
+    gateway: Option<Arc<dyn BrowserGateway>>,
+    version: Option<String>,
+    unavailable: bool,
+    crashes: u32,
+    disabled: bool,
+    disabled_warning_emitted: bool,
+}
+
+impl BrowserRuntime {
+    fn from_provision(mode: JsMode, provision: BrowserProvision) -> Self {
+        Self {
+            mode,
+            gateway: provision.gateway,
+            version: provision.version,
+            unavailable: provision.unavailable,
+            crashes: 0,
+            disabled: false,
+            disabled_warning_emitted: false,
+        }
+    }
+
+    fn can_render(&self) -> bool {
+        self.gateway.is_some() && !self.disabled
+    }
+
+    fn record_failure(&mut self, error: &BrowserRenderError) -> bool {
+        if !error.counts_as_crash() {
+            return false;
+        }
+        self.crashes = self.crashes.saturating_add(1);
+        if self.crashes >= 2 && !self.disabled {
+            self.disabled = true;
+            self.disabled_warning_emitted = true;
+            return true;
+        }
+        false
+    }
+}
+
+enum RenderAttempt {
+    Success {
+        outcome: RenderOutcome,
+        redirect_links: Vec<LinkRow>,
+        blocked_count: u64,
+    },
+    Cancelled,
+    Unavailable,
+    Failed {
+        message: String,
+        label: &'static str,
+        disabled_now: bool,
+    },
+}
+
+enum StageFlow {
+    Continue,
+    StaleLease,
+    ExcludedHost,
+}
+
 /// Start a run and spawn its recursive supervisor task.
 pub(crate) async fn start_run(
     run_dir: &Path,
@@ -242,6 +377,8 @@ pub(crate) async fn start_run(
     let config = spec.snapshot()?;
     let filters = FrontierPolicy::new(&spec)?;
     filters.validate_seed(&config.root_url)?;
+    let compiled_flags = CompiledPatternSets::compile(&spec.pattern_sets)?;
+    let provision = provision_browser(&spec, &config)?;
     run_dir::validate_run_dir(run_dir)?;
     run_dir::create_run_layout(run_dir)?;
 
@@ -273,6 +410,9 @@ pub(crate) async fn start_run(
             created_at,
         })
         .await?;
+    if let Some(version) = provision.version.clone() {
+        store.set_browser_version(Some(version)).await?;
+    }
 
     let persisted_max_seq = store.max_event_seq()?;
     let emitter = Arc::new(EventEmitter::new(run_id.clone(), events, persisted_max_seq));
@@ -291,14 +431,19 @@ pub(crate) async fn start_run(
 
     let task_store = store;
     let task_run_dir = run_dir.to_path_buf();
+    let task_mode = spec.js_mode;
     let task_spec = spec;
     let task_secrets = secrets;
+    let task_compiled_flags = compiled_flags;
+    let task_browser = BrowserRuntime::from_provision(task_mode, provision);
     tokio::spawn(async move {
         let result = run_with_fallback(
             task_store,
             task_run_dir,
             task_spec,
             task_secrets,
+            task_compiled_flags,
+            task_browser,
             gate,
             emitter,
             control,
@@ -312,16 +457,33 @@ pub(crate) async fn start_run(
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with_fallback(
     store: Store,
     run_dir: PathBuf,
     spec: CrawlRunSpec,
     secrets: RunSecrets,
+    compiled_flags: CompiledPatternSets,
+    mut browser: BrowserRuntime,
     gate: Arc<RequestGate>,
     emitter: Arc<EventEmitter>,
     control: Arc<RunControl>,
 ) -> Result<(), CrawlError> {
-    let result = run_supervisor(&store, &run_dir, &spec, &secrets, &gate, &emitter, &control).await;
+    let result = run_supervisor(
+        &store,
+        &run_dir,
+        &spec,
+        &secrets,
+        &compiled_flags,
+        &mut browser,
+        &gate,
+        &emitter,
+        &control,
+    )
+    .await;
+    if let Some(gateway) = browser.gateway.clone() {
+        let _ = gateway.shutdown().await;
+    }
     if let Err(error) = &result {
         let needs_fallback = match store.load_run() {
             Ok(run) => matches!(
@@ -406,6 +568,15 @@ enum WaitOutcome {
 enum ProcessOutcome {
     Continue,
     Cancelled,
+}
+
+#[derive(Default)]
+struct CommitExtras {
+    matches: Vec<MatchRow>,
+    scan: Option<ScanInsert>,
+    raw_skipped: bool,
+    staged_artifacts: Vec<StagedArtifact>,
+    final_page: Option<FinalPageAccount>,
 }
 
 fn control_state(control: &RunControl, host: &str) -> Option<WaitOutcome> {
@@ -573,10 +744,12 @@ struct RunContext<'a> {
     spec: &'a CrawlRunSpec,
     scope_info: &'a ScopeInfo,
     filters: &'a FrontierPolicy,
+    compiled_flags: &'a CompiledPatternSets,
     fetcher: &'a HttpSession,
     robots: Option<&'a RobotsLoader>,
     gate: &'a RequestGate,
-    pacer: OriginPacer,
+    pacer: Arc<OriginPacer>,
+    browser: &'a mut BrowserRuntime,
 }
 
 enum RulesControl {
@@ -699,9 +872,13 @@ impl<'a> RunContext<'a> {
         if self.control.is_host_excluded(host) || self.store.is_host_excluded(host)? {
             return Ok(TargetCheck::Disposition(DiscoveryDisposition::ExcludedHost));
         }
-        if kind == UrlKind::Page
-            && let Precheck::Skip(reason) = self.filters.precheck_page(target.as_str(), depth)
-        {
+        if kind == UrlKind::Page {
+            if let Precheck::Skip(reason) = self.filters.precheck_page(target.as_str(), depth) {
+                return Ok(TargetCheck::Disposition(DiscoveryDisposition::Skip(
+                    reason.to_owned(),
+                )));
+            }
+        } else if let Some(reason) = self.filters.pattern_precheck(target.as_str()) {
             return Ok(TargetCheck::Disposition(DiscoveryDisposition::Skip(
                 reason.to_owned(),
             )));
@@ -731,7 +908,12 @@ impl<'a> RunContext<'a> {
         discovered: &mut Vec<DiscoveredItem>,
     ) -> Result<Option<WaitOutcome>, CrawlError> {
         let mut seen_urls = HashSet::new();
-        for link in extracted.links {
+        let ExtractedPage {
+            links: extracted_links,
+            assets,
+            navigations,
+        } = extracted;
+        for link in extracted_links {
             let target_host = link
                 .target
                 .host_str()
@@ -773,11 +955,43 @@ impl<'a> RunContext<'a> {
                     kind: UrlKind::Page,
                     disposition,
                     redirect_hops: 0,
+                    css_depth: 0,
                 }),
                 TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
             }
         }
-        for asset in extracted.assets {
+        for navigation in navigations {
+            if !is_in_scope(self.scope_info, &navigation) {
+                continue;
+            }
+            let canonical_url = navigation.to_string();
+            let url_key = crate::store::queries::url_key_for(&canonical_url);
+            if !seen_urls.insert(url_key) {
+                continue;
+            }
+            let target_host = navigation
+                .host_str()
+                .map(scope_host_key)
+                .unwrap_or_default();
+            let depth = claim.depth.saturating_add(1);
+            match self
+                .target_disposition(&navigation, &target_host, depth, UrlKind::Page, &claim.host)
+                .await?
+            {
+                TargetCheck::Disposition(disposition) => discovered.push(DiscoveredItem {
+                    original_url: canonical_url.clone(),
+                    canonical_url,
+                    host: target_host,
+                    depth,
+                    kind: UrlKind::Page,
+                    disposition,
+                    redirect_hops: 0,
+                    css_depth: 0,
+                }),
+                TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
+            }
+        }
+        for asset in assets {
             if !is_in_scope(self.scope_info, &asset.url) {
                 continue;
             }
@@ -803,11 +1017,550 @@ impl<'a> RunContext<'a> {
                     kind: UrlKind::Asset,
                     disposition,
                     redirect_hops: 0,
+                    css_depth: 0,
                 }),
                 TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
             }
         }
         Ok(None)
+    }
+
+    async fn stage_page_artifacts(
+        &self,
+        claim: &ClaimedUrl,
+        extras: &mut CommitExtras,
+        raw: Option<(&[u8], Option<&str>, &str)>,
+        mirror: Option<(&Url, Option<&str>, &[u8], &str)>,
+    ) -> Result<StageFlow, CrawlError> {
+        if self.spec.save_raw_responses
+            && let Some((bytes, content_type, host)) = raw
+        {
+            match crate::outputs::raw::save_raw_page(self.store, claim, bytes, content_type, host)
+                .await
+            {
+                Ok(StageOutcome::Staged(staged)) => extras.staged_artifacts.push(staged),
+                Ok(StageOutcome::StaleLease) => {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    return Ok(StageFlow::StaleLease);
+                }
+                Ok(StageOutcome::ExcludedHost) => {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    return Ok(StageFlow::ExcludedHost);
+                }
+                Err(error) => {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    return Err(error);
+                }
+            }
+        }
+        if self.spec.mirror_site
+            && let Some((url, content_type, bytes, host)) = mirror
+        {
+            match crate::outputs::mirror::stage_mirrored_page(
+                self.store,
+                claim,
+                url,
+                content_type,
+                bytes,
+                host,
+            )
+            .await
+            {
+                Ok(StageOutcome::Staged(staged)) => extras.staged_artifacts.push(staged),
+                Ok(StageOutcome::StaleLease) => {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    return Ok(StageFlow::StaleLease);
+                }
+                Ok(StageOutcome::ExcludedHost) => {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    return Ok(StageFlow::ExcludedHost);
+                }
+                Err(CrawlError::InvalidConfig { field, .. }) if field == "mirror_path" => {
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        format!("Skipping mirror for unsafe URL path: {url}"),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(StageFlow::Continue)
+    }
+
+    async fn apply_scan_result(
+        &self,
+        source_url: &str,
+        host: &str,
+        scan: crate::flags::PageScanResult,
+        extras: &mut CommitExtras,
+    ) -> Result<usize, CrawlError> {
+        let Some(outcome) = scan.outcome else {
+            return Ok(0);
+        };
+        let encoding = scan.encoding.clone();
+        let truncated = scan.truncated;
+        let replacement_chars = scan.replacement_chars;
+        let match_count = scan.matches.len();
+        if replacement_chars {
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Debug,
+                format!(
+                    "Decoded {source_url} with replacement characters ({})",
+                    encoding.as_deref().unwrap_or("unknown")
+                ),
+            )
+            .await?;
+        }
+        match outcome {
+            ScanOutcome::NonText => {
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Debug,
+                    format!("Skipped flag scan for {source_url}: non-text content"),
+                )
+                .await?;
+            }
+            _ => {
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Debug,
+                    format!(
+                        "Scanned {source_url}: {match_count} match(es){}{}",
+                        if outcome == ScanOutcome::Partial {
+                            " (partial scan)"
+                        } else {
+                            ""
+                        },
+                        if truncated { " (truncated)" } else { "" }
+                    ),
+                )
+                .await?;
+            }
+        }
+        extras.matches = scan.matches;
+        extras.scan = Some(ScanInsert {
+            url: source_url.to_owned(),
+            host: host.to_owned(),
+            outcome,
+            truncated,
+            encoding,
+            replacement_chars,
+        });
+        Ok(match_count)
+    }
+
+    async fn attempt_render(&mut self, claim: &ClaimedUrl, url: &Url) -> RenderAttempt {
+        if !self.browser.can_render() {
+            return RenderAttempt::Unavailable;
+        }
+        let Some(gateway) = self.browser.gateway.clone() else {
+            return RenderAttempt::Unavailable;
+        };
+        let control = self.control;
+        let gate = self.gate;
+        if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+            return RenderAttempt::Cancelled;
+        }
+        let mut receiver = control.subscribe();
+        let acquire = gate.acquire();
+        tokio::pin!(acquire);
+        let permit = loop {
+            if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+                return RenderAttempt::Cancelled;
+            }
+            tokio::select! {
+                permit = &mut acquire => break permit,
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        break acquire.await;
+                    }
+                }
+            }
+        };
+        if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+            drop(permit);
+            return RenderAttempt::Cancelled;
+        }
+        let policy = Arc::new(RunRenderPolicy::new(
+            self.store,
+            self.emitter,
+            self.control,
+            self.pacer.as_ref(),
+            self.robots,
+            self.scope_info,
+            self.filters,
+            self.spec.request_delay_ms,
+            claim.depth,
+        ));
+        let render_request = RenderRequest {
+            url: url.clone(),
+            policy: Arc::clone(&policy) as Arc<dyn BrowserRequestPolicy + '_>,
+        };
+        let result = gateway.render(render_request).await;
+        drop(permit);
+        let redirect_links = policy.take_redirect_links();
+        let blocked_count = policy.blocked_count();
+        drop(policy);
+        if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+            return RenderAttempt::Cancelled;
+        }
+        match result {
+            Ok(outcome) => RenderAttempt::Success {
+                outcome,
+                redirect_links,
+                blocked_count,
+            },
+            Err(error) => {
+                let disabled_now = self.browser.record_failure(&error);
+                RenderAttempt::Failed {
+                    message: error.message().to_owned(),
+                    label: error.label(),
+                    disabled_now,
+                }
+            }
+        }
+    }
+
+    async fn process_always_claim(
+        &mut self,
+        claim: ClaimedUrl,
+        current_url: Url,
+    ) -> Result<ProcessOutcome, CrawlError> {
+        let current_host = current_url
+            .host_str()
+            .map(scope_host_key)
+            .unwrap_or_default();
+        let rules = match self
+            .rules_for(&current_url, &current_host, &claim.host)
+            .await?
+        {
+            RulesControl::Rules(rules) => rules,
+            RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
+                self.release_claim(&claim).await?;
+                return Ok(ProcessOutcome::Cancelled);
+            }
+            RulesControl::ClaimStopped(_) => {
+                let _ = self.release_claim(&claim).await;
+                return Ok(ProcessOutcome::Continue);
+            }
+            RulesControl::TargetExcluded => {
+                return self.skip_claimed(&claim, "target_host_excluded").await;
+            }
+        };
+        if let Some(rules) = &rules
+            && !rules.is_allowed(&current_url)
+        {
+            return self.skip_claimed(&claim, "robots_disallowed").await;
+        }
+        let attempt_started = now_timestamp();
+        let attempt = self.attempt_render(&claim, &current_url).await;
+        let attempt_finished = now_timestamp();
+        if self.control.is_cancelled() {
+            self.release_claim(&claim).await?;
+            return Ok(ProcessOutcome::Cancelled);
+        }
+        if self.control.is_host_excluded(&claim.host) || self.store.is_host_excluded(&claim.host)? {
+            return Ok(ProcessOutcome::Continue);
+        }
+        match attempt {
+            RenderAttempt::Cancelled => {
+                self.release_claim(&claim).await?;
+                if self.control.is_cancelled() {
+                    Ok(ProcessOutcome::Cancelled)
+                } else {
+                    Ok(ProcessOutcome::Continue)
+                }
+            }
+            RenderAttempt::Unavailable => {
+                let message = format!(
+                    "browser unavailable while rendering {current_url}: rendering is disabled for this run"
+                );
+                let _ = record_attempt(
+                    self.store,
+                    &claim,
+                    &attempt_started,
+                    &attempt_finished,
+                    "browser_unavailable",
+                    None,
+                    Some(message.clone()),
+                    None,
+                    None,
+                )
+                .await?;
+                let failed = self
+                    .store
+                    .fail_url_claim(
+                        &claim.url_key,
+                        &claim.lease_token,
+                        &message,
+                        None,
+                        &attempt_finished,
+                    )
+                    .await?;
+                if failed {
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        format!("Failed {current_url}: {message}"),
+                    )
+                    .await?;
+                }
+                Ok(ProcessOutcome::Continue)
+            }
+            RenderAttempt::Failed {
+                message,
+                label,
+                disabled_now,
+            } => {
+                let _ = record_attempt(
+                    self.store,
+                    &claim,
+                    &attempt_started,
+                    &attempt_finished,
+                    label,
+                    None,
+                    Some(message.clone()),
+                    None,
+                    None,
+                )
+                .await?;
+                let failed = self
+                    .store
+                    .fail_url_claim(
+                        &claim.url_key,
+                        &claim.lease_token,
+                        &message,
+                        None,
+                        &attempt_finished,
+                    )
+                    .await?;
+                if failed {
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        format!("Browser render failed for {current_url} ({label}): {message}"),
+                    )
+                    .await?;
+                }
+                if disabled_now {
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        "Browser rendering disabled after 2 browser crashes; remaining pages will fail with browser unavailable warnings.",
+                    )
+                    .await?;
+                }
+                Ok(ProcessOutcome::Continue)
+            }
+            RenderAttempt::Success {
+                outcome,
+                redirect_links,
+                blocked_count,
+            } => {
+                if outcome.top_level_blocked {
+                    let _ = record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "redirect",
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    let completion = UrlCompletion {
+                        http_status: None,
+                        content_type: None,
+                        body_size: None,
+                        final_url: Some(outcome.final_url.to_string()),
+                    };
+                    let extras = CommitExtras {
+                        raw_skipped: self.spec.save_raw_responses,
+                        ..CommitExtras::default()
+                    };
+                    let message = format!(
+                        "Browser navigation for {current_url} redirected to blocked target {} (recorded without fetching)",
+                        outcome.final_url
+                    );
+                    return self
+                        .commit_response(
+                            &claim,
+                            completion,
+                            redirect_links,
+                            Vec::new(),
+                            extras,
+                            Some(message),
+                        )
+                        .await;
+                }
+                let _ = record_attempt(
+                    self.store,
+                    &claim,
+                    &attempt_started,
+                    &attempt_finished,
+                    "rendered",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                let doc_url = outcome.final_url;
+                let doc_host = doc_url
+                    .host_str()
+                    .map(scope_host_key)
+                    .unwrap_or_else(|| claim.host.clone());
+                let source_url = doc_url.to_string();
+                let mut links = redirect_links;
+                let mut discovered = Vec::new();
+                if !outcome.dom.is_empty() {
+                    let extracted = extract_page(&outcome.dom, &doc_url);
+                    match self
+                        .build_discoveries(
+                            &claim,
+                            &source_url,
+                            &doc_host,
+                            extracted,
+                            &mut links,
+                            &mut discovered,
+                        )
+                        .await?
+                    {
+                        None => {}
+                        Some(WaitOutcome::Cancelled) => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                    }
+                }
+                let mut extras = CommitExtras::default();
+                if doc_host != claim.host {
+                    extras.final_page = Some(FinalPageAccount {
+                        url_key: crate::store::queries::url_key_for(&source_url),
+                        url: source_url.clone(),
+                        host: doc_host.clone(),
+                        depth: claim.depth,
+                    });
+                }
+                let match_count = if !self.compiled_flags.is_empty() {
+                    let scan = crate::flags::scan_html_page(
+                        self.compiled_flags,
+                        &source_url,
+                        &doc_host,
+                        &outcome.dom,
+                    );
+                    self.apply_scan_result(&source_url, &doc_host, scan, &mut extras)
+                        .await?
+                } else {
+                    0
+                };
+                extras.raw_skipped = self.spec.save_raw_responses;
+                let stage = self
+                    .stage_page_artifacts(
+                        &claim,
+                        &mut extras,
+                        None,
+                        Some((
+                            &doc_url,
+                            Some("text/html; charset=utf-8"),
+                            outcome.dom.as_bytes(),
+                            &doc_host,
+                        )),
+                    )
+                    .await?;
+                match stage {
+                    StageFlow::Continue => {}
+                    StageFlow::StaleLease => {
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                        {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        return Err(lease_lost());
+                    }
+                    StageFlow::ExcludedHost => {
+                        if !(self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?)
+                        {
+                            self.release_claim(&claim).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                }
+                if self.control.is_cancelled() {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Cancelled);
+                }
+                if self.control.is_host_excluded(&claim.host)
+                    || self.store.is_host_excluded(&claim.host)?
+                    || self.control.is_host_excluded(&doc_host)
+                    || self.store.is_host_excluded(&doc_host)?
+                {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    if !(self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?)
+                    {
+                        self.release_claim(&claim).await?;
+                    }
+                    return Ok(ProcessOutcome::Continue);
+                }
+                let completion = UrlCompletion {
+                    http_status: None,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    body_size: Some(outcome.dom.len() as u64),
+                    final_url: Some(source_url.clone()),
+                };
+                let blocked_note = if blocked_count > 0 {
+                    format!(", {blocked_count} browser requests blocked")
+                } else {
+                    String::new()
+                };
+                let message = format!(
+                    "Rendered {} via browser -> {} ({} links, {} new URLs, {} matches{blocked_note})",
+                    current_url,
+                    source_url,
+                    links.len(),
+                    discovered.len(),
+                    match_count
+                );
+                self.commit_response(&claim, completion, links, discovered, extras, Some(message))
+                    .await
+            }
+        }
+    }
+
+    async fn abandon_staged(&self, staged: &[StagedArtifact]) -> Result<(), CrawlError> {
+        for artifact in staged {
+            for error in cleanup_staged_artifact(self.store, artifact).await {
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Warn,
+                    format!("Failed to clean up staged artifact: {error}"),
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn commit_response(
@@ -816,9 +1569,18 @@ impl<'a> RunContext<'a> {
         completion: UrlCompletion,
         links: Vec<LinkRow>,
         discovered: Vec<DiscoveredItem>,
+        extras: CommitExtras,
         success_message: Option<String>,
     ) -> Result<ProcessOutcome, CrawlError> {
-        let commit = self
+        let had_matches = !extras.matches.is_empty() || extras.scan.is_some();
+        let staged_for_cleanup = extras.staged_artifacts.clone();
+        let completed_artifacts: Vec<String> = extras
+            .staged_artifacts
+            .iter()
+            .map(|artifact| artifact.artifact_id.clone())
+            .collect();
+        let had_files = !completed_artifacts.is_empty();
+        let commit_result = self
             .store
             .commit_page_result(PageCommitData {
                 url_key: claim.url_key.clone(),
@@ -828,25 +1590,44 @@ impl<'a> RunContext<'a> {
                 links,
                 discovered,
                 max_pages: self.filters.max_pages(),
+                matches: extras.matches,
+                scan: extras.scan,
+                raw_skipped: extras.raw_skipped,
+                completed_artifacts,
+                final_page: extras.final_page,
                 now: now_timestamp(),
             })
-            .await?;
+            .await;
+        let commit = match commit_result {
+            Ok(commit) => commit,
+            Err(error) => {
+                self.abandon_staged(&staged_for_cleanup).await?;
+                return Err(error);
+            }
+        };
         match commit.outcome {
             CommitOutcome::Committed => {
                 if let Some(message) = success_message {
                     emit_log(self.store, self.emitter, LogLevel::Info, message).await?;
                 }
+                let mut kinds = Vec::new();
                 if commit.inserted_links > 0 || commit.inserted_urls > 0 {
-                    emit_data_changed(
-                        self.store,
-                        self.emitter,
-                        vec![DataKind::Subdomains, DataKind::Links],
-                    )
-                    .await?;
+                    kinds.push(DataKind::Subdomains);
+                    kinds.push(DataKind::Links);
+                }
+                if had_matches {
+                    kinds.push(DataKind::Matches);
+                }
+                if had_files {
+                    kinds.push(DataKind::Files);
+                }
+                if !kinds.is_empty() {
+                    emit_data_changed(self.store, self.emitter, kinds).await?;
                 }
                 Ok(ProcessOutcome::Continue)
             }
             CommitOutcome::StaleLease => {
+                self.abandon_staged(&staged_for_cleanup).await?;
                 if self.control.is_host_excluded(&claim.host)
                     || self.store.is_host_excluded(&claim.host)?
                 {
@@ -856,6 +1637,12 @@ impl<'a> RunContext<'a> {
                 }
             }
             CommitOutcome::ExcludedHost => {
+                self.abandon_staged(&staged_for_cleanup).await?;
+                if !(self.control.is_host_excluded(&claim.host)
+                    || self.store.is_host_excluded(&claim.host)?)
+                {
+                    self.release_claim(claim).await?;
+                }
                 emit_log(
                     self.store,
                     self.emitter,
@@ -878,11 +1665,15 @@ impl<'a> RunContext<'a> {
         {
             return self.skip_claimed(&claim, reason).await;
         }
-        let mut current_url =
+        let current_url =
             Url::parse(&claim.canonical_url).map_err(|error| CrawlError::Storage {
                 path: None,
                 message: format!("stored canonical URL is invalid: {error}"),
             })?;
+        if self.spec.js_mode == JsMode::Always {
+            return self.process_always_claim(claim, current_url).await;
+        }
+        let mut current_url = current_url;
         let mut redirects_followed = 0_u32;
         let mut retries_in_hop = 0_u32;
         let mut redirect_links: Vec<LinkRow> = Vec::new();
@@ -992,20 +1783,250 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    let completion = UrlCompletion {
-                        http_status: Some(response.status),
-                        content_type: response.content_type.clone(),
-                        body_size: Some(response.body_size()),
-                        final_url: Some(response.url.to_string()),
-                    };
                     let source_url = current_url.to_string();
+                    let html_response = is_html_content_type(response.content_type.as_deref());
+                    let decoded_html = if html_response {
+                        Some(crate::flags::decode_body(
+                            response.content_type.as_deref(),
+                            &response.body,
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut render_extra_links: Vec<LinkRow> = Vec::new();
+                    let mut rendered: Option<(RenderOutcome, u64)> = None;
+                    if self.spec.js_mode == JsMode::Auto
+                        && html_response
+                        && (200..300).contains(&response.status)
+                        && decoded_html
+                            .as_ref()
+                            .is_some_and(|decoded| decoded.is_text && !decoded.text.is_empty())
+                        && crate::extract::is_js_shell(
+                            decoded_html
+                                .as_ref()
+                                .map(|decoded| decoded.text.as_str())
+                                .unwrap_or_default(),
+                        )
+                    {
+                        let render_attempt = self.attempt_render(&claim, &response.url).await;
+                        if self.control.is_cancelled() {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                        {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        match render_attempt {
+                            RenderAttempt::Cancelled => {
+                                self.release_claim(&claim).await?;
+                                if self.control.is_cancelled() {
+                                    return Ok(ProcessOutcome::Cancelled);
+                                }
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                            RenderAttempt::Success {
+                                outcome,
+                                redirect_links,
+                                blocked_count,
+                            } => {
+                                render_extra_links.extend(redirect_links);
+                                if outcome.top_level_blocked {
+                                    emit_log(
+                                        self.store,
+                                        self.emitter,
+                                        LogLevel::Warn,
+                                        format!(
+                                            "Browser navigation for {source_url} was blocked before reaching {}; keeping HTTP result",
+                                            outcome.final_url
+                                        ),
+                                    )
+                                    .await?;
+                                } else {
+                                    rendered = Some((outcome, blocked_count));
+                                }
+                            }
+                            RenderAttempt::Failed {
+                                message,
+                                label,
+                                disabled_now,
+                            } => {
+                                emit_log(
+                                    self.store,
+                                    self.emitter,
+                                    LogLevel::Warn,
+                                    format!(
+                                        "Browser render failed for {source_url} ({label}): {message}; keeping HTTP result"
+                                    ),
+                                )
+                                .await?;
+                                if disabled_now {
+                                    emit_log(
+                                        self.store,
+                                        self.emitter,
+                                        LogLevel::Warn,
+                                        "Browser rendering disabled after 2 browser crashes; continuing with HTTP.",
+                                    )
+                                    .await?;
+                                }
+                            }
+                            RenderAttempt::Unavailable => {
+                                if self.browser.mode == JsMode::Auto
+                                    && self.browser.unavailable
+                                    && !self.browser.disabled
+                                {
+                                    // The actionable warning is emitted once at run start.
+                                }
+                            }
+                        }
+                    }
                     let mut links = std::mem::take(&mut redirect_links);
+                    links.extend(render_extra_links);
                     let mut discovered = Vec::new();
-                    if is_html_content_type(response.content_type.as_deref())
+                    let mut extras = CommitExtras::default();
+                    let mut match_count = 0_usize;
+                    let message;
+
+                    if let Some((outcome, blocked_count)) = rendered {
+                        let doc_url = outcome.final_url;
+                        let doc_host = doc_url
+                            .host_str()
+                            .map(scope_host_key)
+                            .unwrap_or_else(|| current_host.clone());
+                        let final_url_text = doc_url.to_string();
+                        if !outcome.dom.is_empty() {
+                            let extracted = extract_page(&outcome.dom, &doc_url);
+                            match self
+                                .build_discoveries(
+                                    &claim,
+                                    &final_url_text,
+                                    &doc_host,
+                                    extracted,
+                                    &mut links,
+                                    &mut discovered,
+                                )
+                                .await?
+                            {
+                                None => {}
+                                Some(WaitOutcome::Cancelled) => {
+                                    self.release_claim(&claim).await?;
+                                    return Ok(ProcessOutcome::Cancelled);
+                                }
+                                Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
+                                    return Ok(ProcessOutcome::Continue);
+                                }
+                            }
+                        }
+                        if doc_host != claim.host {
+                            extras.final_page = Some(FinalPageAccount {
+                                url_key: crate::store::queries::url_key_for(&final_url_text),
+                                url: final_url_text.clone(),
+                                host: doc_host.clone(),
+                                depth: claim.depth,
+                            });
+                        }
+                        if !self.compiled_flags.is_empty() {
+                            let scan = crate::flags::scan_html_page(
+                                self.compiled_flags,
+                                &final_url_text,
+                                &doc_host,
+                                &outcome.dom,
+                            );
+                            match_count = self
+                                .apply_scan_result(&final_url_text, &doc_host, scan, &mut extras)
+                                .await?;
+                        }
+                        let stage = self
+                            .stage_page_artifacts(
+                                &claim,
+                                &mut extras,
+                                Some((
+                                    &response.body,
+                                    response.content_type.as_deref(),
+                                    &current_host,
+                                )),
+                                Some((
+                                    &doc_url,
+                                    Some("text/html; charset=utf-8"),
+                                    outcome.dom.as_bytes(),
+                                    &doc_host,
+                                )),
+                            )
+                            .await?;
+                        match stage {
+                            StageFlow::Continue => {}
+                            StageFlow::StaleLease => {
+                                if self.control.is_host_excluded(&claim.host)
+                                    || self.store.is_host_excluded(&claim.host)?
+                                {
+                                    return Ok(ProcessOutcome::Continue);
+                                }
+                                return Err(lease_lost());
+                            }
+                            StageFlow::ExcludedHost => {
+                                if !(self.control.is_host_excluded(&claim.host)
+                                    || self.store.is_host_excluded(&claim.host)?)
+                                {
+                                    self.release_claim(&claim).await?;
+                                }
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                        }
+                        if self.control.is_cancelled() {
+                            self.abandon_staged(&extras.staged_artifacts).await?;
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                            || self.control.is_host_excluded(&doc_host)
+                            || self.store.is_host_excluded(&doc_host)?
+                        {
+                            self.abandon_staged(&extras.staged_artifacts).await?;
+                            if !(self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?)
+                            {
+                                self.release_claim(&claim).await?;
+                            }
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        let blocked_note = if blocked_count > 0 {
+                            format!(", {blocked_count} browser requests blocked")
+                        } else {
+                            String::new()
+                        };
+                        message = format!(
+                            "Rendered {} via browser -> {} (HTTP {}, {} links, {} new URLs, {} matches{blocked_note})",
+                            response.url,
+                            final_url_text,
+                            response.status,
+                            links.len(),
+                            discovered.len(),
+                            match_count
+                        );
+                        let completion = UrlCompletion {
+                            http_status: Some(response.status),
+                            content_type: Some("text/html; charset=utf-8".to_owned()),
+                            body_size: Some(outcome.dom.len() as u64),
+                            final_url: Some(final_url_text),
+                        };
+                        return self
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                extras,
+                                Some(message),
+                            )
+                            .await;
+                    }
+
+                    if let Some(decoded) = &decoded_html
                         && !response.body.is_empty()
                     {
-                        let body = String::from_utf8_lossy(&response.body);
-                        let extracted = extract_page(&body, &response.url);
+                        let extracted = extract_page(&decoded.text, &response.url);
                         match self
                             .build_discoveries(
                                 &claim,
@@ -1027,16 +2048,98 @@ impl<'a> RunContext<'a> {
                             }
                         }
                     }
-                    let message = format!(
-                        "Fetched {} -> HTTP {} ({} bytes, {} links, {} new URLs)",
+                    if !self.compiled_flags.is_empty() {
+                        let scan = crate::flags::scan_http_page(
+                            self.compiled_flags,
+                            &source_url,
+                            &current_host,
+                            response.content_type.as_deref(),
+                            &response.body,
+                        );
+                        match_count = self
+                            .apply_scan_result(&source_url, &current_host, scan, &mut extras)
+                            .await?;
+                    }
+                    let selected_bytes: &[u8] = match &decoded_html {
+                        Some(decoded) => decoded.text.as_bytes(),
+                        None => &response.body,
+                    };
+                    let mirror_content_type = if decoded_html.is_some() {
+                        match crate::flags::parse_mime(response.content_type.as_deref()).as_deref()
+                        {
+                            Some("application/xhtml+xml") => {
+                                Some("application/xhtml+xml; charset=utf-8".to_owned())
+                            }
+                            _ => Some("text/html; charset=utf-8".to_owned()),
+                        }
+                    } else {
+                        response.content_type.clone()
+                    };
+                    let stage = self
+                        .stage_page_artifacts(
+                            &claim,
+                            &mut extras,
+                            Some((
+                                &response.body,
+                                response.content_type.as_deref(),
+                                &current_host,
+                            )),
+                            Some((
+                                &response.url,
+                                mirror_content_type.as_deref(),
+                                selected_bytes,
+                                &current_host,
+                            )),
+                        )
+                        .await?;
+                    match stage {
+                        StageFlow::Continue => {}
+                        StageFlow::StaleLease => {
+                            if self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?
+                            {
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                            return Err(lease_lost());
+                        }
+                        StageFlow::ExcludedHost => {
+                            if !(self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?)
+                            {
+                                self.release_claim(&claim).await?;
+                            }
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                    }
+                    if self.control.is_cancelled() {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
+                    }
+                    let completion = UrlCompletion {
+                        http_status: Some(response.status),
+                        content_type: response.content_type.clone(),
+                        body_size: Some(response.body_size()),
+                        final_url: Some(response.url.to_string()),
+                    };
+                    message = format!(
+                        "Fetched {} -> HTTP {} ({} bytes, {} links, {} new URLs, {} matches)",
                         response.url,
                         response.status,
                         response.body_size(),
                         links.len(),
-                        discovered.len()
+                        discovered.len(),
+                        match_count
                     );
                     return self
-                        .commit_response(&claim, completion, links, discovered, Some(message))
+                        .commit_response(
+                            &claim,
+                            completion,
+                            links,
+                            discovered,
+                            extras,
+                            Some(message),
+                        )
                         .await;
                 }
                 AttemptOutcome::Redirect { status, target } => {
@@ -1103,7 +2206,14 @@ impl<'a> RunContext<'a> {
                         let mut links = std::mem::take(&mut redirect_links);
                         links.push(redirect_link);
                         return self
-                            .commit_response(&claim, completion, links, Vec::new(), Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                Vec::new(),
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     if self.control.is_host_excluded(&target_host)
@@ -1123,6 +2233,7 @@ impl<'a> RunContext<'a> {
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::ExcludedHost,
                             redirect_hops: 0,
+                            css_depth: 0,
                         }];
                         let message = format!(
                             "Redirect to excluded target {target_url} recorded without fetching"
@@ -1130,7 +2241,14 @@ impl<'a> RunContext<'a> {
                         let mut links = std::mem::take(&mut redirect_links);
                         links.push(redirect_link);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     if let Precheck::Skip(reason) =
@@ -1150,11 +2268,19 @@ impl<'a> RunContext<'a> {
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::Skip(reason.to_owned()),
                             redirect_hops: 0,
+                            css_depth: 0,
                         }];
                         let message = format!("Redirect target {target_url} skipped: {reason}");
                         let links = std::mem::take(&mut redirect_links);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     let target_rules = match self
@@ -1184,6 +2310,7 @@ impl<'a> RunContext<'a> {
                                 kind: UrlKind::Page,
                                 disposition: DiscoveryDisposition::ExcludedHost,
                                 redirect_hops: 0,
+                                css_depth: 0,
                             }];
                             let message = format!(
                                 "Redirect to excluded target {target_url} recorded without fetching"
@@ -1196,6 +2323,7 @@ impl<'a> RunContext<'a> {
                                     completion,
                                     links,
                                     discovered,
+                                    CommitExtras::default(),
                                     Some(message),
                                 )
                                 .await;
@@ -1218,13 +2346,21 @@ impl<'a> RunContext<'a> {
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::Skip("robots_disallowed".to_owned()),
                             redirect_hops: 0,
+                            css_depth: 0,
                         }];
                         let message = format!(
                             "Redirect target {target_url} disallowed by robots.txt; skipped"
                         );
                         let links = std::mem::take(&mut redirect_links);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     let followed_hops = claim.redirect_hops.saturating_add(redirects_followed);
@@ -1275,13 +2411,21 @@ impl<'a> RunContext<'a> {
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::Eligible,
                             redirect_hops: followed_hops.saturating_add(1),
+                            css_depth: 0,
                         }];
                         let message =
                             format!("Redirect to in-scope host {target_host}; queued {target_url}");
                         let mut links = std::mem::take(&mut redirect_links);
                         links.push(redirect_link);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     redirect_links.push(redirect_link);
@@ -1484,13 +2628,536 @@ impl<'a> RunContext<'a> {
             }
         }
     }
+
+    async fn process_asset_claim(
+        &mut self,
+        claim: ClaimedUrl,
+    ) -> Result<ProcessOutcome, CrawlError> {
+        let mut current_url =
+            Url::parse(&claim.canonical_url).map_err(|error| CrawlError::Storage {
+                path: None,
+                message: format!("stored canonical asset URL is invalid: {error}"),
+            })?;
+        if let Some(reason) = self.filters.pattern_precheck(&claim.canonical_url) {
+            return self.skip_claimed(&claim, reason).await;
+        }
+        let mut current_host = claim.host.clone();
+        let mut redirects_followed = 0_u32;
+        let mut retries_in_hop = 0_u32;
+        loop {
+            if self.control.is_cancelled() {
+                self.release_claim(&claim).await?;
+                return Ok(ProcessOutcome::Cancelled);
+            }
+            if self.control.is_host_excluded(&claim.host)
+                || self.store.is_host_excluded(&claim.host)?
+            {
+                return Ok(ProcessOutcome::Continue);
+            }
+            if current_host != claim.host
+                && (self.control.is_host_excluded(&current_host)
+                    || self.store.is_host_excluded(&current_host)?)
+            {
+                return self.skip_claimed(&claim, "target_host_excluded").await;
+            }
+            let rules = match self
+                .rules_for(&current_url, &current_host, &claim.host)
+                .await?
+            {
+                RulesControl::Rules(rules) => rules,
+                RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Cancelled);
+                }
+                RulesControl::ClaimStopped(_) => return Ok(ProcessOutcome::Continue),
+                RulesControl::TargetExcluded => {
+                    return self.skip_claimed(&claim, "target_host_excluded").await;
+                }
+            };
+            if let Some(rules) = &rules
+                && !rules.is_allowed(&current_url)
+            {
+                return self.skip_claimed(&claim, "robots_disallowed").await;
+            }
+            let delay = self.effective_delay(rules.as_ref());
+            let origin = origin_key(&current_url);
+            let attempt_started = now_timestamp();
+            let outcome = match fetch_once_controlled(
+                self.fetcher,
+                &current_url,
+                self.control,
+                &current_host,
+                self.gate,
+                &self.pacer,
+                &origin,
+                delay,
+            )
+            .await?
+            {
+                FetchStep::Cancelled => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Cancelled);
+                }
+                FetchStep::HostExcluded => return Ok(ProcessOutcome::Continue),
+                FetchStep::Outcome(outcome) => outcome,
+            };
+            let attempt_finished = now_timestamp();
+            match outcome {
+                AttemptOutcome::Response(response) => {
+                    if !record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "response",
+                        Some(response.status),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let completion = UrlCompletion {
+                        http_status: Some(response.status),
+                        content_type: response.content_type.clone(),
+                        body_size: Some(response.body_size()),
+                        final_url: Some(response.url.to_string()),
+                    };
+                    if !(200..300).contains(&response.status) {
+                        let message = format!(
+                            "Fetched asset {} -> HTTP {} (not mirrored)",
+                            response.url, response.status
+                        );
+                        return self
+                            .commit_response(
+                                &claim,
+                                completion,
+                                Vec::new(),
+                                Vec::new(),
+                                CommitExtras::default(),
+                                Some(message),
+                            )
+                            .await;
+                    }
+                    let mut discovered = Vec::new();
+                    let mime = crate::flags::parse_mime(response.content_type.as_deref());
+                    if mime.as_deref() == Some("text/css")
+                        && claim.css_depth < crate::extract::css::MAX_CSS_RECURSION_DEPTH
+                        && !response.body.is_empty()
+                    {
+                        let decoded = crate::flags::decode_body(
+                            response.content_type.as_deref(),
+                            &response.body,
+                        );
+                        let mut seen_refs = HashSet::new();
+                        for raw_reference in crate::extract::extract_css_urls(&decoded.text) {
+                            let trimmed = raw_reference.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(joined) = response.url.join(trimmed) else {
+                                continue;
+                            };
+                            let Ok(canonical) = canonicalize_url(joined.as_str()) else {
+                                continue;
+                            };
+                            if !is_in_scope(self.scope_info, &canonical) {
+                                continue;
+                            }
+                            let canonical_url = canonical.to_string();
+                            if !seen_refs.insert(canonical_url.clone()) {
+                                continue;
+                            }
+                            let host = canonical.host_str().map(scope_host_key).unwrap_or_default();
+                            match self
+                                .target_disposition(
+                                    &canonical,
+                                    &host,
+                                    claim.depth,
+                                    UrlKind::Asset,
+                                    &claim.host,
+                                )
+                                .await?
+                            {
+                                TargetCheck::Disposition(disposition) => {
+                                    discovered.push(DiscoveredItem {
+                                        original_url: canonical_url.clone(),
+                                        canonical_url,
+                                        host,
+                                        depth: claim.depth,
+                                        kind: UrlKind::Asset,
+                                        disposition,
+                                        redirect_hops: 0,
+                                        css_depth: claim.css_depth.saturating_add(1),
+                                    });
+                                }
+                                TargetCheck::ClaimStopped(WaitOutcome::Cancelled) => {
+                                    self.release_claim(&claim).await?;
+                                    return Ok(ProcessOutcome::Cancelled);
+                                }
+                                TargetCheck::ClaimStopped(_) => {
+                                    return Ok(ProcessOutcome::Continue);
+                                }
+                            }
+                        }
+                    }
+                    let mut extras = CommitExtras::default();
+                    if self.spec.mirror_site {
+                        let mirror_result = crate::outputs::mirror::stage_mirrored_asset(
+                            self.store,
+                            &claim,
+                            &response.url,
+                            response.content_type.as_deref(),
+                            &response.body,
+                            &current_host,
+                        )
+                        .await;
+                        match mirror_result {
+                            Ok(StageOutcome::Staged(staged)) => {
+                                extras.staged_artifacts.push(staged);
+                            }
+                            Ok(StageOutcome::StaleLease) => {
+                                self.abandon_staged(&extras.staged_artifacts).await?;
+                                if self.control.is_host_excluded(&claim.host)
+                                    || self.store.is_host_excluded(&claim.host)?
+                                {
+                                    return Ok(ProcessOutcome::Continue);
+                                }
+                                return Err(lease_lost());
+                            }
+                            Ok(StageOutcome::ExcludedHost) => {
+                                self.abandon_staged(&extras.staged_artifacts).await?;
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                            Err(CrawlError::InvalidConfig { field, .. })
+                                if field == "mirror_path" =>
+                            {
+                                emit_log(
+                                    self.store,
+                                    self.emitter,
+                                    LogLevel::Warn,
+                                    format!(
+                                        "Skipping mirror for unsafe asset URL path: {}",
+                                        response.url
+                                    ),
+                                )
+                                .await?;
+                            }
+                            Err(error) => {
+                                self.abandon_staged(&extras.staged_artifacts).await?;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    if self.control.is_cancelled() {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
+                    }
+                    if self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?
+                        || self.control.is_host_excluded(&current_host)
+                        || self.store.is_host_excluded(&current_host)?
+                    {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        if !(self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?)
+                        {
+                            self.release_claim(&claim).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let message = format!(
+                        "Fetched asset {} -> HTTP {} ({} bytes, {} new assets)",
+                        response.url,
+                        response.status,
+                        response.body_size(),
+                        discovered.len()
+                    );
+                    return self
+                        .commit_response(
+                            &claim,
+                            completion,
+                            Vec::new(),
+                            discovered,
+                            extras,
+                            Some(message),
+                        )
+                        .await;
+                }
+                AttemptOutcome::Redirect { status, target } => {
+                    if !record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "redirect",
+                        Some(status),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let target = match canonicalize_url(target.as_str()) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            let message = format!("invalid redirect target: {error}");
+                            let failed = self
+                                .store
+                                .fail_url_claim(
+                                    &claim.url_key,
+                                    &claim.lease_token,
+                                    &message,
+                                    Some(status),
+                                    &attempt_finished,
+                                )
+                                .await?;
+                            if failed {
+                                emit_log(self.store, self.emitter, LogLevel::Error, message)
+                                    .await?;
+                            }
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                    };
+                    if !is_in_scope(self.scope_info, &target) {
+                        return self.skip_claimed(&claim, "external_redirect").await;
+                    }
+                    if let Some(reason) = self.filters.pattern_precheck(target.as_str()) {
+                        return self.skip_claimed(&claim, reason).await;
+                    }
+                    let target_host = target.host_str().map(scope_host_key).unwrap_or_default();
+                    if self.control.is_host_excluded(&target_host)
+                        || self.store.is_host_excluded(&target_host)?
+                    {
+                        return self.skip_claimed(&claim, "target_host_excluded").await;
+                    }
+                    let followed_hops = claim.redirect_hops.saturating_add(redirects_followed);
+                    if followed_hops >= MAX_REDIRECT_HOPS as u32 {
+                        let message = format!("redirect limit exceeded ({MAX_REDIRECT_HOPS} hops)");
+                        let failed = self
+                            .store
+                            .fail_url_claim(
+                                &claim.url_key,
+                                &claim.lease_token,
+                                &message,
+                                Some(status),
+                                &attempt_finished,
+                            )
+                            .await?;
+                        if failed {
+                            emit_log(self.store, self.emitter, LogLevel::Warn, message).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    redirects_followed += 1;
+                    retries_in_hop = 0;
+                    current_url = target;
+                    current_host = target_host;
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Debug,
+                        format!("Following asset redirect {status} to {current_url}"),
+                    )
+                    .await?;
+                }
+                AttemptOutcome::Retryable(failure) => {
+                    retries_in_hop += 1;
+                    if retries_in_hop >= MAX_ATTEMPTS {
+                        let summary = failure.summary();
+                        let message = format!(
+                            "{summary} after {MAX_ATTEMPTS} attempts: {}",
+                            failure.message
+                        );
+                        if !record_attempt(
+                            self.store,
+                            &claim,
+                            &attempt_started,
+                            &attempt_finished,
+                            "retry_exhausted",
+                            failure.status,
+                            Some(summary),
+                            None,
+                            None,
+                        )
+                        .await?
+                        {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        let failed = self
+                            .store
+                            .fail_url_claim(
+                                &claim.url_key,
+                                &claim.lease_token,
+                                &message,
+                                failure.status,
+                                &attempt_finished,
+                            )
+                            .await?;
+                        if failed {
+                            emit_log(self.store, self.emitter, LogLevel::Error, message).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let delay = failure
+                        .retry_after
+                        .unwrap_or_else(|| {
+                            jittered_backoff(
+                                retries_in_hop,
+                                jitter_seed(&attempt_finished, &claim.url_key, retries_in_hop),
+                            )
+                        })
+                        .min(MAX_RETRY_AFTER);
+                    let next_attempt_at = timestamp_after(&attempt_finished, delay);
+                    let summary = failure.summary();
+                    if !record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "retry",
+                        failure.status,
+                        Some(summary.clone()),
+                        Some(delay),
+                        Some(next_attempt_at),
+                    )
+                    .await?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        format!(
+                            "Asset attempt {retries_in_hop}/{MAX_ATTEMPTS} for {current_url} failed ({summary}); retrying in {} ms",
+                            delay.as_millis()
+                        ),
+                    )
+                    .await?;
+                    match wait_duration(delay, self.control, &claim.host).await {
+                        WaitOutcome::Cancelled => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        WaitOutcome::HostExcluded => return Ok(ProcessOutcome::Continue),
+                        WaitOutcome::Ready => {}
+                    }
+                }
+                AttemptOutcome::Challenge(signal) => {
+                    let reason_label = challenge_reason_label(signal.reason);
+                    if !record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "challenge",
+                        Some(signal.status),
+                        Some(format!("{reason_label}: {}", signal.evidence)),
+                        None,
+                        None,
+                    )
+                    .await?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    if self.spec.browser_fallback_enabled {
+                        let message = format!(
+                            "Challenge detected for asset {current_url} ({reason_label}): {}; browser verification is not available in this stage",
+                            signal.evidence
+                        );
+                        let failed = self
+                            .store
+                            .fail_url_claim(
+                                &claim.url_key,
+                                &claim.lease_token,
+                                &message,
+                                Some(signal.status),
+                                &attempt_finished,
+                            )
+                            .await?;
+                        if failed {
+                            emit_log(self.store, self.emitter, LogLevel::Warn, message).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let skipped = self
+                        .store
+                        .skip_url_claim(
+                            &claim.url_key,
+                            &claim.lease_token,
+                            "blocked_challenge",
+                            &attempt_finished,
+                        )
+                        .await?;
+                    if skipped {
+                        emit_log(
+                            self.store,
+                            self.emitter,
+                            LogLevel::Warn,
+                            format!(
+                                "Challenge detected for asset {current_url} ({reason_label}): {}; browser fallback disabled, URL skipped",
+                                signal.evidence
+                            ),
+                        )
+                        .await?;
+                    }
+                    return Ok(ProcessOutcome::Continue);
+                }
+                AttemptOutcome::Failure(failure) => {
+                    let outcome_label = match failure.kind {
+                        FetchFailureKind::BodyTooLarge => "body_too_large",
+                        FetchFailureKind::InvalidRedirect => "invalid_redirect",
+                    };
+                    if !record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        outcome_label,
+                        None,
+                        Some(failure.message.clone()),
+                        None,
+                        None,
+                    )
+                    .await?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let failed = self
+                        .store
+                        .fail_url_claim(
+                            &claim.url_key,
+                            &claim.lease_token,
+                            &failure.message,
+                            None,
+                            &attempt_finished,
+                        )
+                        .await?;
+                    if failed {
+                        emit_log(self.store, self.emitter, LogLevel::Error, failure.message)
+                            .await?;
+                    }
+                    return Ok(ProcessOutcome::Continue);
+                }
+            }
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     store: &Store,
     run_dir: &Path,
     spec: &CrawlRunSpec,
     secrets: &RunSecrets,
+    compiled_flags: &CompiledPatternSets,
+    browser: &mut BrowserRuntime,
     gate: &Arc<RequestGate>,
     emitter: &EventEmitter,
     control: &RunControl,
@@ -1501,6 +3168,41 @@ async fn run_supervisor(
         .await?;
     emit_state_changed(store, emitter, RunState::Running, None, None, &started_at).await?;
     emit_log(store, emitter, LogLevel::Info, "Run started").await?;
+    if spec.js_mode == JsMode::Auto && browser.gateway.is_none() {
+        emit_log(
+            store,
+            emitter,
+            LogLevel::Warn,
+            "No Chromium browser detected (Chrome, Edge, or Chromium); JavaScript app shells will be crawled over HTTP without rendering. Install Chrome, Edge, or Chromium to enable rendering.",
+        )
+        .await?;
+    } else if let Some(version) = &browser.version {
+        emit_log(
+            store,
+            emitter,
+            LogLevel::Info,
+            format!("Detected browser: {version}"),
+        )
+        .await?;
+    }
+    if !compiled_flags.is_empty() {
+        let summaries = compiled_flags
+            .summaries()
+            .into_iter()
+            .map(|(name, count)| format!("{name} ({count} patterns)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        emit_log(
+            store,
+            emitter,
+            LogLevel::Info,
+            format!(
+                "Flag scanning configured: {} pattern sets ({summaries})",
+                compiled_flags.set_count()
+            ),
+        )
+        .await?;
+    }
     let running_progress = store.snapshot()?.progress;
     let progress_at = now_timestamp();
     emit_progress(
@@ -1541,10 +3243,12 @@ async fn run_supervisor(
         spec,
         scope_info: &scope_info,
         filters: &filters,
+        compiled_flags,
         fetcher: &fetcher,
         robots: robots.as_ref(),
         gate,
-        pacer: OriginPacer::new(),
+        pacer: Arc::new(OriginPacer::new()),
+        browser,
     };
 
     let mut cancelled = false;
@@ -1556,10 +3260,15 @@ async fn run_supervisor(
         let lease_token = Uuid::now_v7().to_string();
         let claim_now = now_timestamp();
         let lease_expires_at = timestamp_after(&claim_now, LEASE_DURATION);
-        let Some(claim) = store
+        let mut claim = store
             .claim_next_url(&lease_token, &claim_now, &lease_expires_at)
-            .await?
-        else {
+            .await?;
+        if claim.is_none() && spec.mirror_site {
+            claim = store
+                .claim_next_asset(&lease_token, &claim_now, &lease_expires_at)
+                .await?;
+        }
+        let Some(claim) = claim else {
             break;
         };
         if control.is_cancelled() {
@@ -1573,7 +3282,11 @@ async fn run_supervisor(
                 .await;
             continue;
         }
-        match context.process_claim(claim).await? {
+        let outcome = match claim.kind {
+            UrlKind::Asset => context.process_asset_claim(claim).await?,
+            UrlKind::Page => context.process_claim(claim).await?,
+        };
+        match outcome {
             ProcessOutcome::Continue => {
                 let progress = store.snapshot()?.progress;
                 let progress_at = now_timestamp();
@@ -1744,4 +3457,159 @@ fn jitter_seed(attempt_finished: &str, url_key: &str, attempt: u32) -> u64 {
         seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
     }
     seed ^ u64::from(attempt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::queries::{PendingArtifact, PendingArtifactOutcome};
+
+    struct TestRunDir(PathBuf);
+
+    impl Drop for TestRunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn excluded_cross_host_commit_releases_still_active_claim() {
+        let run_dir =
+            std::env::temp_dir().join(format!("mc-run-commit-excluded-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let _cleanup = TestRunDir(run_dir.clone());
+        let spec = CrawlRunSpec {
+            run_id: Some("01900000-0000-7000-8000-000000000201".to_owned()),
+            root_url: "http://example.test/".to_owned(),
+            js_mode: JsMode::Never,
+            ..CrawlRunSpec::default()
+        };
+        let store = Store::open_in_run_dir(&run_dir).expect("store");
+        store
+            .initialize_run(NewRun {
+                run_id: spec.run_id.clone().expect("run id"),
+                site_id: spec.site_id.clone(),
+                batch_id: spec.batch_id.clone(),
+                original_root_url: spec.root_url.clone(),
+                config: spec.snapshot().expect("snapshot"),
+                created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+            })
+            .await
+            .expect("initialize run");
+        let claim = store
+            .claim_next_url(
+                "lease-token",
+                "2026-12-16T00:00:01.000Z",
+                "2026-12-16T00:05:01.000Z",
+            )
+            .await
+            .expect("claim root")
+            .expect("root queued");
+        let relative_path = "mirror/blog.example.test~p80/landing.html";
+        let temp_path = "mirror/blog.example.test~p80/.tmp-artifact";
+        assert_eq!(
+            store
+                .begin_pending_artifact(PendingArtifact {
+                    artifact_id: "pending-artifact".to_owned(),
+                    url_key: claim.url_key.clone(),
+                    lease_token: claim.lease_token.clone(),
+                    host: "blog.example.test".to_owned(),
+                    kind: "mirror".to_owned(),
+                    relative_path: relative_path.to_owned(),
+                    temp_path: Some(temp_path.to_owned()),
+                    sha256: "abc".to_owned(),
+                    size_bytes: 3,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    created_at: "2026-12-16T00:00:01.000Z".to_owned(),
+                })
+                .await
+                .expect("begin pending"),
+            PendingArtifactOutcome::Inserted
+        );
+        let excluded = store
+            .exclude_host(
+                "blog.example.test",
+                "example.test",
+                "2026-12-16T00:00:02.000Z",
+            )
+            .await
+            .expect("exclude blog");
+        assert_eq!(excluded.pending_artifacts.len(), 1);
+
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let emitter = EventEmitter::new(spec.run_id.clone().expect("run id"), events_tx, 0);
+        let control = RunControl::new();
+        let scope_info =
+            crate::url_scope::resolve_scope_for_url(&Url::parse(&spec.root_url).expect("root url"))
+                .expect("scope");
+        let filters = FrontierPolicy::new(&spec).expect("filters");
+        let compiled_flags = CompiledPatternSets::compile(&spec.pattern_sets).expect("flags");
+        let fetcher = HttpSession::for_robots(&spec).expect("fetcher");
+        let gate = RequestGate::new(1);
+        let pacer = Arc::new(OriginPacer::new());
+        let mut browser = BrowserRuntime {
+            mode: JsMode::Never,
+            gateway: None,
+            version: None,
+            unavailable: false,
+            crashes: 0,
+            disabled: false,
+            disabled_warning_emitted: false,
+        };
+        let context = RunContext {
+            store: &store,
+            emitter: &emitter,
+            control: &control,
+            spec: &spec,
+            scope_info: &scope_info,
+            filters: &filters,
+            compiled_flags: &compiled_flags,
+            fetcher: &fetcher,
+            robots: None,
+            gate: &gate,
+            pacer,
+            browser: &mut browser,
+        };
+        let extras = CommitExtras {
+            staged_artifacts: vec![StagedArtifact {
+                artifact_id: "pending-artifact".to_owned(),
+                relative_path: relative_path.to_owned(),
+                temp_path: Some(temp_path.to_owned()),
+            }],
+            ..CommitExtras::default()
+        };
+        let outcome = context
+            .commit_response(
+                &claim,
+                UrlCompletion {
+                    http_status: Some(200),
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    body_size: Some(3),
+                    final_url: Some("http://blog.example.test/landing".to_owned()),
+                },
+                Vec::new(),
+                Vec::new(),
+                extras,
+                Some("rendered".to_owned()),
+            )
+            .await
+            .expect("commit response");
+        assert!(matches!(outcome, ProcessOutcome::Continue));
+        let query_key = claim.url_key.clone();
+        let row = store
+            .read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT state, lease_token FROM urls WHERE url_key = ?1",
+                        rusqlite::params![query_key],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .map_err(|error| CrawlError::Storage {
+                        path: None,
+                        message: error.to_string(),
+                    })
+            })
+            .expect("query claim row");
+        assert_eq!(row, ("queued".to_owned(), None));
+    }
 }
