@@ -1296,6 +1296,9 @@ async fn list_runs_filters_every_state_by_host_and_paginates_newest_first() {
                 excluded: 0,
                 pages_per_second: Some(1.5),
                 active_hosts: 1,
+                in_flight_requests: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
             },
             pending_verification: None,
         };
@@ -2379,6 +2382,9 @@ async fn resume_failure_restores_paused_state_and_does_not_lower_last_event_seq(
         excluded: 0,
         pages_per_second: Some(2.5),
         active_hosts: 1,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     };
     manager
         .db()

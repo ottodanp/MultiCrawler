@@ -24,6 +24,9 @@ fn progress(done: u64) -> RunProgress {
         excluded: 0,
         pages_per_second: None,
         active_hosts: 1,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     }
 }
 
@@ -116,6 +119,9 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored_by_seq_fence() {
         excluded: 9,
         pages_per_second: Some(99.0),
         active_hosts: 9,
+        in_flight_requests: 7,
+        downloaded_bytes: 700,
+        uploaded_bytes: 70,
     };
     assert!(
         !db.update_run_progress(&run_id, 3, stale_paused_progress)
@@ -209,6 +215,9 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored_by_seq_fence() {
         excluded: 99,
         pages_per_second: Some(123.0),
         active_hosts: 99,
+        in_flight_requests: 9,
+        downloaded_bytes: 900,
+        uploaded_bytes: 90,
     };
     assert!(
         !db.update_run_progress(&run_id, 6, stale_progress.clone())
@@ -237,6 +246,117 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored_by_seq_fence() {
     let final_run = db.get_run(&run_id).await.expect("get").expect("row");
     assert_eq!(final_run.state, RunState::Completed);
     assert_eq!(final_run.progress, final_progress);
+}
+
+#[tokio::test]
+async fn live_telemetry_fields_are_ignored_by_app_db_updates_and_history_reports_zero() {
+    let temp = TempDir::new("db-telemetry-ignored");
+    let (db, run_id) = seeded_run(&temp).await;
+    let at = "2026-12-17T00:00:01.000Z";
+    let live_progress = RunProgress {
+        queued: 1,
+        in_flight: 2,
+        done: 3,
+        failed: 1,
+        skipped: 0,
+        excluded: 1,
+        pages_per_second: Some(4.5),
+        active_hosts: 2,
+        in_flight_requests: 7,
+        downloaded_bytes: 4096,
+        uploaded_bytes: 1024,
+    };
+    assert!(
+        db.update_run_progress(&run_id, 1, live_progress.clone())
+            .await
+            .expect("live progress event applies durable counters")
+    );
+    let stored = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(stored.state, RunState::Queued);
+    assert_eq!(stored.last_event_seq, 1);
+    assert_eq!(stored.progress.queued, 1);
+    assert_eq!(stored.progress.in_flight, 2);
+    assert_eq!(stored.progress.done, 3);
+    assert_eq!(stored.progress.failed, 1);
+    assert_eq!(stored.progress.excluded, 1);
+    assert_eq!(stored.progress.pages_per_second, Some(4.5));
+    assert_eq!(stored.progress.active_hosts, 2);
+    assert_eq!(
+        (
+            stored.progress.in_flight_requests,
+            stored.progress.downloaded_bytes,
+            stored.progress.uploaded_bytes
+        ),
+        (0, 0, 0),
+        "app-DB rows never persist live-only telemetry fields"
+    );
+
+    // A stale progress event with different telemetry cannot overwrite the
+    // durable counters or advance the fence.
+    let stale = RunProgress {
+        done: 99,
+        in_flight_requests: 55,
+        downloaded_bytes: 55_000,
+        uploaded_bytes: 5_500,
+        ..live_progress
+    };
+    assert!(
+        !db.update_run_progress(&run_id, 1, stale)
+            .await
+            .expect("stale progress event")
+    );
+    let unchanged = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(unchanged.progress.done, 3);
+    assert_eq!(unchanged.last_event_seq, 1);
+
+    let finished_progress = RunProgress {
+        queued: 0,
+        in_flight: 0,
+        done: 4,
+        failed: 1,
+        skipped: 0,
+        excluded: 1,
+        pages_per_second: Some(2.0),
+        active_hosts: 1,
+        in_flight_requests: 0,
+        downloaded_bytes: 96_000,
+        uploaded_bytes: 9_600,
+    };
+    assert!(
+        db.finish_run_from_event(&run_id, 2, RunState::Completed, finished_progress, at)
+            .await
+            .expect("terminal finish applies durable counters")
+    );
+    let completed = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.last_event_seq, 2);
+    assert_eq!(completed.progress.done, 4);
+    assert_eq!(completed.progress.failed, 1);
+    assert_eq!(completed.progress.excluded, 1);
+    assert_eq!(completed.progress.pages_per_second, Some(2.0));
+    assert_eq!(
+        (
+            completed.progress.in_flight_requests,
+            completed.progress.downloaded_bytes,
+            completed.progress.uploaded_bytes
+        ),
+        (0, 0, 0),
+        "completed history reports zero telemetry per contract"
+    );
+    assert!(
+        !db.update_run_progress(&run_id, 2, live_progress)
+            .await
+            .expect("stale progress after finish")
+    );
+    assert!(
+        !db.finish_run_from_event(&run_id, 3, RunState::Failed, RunProgress::default(), at)
+            .await
+            .expect("late finish after terminal")
+    );
+    let still_completed = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(still_completed.state, RunState::Completed);
+    assert_eq!(still_completed.progress.done, 4);
+    assert_eq!(still_completed.last_event_seq, 2);
 }
 
 #[tokio::test]

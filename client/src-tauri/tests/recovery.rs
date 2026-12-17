@@ -601,6 +601,9 @@ async fn paused_rows_survive_missing_and_corrupt_stores_while_queued_rows_interr
         excluded: 0,
         pages_per_second: None,
         active_hosts: 1,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     };
     db.sync_run_snapshot(
         &paused_missing_id,
@@ -636,6 +639,9 @@ async fn paused_rows_survive_missing_and_corrupt_stores_while_queued_rows_interr
         excluded: 0,
         pages_per_second: Some(1.25),
         active_hosts: 1,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     };
     db.sync_run_snapshot(
         &paused_corrupt_id,
