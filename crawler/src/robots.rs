@@ -263,23 +263,26 @@ impl RobotsLoader {
         loop {
             attempts += 1;
             let origin = origin_key(url);
-            if let Some((pacer, delay)) = pacing {
-                let remaining = pacer.remaining(&origin, delay);
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
+            let permit = loop {
+                if let Some((pacer, delay)) = pacing {
+                    pacer.wait_until_due_uncontrolled(&origin, delay).await;
                 }
-            }
-            let permit = match gate {
-                Some(gate) => Some(gate.acquire().await),
-                None => None,
+                let permit = match gate {
+                    Some(gate) => Some(gate.acquire().await),
+                    None => None,
+                };
+                if let Some((pacer, delay)) = pacing
+                    && let Some(remaining) = pacer.try_reserve(&origin, delay)
+                {
+                    drop(permit);
+                    let sleep_for = remaining
+                        .min(Duration::from_millis(25))
+                        .max(Duration::from_millis(1));
+                    tokio::time::sleep(sleep_for).await;
+                    continue;
+                }
+                break permit;
             };
-            if let Some((pacer, delay)) = pacing {
-                let remaining = pacer.remaining(&origin, delay);
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
-                pacer.mark(&origin);
-            }
             let outcome = self
                 .session
                 .fetch_once_truncated(url, ROBOTS_BODY_LIMIT)

@@ -1,11 +1,16 @@
 //! Recursive BFS supervisor, event bridge, cancellation, and pacing for Stage 2.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use fs2::FileExt;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
@@ -18,12 +23,12 @@ use crate::browser::{
     RenderRequest, SessionSnapshot, TestBrowserEntry, VerificationBrowserRequest,
     detect_installed_browser, profile_directory, test_browser_for,
 };
-use crate::clock::{Clock, clock_for_domain, now_timestamp, timestamp_after};
+use crate::clock::{Clock, clock_for_domain, now_timestamp, parse_timestamp, timestamp_after};
 use crate::config::{CrawlRunSpec, JsMode, RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{
     DataKind, LogEntry, LogLevel, PauseReason, PendingVerification, RunEvent, RunProgress,
-    RunState, VerificationOutcome,
+    RunSnapshot, RunState, VerificationOutcome,
 };
 use crate::extract::{ExtractedPage, extract_page};
 use crate::flags::{CompiledPatternSets, ScanOutcome};
@@ -62,6 +67,8 @@ pub(crate) struct VerificationRequest {
 /// Shared cancellation and exclusion control for a run.
 pub(crate) struct RunControl {
     cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    pause_reason: std::sync::Mutex<Option<PauseReason>>,
     excluded_hosts: RwLock<HashSet<String>>,
     excluded_handled: RwLock<HashSet<String>>,
     revision: watch::Sender<u64>,
@@ -69,6 +76,7 @@ pub(crate) struct RunControl {
     verification_rx: Mutex<mpsc::UnboundedReceiver<VerificationRequest>>,
     verification_epoch: AtomicU64,
     verification_closed: std::sync::Mutex<bool>,
+    verification_accepting: AtomicBool,
     verification_send_lock: std::sync::Mutex<()>,
 }
 
@@ -78,6 +86,8 @@ impl RunControl {
         let (verification_tx, verification_rx) = mpsc::unbounded_channel();
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_reason: std::sync::Mutex::new(None),
             excluded_hosts: RwLock::new(HashSet::new()),
             excluded_handled: RwLock::new(HashSet::new()),
             revision,
@@ -85,6 +95,7 @@ impl RunControl {
             verification_rx: Mutex::new(verification_rx),
             verification_epoch: AtomicU64::new(0),
             verification_closed: std::sync::Mutex::new(false),
+            verification_accepting: AtomicBool::new(false),
             verification_send_lock: std::sync::Mutex::new(()),
         }
     }
@@ -117,6 +128,13 @@ impl RunControl {
             return Err(CrawlError::InvalidStateTransition {
                 state: RunState::AwaitingVerification,
                 action: "apply verification command to a stale pending verification".to_owned(),
+            });
+        }
+        if !self.verification_accepting.load(Ordering::SeqCst) {
+            return Err(CrawlError::InvalidStateTransition {
+                state: RunState::AwaitingVerification,
+                action: "apply verification command while verification retry is in progress"
+                    .to_owned(),
             });
         }
         self.verification_tx
@@ -182,9 +200,35 @@ impl RunControl {
         }
     }
 
+    pub(crate) fn set_verification_accepting(&self, accepting: bool) {
+        self.verification_accepting
+            .store(accepting, Ordering::SeqCst);
+    }
+
+    pub(crate) fn request_pause(&self, reason: PauseReason) {
+        if let Ok(mut requested) = self.pause_reason.lock()
+            && requested.is_none()
+        {
+            *requested = Some(reason);
+        }
+        self.paused.store(true, Ordering::SeqCst);
+        self.bump();
+    }
+
+    pub(crate) fn pause_reason(&self) -> Option<PauseReason> {
+        self.pause_reason
+            .lock()
+            .ok()
+            .and_then(|requested| *requested)
+    }
+
     pub(crate) fn request_cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.bump();
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
     }
 
     pub(crate) fn mark_host_excluded(&self, host: &str) {
@@ -246,11 +290,22 @@ impl RunControl {
     }
 }
 
+#[derive(Default)]
+struct PendingEvents {
+    logs: BTreeMap<u64, LogEntry>,
+    progress: Option<(RunState, RunProgress)>,
+    data_kinds: Vec<DataKind>,
+}
+
 pub(crate) struct EventEmitter {
     run_id: RunId,
     sender: mpsc::Sender<RunEvent>,
     next_seq: AtomicU64,
     lock: Mutex<()>,
+    log_lock: Mutex<()>,
+    pending: std::sync::Mutex<PendingEvents>,
+    last_progress_emit: std::sync::Mutex<Option<Instant>>,
+    last_data_emit: std::sync::Mutex<Option<Instant>>,
 }
 
 impl EventEmitter {
@@ -264,6 +319,10 @@ impl EventEmitter {
             sender,
             next_seq: AtomicU64::new(persisted_max_seq),
             lock: Mutex::new(()),
+            log_lock: Mutex::new(()),
+            pending: std::sync::Mutex::new(PendingEvents::default()),
+            last_progress_emit: std::sync::Mutex::new(None),
+            last_data_emit: std::sync::Mutex::new(None),
         }
     }
 
@@ -277,6 +336,18 @@ impl EventEmitter {
         F: FnOnce(u64) -> RunEvent,
     {
         let _guard = self.lock.lock().await;
+        self.emit_locked(store, at, build).await
+    }
+
+    async fn emit_locked<F>(
+        &self,
+        store: &Store,
+        at: &Timestamp,
+        build: F,
+    ) -> Result<RunEvent, CrawlError>
+    where
+        F: FnOnce(u64) -> RunEvent,
+    {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let event = build(seq);
         let payload = serde_json::to_string(&event).map_err(|error| CrawlError::Storage {
@@ -310,8 +381,172 @@ impl EventEmitter {
         Ok(event)
     }
 
+    pub(crate) fn queue_log(&self, entry: LogEntry) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.logs.insert(entry.seq, entry);
+        }
+    }
+
+    pub(crate) fn queue_progress(&self, state: RunState, progress: RunProgress) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.progress = Some((state, progress));
+        }
+    }
+
+    pub(crate) fn queue_data_changed(&self, kinds: Vec<DataKind>) {
+        if let Ok(mut pending) = self.pending.lock() {
+            for kind in kinds {
+                if !pending.data_kinds.contains(&kind) {
+                    pending.data_kinds.push(kind);
+                }
+            }
+        }
+    }
+
+    /// Flush coalesced log/progress/data events; progress is rate-limited to at
+    /// most four updates per second.
+    pub(crate) async fn flush_pending(&self, store: &Store) -> Result<(), CrawlError> {
+        let _guard = self.lock.lock().await;
+        self.flush_pending_locked(store, false).await
+    }
+
+    /// Try to flush coalesced events without waiting for another task that may
+    /// be mid-emit while holding worker futures inside the supervisor.
+    pub(crate) async fn try_flush_pending(&self, store: &Store) -> Result<(), CrawlError> {
+        let Ok(_guard) = self.lock.try_lock() else {
+            return Ok(());
+        };
+        self.flush_pending_locked(store, false).await
+    }
+
+    /// Flush pending logs/data immediately and force pending progress if due.
+    pub(crate) async fn flush_all(&self, store: &Store) -> Result<(), CrawlError> {
+        let _guard = self.lock.lock().await;
+        self.flush_pending_locked(store, true).await
+    }
+
+    async fn flush_pending_locked(
+        &self,
+        store: &Store,
+        terminal_flush: bool,
+    ) -> Result<(), CrawlError> {
+        let (logs, progress, data_kinds) = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let logs = std::mem::take(&mut pending.logs);
+            let progress = pending.progress.take();
+            let data_kinds = std::mem::take(&mut pending.data_kinds);
+            (logs, progress, data_kinds)
+        };
+        let at = now_timestamp();
+        if !logs.is_empty() {
+            let run_id = self.run_id.clone();
+            let entries: Vec<LogEntry> = logs.into_values().collect();
+            self.emit_locked(store, &at, move |seq| RunEvent::RunLog {
+                run_id,
+                seq,
+                entries,
+            })
+            .await?;
+        }
+        if let Some((state, progress)) = progress {
+            let now = Instant::now();
+            let due = {
+                let mut last = self
+                    .last_progress_emit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let due =
+                    last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300));
+                if due {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
+                let run_id = self.run_id.clone();
+                self.emit_locked(store, &at, move |seq| RunEvent::RunProgress {
+                    run_id,
+                    seq,
+                    state,
+                    progress,
+                })
+                .await?;
+            } else if !terminal_flush && let Ok(mut pending) = self.pending.lock() {
+                pending.progress = Some((state, progress));
+            }
+        }
+        if !data_kinds.is_empty() {
+            let now = Instant::now();
+            let due = {
+                let mut last = self
+                    .last_data_emit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let due =
+                    last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300));
+                if due {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
+                let run_id = self.run_id.clone();
+                self.emit_locked(store, &at, move |seq| RunEvent::RunDataChanged {
+                    run_id,
+                    seq,
+                    kinds: data_kinds,
+                })
+                .await?;
+            } else if !terminal_flush && let Ok(mut pending) = self.pending.lock() {
+                for kind in data_kinds {
+                    if !pending.data_kinds.contains(&kind) {
+                        pending.data_kinds.push(kind);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn run_id(&self) -> &RunId {
         &self.run_id
+    }
+
+    pub(crate) fn seed_seq(&self, persisted_max_seq: u64) {
+        self.next_seq.store(persisted_max_seq, Ordering::SeqCst);
+    }
+
+    pub(crate) fn seed_rate_limits(
+        &self,
+        progress_age: Option<Duration>,
+        data_age: Option<Duration>,
+    ) {
+        let now = Instant::now();
+        if let Ok(mut last) = self.last_progress_emit.lock() {
+            *last = progress_age.and_then(|age| now.checked_sub(age));
+        }
+        if let Ok(mut last) = self.last_data_emit.lock() {
+            *last = data_age.and_then(|age| now.checked_sub(age));
+        }
+    }
+
+    pub(crate) async fn append_log(
+        &self,
+        store: &Store,
+        level: LogLevel,
+        message: &str,
+    ) -> Result<LogEntry, CrawlError> {
+        let _guard = self.log_lock.lock().await;
+        let entry = store.append_log(level, message).await?;
+        self.queue_log(entry.clone());
+        Ok(entry)
     }
 }
 
@@ -321,17 +556,7 @@ pub(crate) async fn emit_log(
     level: LogLevel,
     message: impl AsRef<str>,
 ) -> Result<LogEntry, CrawlError> {
-    let entry = store.append_log(level, message.as_ref()).await?;
-    let run_id = emitter.run_id().clone();
-    let event_entry = entry.clone();
-    emitter
-        .emit(store, &entry.at, move |seq| RunEvent::RunLog {
-            run_id,
-            seq,
-            entries: vec![event_entry],
-        })
-        .await?;
-    Ok(entry)
+    emitter.append_log(store, level, message.as_ref()).await
 }
 
 pub(crate) async fn emit_state_changed(
@@ -342,6 +567,7 @@ pub(crate) async fn emit_state_changed(
     error_summary: Option<String>,
     at: &Timestamp,
 ) -> Result<(), CrawlError> {
+    emitter.flush_all(store).await?;
     let run_id = emitter.run_id().clone();
     let summary = error_summary.map(|summary| store.redact_text(&summary));
     emitter
@@ -358,38 +584,22 @@ pub(crate) async fn emit_state_changed(
 }
 
 pub(crate) async fn emit_progress(
-    store: &Store,
+    _store: &Store,
     emitter: &EventEmitter,
     state: RunState,
     progress: RunProgress,
-    at: &Timestamp,
+    _at: &Timestamp,
 ) -> Result<(), CrawlError> {
-    let run_id = emitter.run_id().clone();
-    emitter
-        .emit(store, at, move |seq| RunEvent::RunProgress {
-            run_id,
-            seq,
-            state,
-            progress,
-        })
-        .await?;
+    emitter.queue_progress(state, progress);
     Ok(())
 }
 
 pub(crate) async fn emit_data_changed(
-    store: &Store,
+    _store: &Store,
     emitter: &EventEmitter,
     kinds: Vec<DataKind>,
 ) -> Result<(), CrawlError> {
-    let run_id = emitter.run_id().clone();
-    let at = now_timestamp();
-    emitter
-        .emit(store, &at, move |seq| RunEvent::RunDataChanged {
-            run_id,
-            seq,
-            kinds,
-        })
-        .await?;
+    emitter.queue_data_changed(kinds);
     Ok(())
 }
 
@@ -399,6 +609,7 @@ pub(crate) async fn emit_verification_required(
     pending: PendingVerification,
     at: &Timestamp,
 ) -> Result<(), CrawlError> {
+    emitter.flush_pending(store).await?;
     let run_id = emitter.run_id().clone();
     emitter
         .emit(store, at, move |seq| RunEvent::VerificationRequired {
@@ -417,6 +628,7 @@ pub(crate) async fn emit_verification_resolved(
     outcome: VerificationOutcome,
     at: &Timestamp,
 ) -> Result<(), CrawlError> {
+    emitter.flush_pending(store).await?;
     let run_id = emitter.run_id().clone();
     emitter
         .emit(store, at, move |seq| RunEvent::VerificationResolved {
@@ -535,6 +747,90 @@ impl BrowserRuntime {
     }
 }
 
+struct SharedBrowser {
+    inner: Mutex<BrowserRuntime>,
+    verification_open: AtomicBool,
+}
+
+impl SharedBrowser {
+    fn new(runtime: BrowserRuntime) -> Self {
+        Self {
+            inner: Mutex::new(runtime),
+            verification_open: AtomicBool::new(false),
+        }
+    }
+
+    fn verification_open(&self) -> bool {
+        self.verification_open.load(Ordering::SeqCst)
+    }
+
+    fn mark_verification_open(&self) {
+        self.verification_open.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_verification_closed(&self) {
+        self.verification_open.store(false, Ordering::SeqCst);
+    }
+
+    async fn close_verification_if_open(&self) -> Result<(), BrowserRenderError> {
+        if !self.verification_open() {
+            return Ok(());
+        }
+        let Some(gateway) = self.gateway().await else {
+            self.mark_verification_closed();
+            return Ok(());
+        };
+        let result = gateway.close_verification_browser().await;
+        self.mark_verification_closed();
+        result
+    }
+
+    async fn ensure_gateway(
+        &self,
+        store: &Store,
+        emitter: &EventEmitter,
+        registrable_domain: &str,
+        control: &RunControl,
+    ) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
+        let mut guard = self.inner.lock().await;
+        ensure_browser_gateway(&mut guard, store, emitter, registrable_domain, control).await
+    }
+
+    async fn gateway(&self) -> Option<Arc<dyn BrowserGateway>> {
+        self.inner.lock().await.gateway.clone()
+    }
+
+    async fn can_render(&self) -> bool {
+        self.inner.lock().await.can_render()
+    }
+
+    async fn record_failure(&self, error: &BrowserRenderError) -> bool {
+        self.inner.lock().await.record_failure(error)
+    }
+
+    async fn mode_flags(&self) -> (JsMode, bool, bool) {
+        let guard = self.inner.lock().await;
+        (guard.mode, guard.unavailable, guard.disabled)
+    }
+
+    async fn version(&self) -> Option<String> {
+        self.inner.lock().await.version.clone()
+    }
+
+    async fn has_gateway(&self) -> bool {
+        self.inner.lock().await.gateway.is_some()
+    }
+
+    async fn shutdown_gateway(&self) -> Result<(), BrowserRenderError> {
+        let gateway = self.gateway().await;
+        self.mark_verification_closed();
+        match gateway {
+            Some(gateway) => gateway.shutdown().await,
+            None => Ok(()),
+        }
+    }
+}
+
 async fn ensure_browser_gateway(
     browser: &mut BrowserRuntime,
     store: &Store,
@@ -594,6 +890,7 @@ async fn ensure_browser_gateway(
 }
 
 enum RenderAttempt {
+    Paused,
     Success {
         outcome: RenderOutcome,
         redirect_links: Vec<LinkRow>,
@@ -629,6 +926,7 @@ pub(crate) async fn start_run(
     let provision = provision_browser(&spec, &config)?;
     run_dir::validate_run_dir(run_dir)?;
     run_dir::create_run_layout(run_dir)?;
+    let lock = acquire_run_ownership(run_dir, RunState::Queued)?;
 
     let run_id = clean_id(spec.run_id.clone()).unwrap_or_else(|| Uuid::now_v7().to_string());
     let site_id = clean_id(spec.site_id.clone());
@@ -665,6 +963,149 @@ pub(crate) async fn start_run(
     let persisted_max_seq = store.max_event_seq()?;
     let emitter = Arc::new(EventEmitter::new(run_id.clone(), events, persisted_max_seq));
     let control = Arc::new(RunControl::new());
+    let handle = spawn_run_task(
+        store,
+        run_dir,
+        spec,
+        secrets,
+        compiled_flags,
+        provision,
+        gate,
+        run_id,
+        emitter,
+        control,
+        lock,
+        false,
+    );
+    Ok(handle)
+}
+
+/// Resume a paused or interrupted run over durable state, or initialize a
+/// fresh store when the run directory has no `run.db` yet.
+pub(crate) async fn resume_run(
+    run_dir: &Path,
+    spec: CrawlRunSpec,
+    secrets: RunSecrets,
+    gate: Arc<RequestGate>,
+    events: mpsc::Sender<RunEvent>,
+) -> Result<CrawlHandle, CrawlError> {
+    spec.validate()?;
+    run_dir::validate_run_dir(run_dir)?;
+    let db_path = run_dir::database_path(run_dir);
+    if !db_path.is_file() {
+        return start_run(run_dir, spec, secrets, gate, events).await;
+    }
+
+    let store = Store::open_in_run_dir(run_dir)?;
+    store.set_redaction_secrets(&secrets);
+    let stored = match store.load_run() {
+        Ok(stored) => stored,
+        Err(CrawlError::NotFound { .. }) => {
+            return start_run(run_dir, spec, secrets, gate, events).await;
+        }
+        Err(error) => return Err(error),
+    };
+    if stored.state.is_terminal() {
+        // Intentional KI-15 repair side effect: terminal runs still reject
+        // resume, but a stale/partial/missing manifest or output set is
+        // regenerated under the ownership lock before returning the error.
+        let _lock = acquire_run_ownership(run_dir, stored.state)?;
+        let stored = store.load_run()?;
+        if manifest_is_stale(&store, run_dir, &stored) {
+            store.export_snapshot().await?;
+        }
+        return Err(CrawlError::InvalidStateTransition {
+            state: stored.state,
+            action: "resume a terminal run".to_owned(),
+        });
+    }
+
+    let lock = acquire_run_ownership(run_dir, stored.state)?;
+    store.verify_writable().await?;
+    let now = now_timestamp();
+    store.requeue_in_flight(&now).await?;
+    let max_seq = store.max_event_seq()?;
+    let emitter = Arc::new(EventEmitter::new(stored.run_id.clone(), events, max_seq));
+    if let Ok((progress_at, data_at)) = store.latest_rate_event_times() {
+        let now = Utc::now();
+        let recent_age = |timestamp: Option<String>| {
+            timestamp
+                .and_then(|value| parse_timestamp(&value))
+                .and_then(|at| (now - at).to_std().ok())
+                .filter(|age| *age < Duration::from_millis(300))
+        };
+        emitter.seed_rate_limits(recent_age(progress_at), recent_age(data_at));
+    }
+    let control = Arc::new(RunControl::new());
+    cleanup_pending_artifacts(&store, run_dir, &emitter).await?;
+    let stored = store.load_run()?;
+    if manifest_is_stale(&store, run_dir, &stored) {
+        store.export_snapshot().await?;
+    }
+    let effective_spec = spec_from_stored(&stored, &spec);
+    let config = stored.config.clone();
+    let filters = FrontierPolicy::new(&effective_spec)?;
+    filters.validate_seed(&config.root_url)?;
+    let compiled_flags = CompiledPatternSets::compile(&effective_spec.pattern_sets)?;
+    let provision = provision_browser(&effective_spec, &config)?;
+    if let Some(version) = provision.version.clone() {
+        store.set_browser_version(Some(version)).await?;
+    }
+    let handle = spawn_run_task(
+        store,
+        run_dir,
+        effective_spec,
+        secrets,
+        compiled_flags,
+        provision,
+        gate,
+        stored.run_id.clone(),
+        emitter,
+        control,
+        lock,
+        true,
+    );
+    Ok(handle)
+}
+
+fn spec_from_stored(stored: &crate::store::StoredRun, provided: &CrawlRunSpec) -> CrawlRunSpec {
+    let cfg = &stored.config;
+    let _ = provided;
+    CrawlRunSpec {
+        run_id: Some(stored.run_id.clone()),
+        site_id: stored.site_id.clone(),
+        batch_id: stored.batch_id.clone(),
+        root_url: cfg.root_url.clone(),
+        per_site_concurrency: cfg.per_site_concurrency,
+        request_delay_ms: cfg.request_delay_ms,
+        max_depth: cfg.max_depth,
+        max_pages: cfg.max_pages,
+        url_include_patterns: cfg.url_include_patterns.clone(),
+        url_exclude_patterns: cfg.url_exclude_patterns.clone(),
+        respect_robots_txt: cfg.respect_robots_txt,
+        js_mode: cfg.js_mode,
+        save_raw_responses: cfg.save_raw_responses,
+        mirror_site: cfg.mirror_site,
+        browser_fallback_enabled: cfg.browser_fallback_enabled,
+        pattern_sets: cfg.pattern_sets.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_run_task(
+    store: Store,
+    run_dir: &Path,
+    spec: CrawlRunSpec,
+    secrets: RunSecrets,
+    compiled_flags: CompiledPatternSets,
+    provision: BrowserProvision,
+    gate: Arc<RequestGate>,
+    run_id: RunId,
+    emitter: Arc<EventEmitter>,
+    control: Arc<RunControl>,
+    lock: RunOwnershipLock,
+    resumed: bool,
+) -> CrawlHandle {
     let (completion_tx, _completion_rx) = watch::channel::<Option<Result<(), CrawlError>>>(None);
     let handle = CrawlHandle {
         inner: Arc::new(HandleInner {
@@ -676,36 +1117,78 @@ pub(crate) async fn start_run(
             control: Arc::clone(&control),
         }),
     };
-
-    let task_store = store;
     let task_run_dir = run_dir.to_path_buf();
     let task_mode = spec.js_mode;
-    let task_spec = spec;
-    let task_secrets = secrets;
-    let task_compiled_flags = compiled_flags;
     let task_browser = BrowserRuntime::from_provision(task_mode, provision);
     if let Some(gateway) = &task_browser.gateway {
         gateway.set_cancellation_flag(control.cancelled_flag());
     }
     tokio::spawn(async move {
-        let result = run_with_fallback(
-            task_store,
+        let lock_guard = lock;
+        let result = std::panic::AssertUnwindSafe(run_with_fallback(
+            store,
             task_run_dir,
-            task_spec,
-            task_secrets,
-            task_compiled_flags,
+            spec,
+            secrets,
+            compiled_flags,
             task_browser,
             gate,
             emitter,
             control,
-        )
-        .await;
+            resumed,
+        ))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(CrawlError::Storage {
+                path: None,
+                message: "crawler supervisor task crashed".to_owned(),
+            })
+        });
+        // Release the per-run ownership lock before publishing completion so
+        // a caller can resume immediately after pause/cancel returns.
+        drop(lock_guard);
         // `send_replace` updates the watch value even when no receiver is
         // subscribed yet, so a fast run cannot lose its completion result
         // before a later `wait()` subscribes.
         completion_tx.send_replace(Some(result));
     });
-    Ok(handle)
+    handle
+}
+
+/// Finalize cancellation for a paused or interrupted run without an active
+/// supervisor.
+pub(crate) async fn cancel_inactive_run(inner: &HandleInner) -> Result<RunSnapshot, CrawlError> {
+    let snapshot = inner.store.snapshot()?;
+    if snapshot.state.is_terminal() {
+        return Err(CrawlError::InvalidStateTransition {
+            state: snapshot.state,
+            action: "cancel a terminal run".to_owned(),
+        });
+    }
+    let _lock = acquire_run_ownership(&inner.output_dir, snapshot.state)?;
+    let snapshot = inner.store.snapshot()?;
+    if snapshot.state.is_terminal() {
+        return Err(CrawlError::InvalidStateTransition {
+            state: snapshot.state,
+            action: "cancel a terminal run".to_owned(),
+        });
+    }
+    inner.emitter.seed_seq(inner.store.max_event_seq()?);
+    inner.control.request_cancel();
+    finalize_cancel(
+        &inner.store,
+        &inner.output_dir,
+        &inner.emitter,
+        &inner.control,
+        None,
+    )
+    .await?;
+    inner
+        .control
+        .close_and_reject_verification_requests(RunState::Cancelled)
+        .await;
+    inner.store.snapshot()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,26 +1198,28 @@ async fn run_with_fallback(
     spec: CrawlRunSpec,
     secrets: RunSecrets,
     compiled_flags: CompiledPatternSets,
-    mut browser: BrowserRuntime,
+    browser: BrowserRuntime,
     gate: Arc<RequestGate>,
     emitter: Arc<EventEmitter>,
     control: Arc<RunControl>,
+    resumed: bool,
 ) -> Result<(), CrawlError> {
+    let shared_browser = SharedBrowser::new(browser);
     let result = run_supervisor(
         &store,
         &run_dir,
         &spec,
         &secrets,
         &compiled_flags,
-        &mut browser,
+        &shared_browser,
         &gate,
         &emitter,
         &control,
+        resumed,
     )
     .await;
-    if let Some(gateway) = browser.gateway.clone() {
-        let _ = gateway.shutdown().await;
-    }
+    let _ = shared_browser.close_verification_if_open().await;
+    let _ = shared_browser.shutdown_gateway().await;
     if let Err(error) = &result {
         let needs_fallback = match store.load_run() {
             Ok(run) => matches!(
@@ -749,6 +1234,7 @@ async fn run_with_fallback(
                 CrawlError::Storage { .. } => (RunState::Paused, Some(PauseReason::StorageError)),
                 _ => (RunState::Failed, None),
             };
+            let _ = store.requeue_in_flight(&at).await;
             if state == RunState::Failed {
                 control.bump_verification_epoch();
                 let _ = store.set_pending_verification(None).await;
@@ -772,57 +1258,150 @@ async fn run_with_fallback(
     result
 }
 
+#[derive(Clone, Copy)]
+struct PacingStamp {
+    clock: DateTime<Utc>,
+    wall: Instant,
+}
+
 pub(crate) struct OriginPacer {
-    last_started: std::sync::Mutex<HashMap<String, Instant>>,
+    last_started: std::sync::Mutex<HashMap<String, PacingStamp>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl OriginPacer {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             last_started: std::sync::Mutex::new(HashMap::new()),
+            clock,
         }
     }
 
     pub(crate) fn mark(&self, origin: &str) {
         if let Ok(mut started) = self.last_started.lock() {
-            started.insert(origin.to_owned(), Instant::now());
+            started.insert(
+                origin.to_owned(),
+                PacingStamp {
+                    clock: self.clock.now(),
+                    wall: Instant::now(),
+                },
+            );
         }
+    }
+
+    fn remaining_from(&self, stamp: PacingStamp, delay: Duration) -> Duration {
+        let clock_elapsed = (self.clock.now() - stamp.clock)
+            .to_std()
+            .unwrap_or_default();
+        if self.clock.pacing_wall_fallback() {
+            let wall_elapsed = stamp.wall.elapsed();
+            if clock_elapsed >= delay || wall_elapsed >= delay {
+                return Duration::ZERO;
+            }
+            let clock_remaining = delay.saturating_sub(clock_elapsed);
+            let wall_remaining = delay.saturating_sub(wall_elapsed);
+            return clock_remaining.min(wall_remaining);
+        }
+        delay.saturating_sub(clock_elapsed)
     }
 
     pub(crate) fn remaining(&self, origin: &str, delay: Duration) -> Duration {
         if delay.is_zero() {
             return Duration::ZERO;
         }
-        let last = self
-            .last_started
-            .lock()
-            .ok()
-            .and_then(|started| started.get(origin).copied());
-        last.map_or(Duration::ZERO, |last| delay.saturating_sub(last.elapsed()))
+        let Ok(started) = self.last_started.lock() else {
+            return Duration::ZERO;
+        };
+        let Some(last) = started.get(origin).copied() else {
+            return Duration::ZERO;
+        };
+        self.remaining_from(last, delay)
     }
 
-    async fn wait(
+    fn reserve_if_due(&self, origin: &str, delay: Duration) -> Option<Duration> {
+        if delay.is_zero() {
+            return None;
+        }
+        let mut started = self
+            .last_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = started.get(origin).copied() {
+            let remaining = self.remaining_from(last, delay);
+            if !remaining.is_zero() {
+                return Some(remaining);
+            }
+        }
+        started.insert(
+            origin.to_owned(),
+            PacingStamp {
+                clock: self.clock.now(),
+                wall: Instant::now(),
+            },
+        );
+        None
+    }
+
+    /// Wait until this origin appears due without reserving its pacing slot.
+    async fn wait_until_due(
         &self,
         origin: &str,
         delay: Duration,
         control: &RunControl,
         host: &str,
+        receiver: &mut watch::Receiver<u64>,
     ) -> WaitOutcome {
-        let mut receiver = control.subscribe();
-        if let Some(state) = control_state(control, host) {
-            return state;
+        loop {
+            if let Some(state) = control_state(control, host) {
+                return state;
+            }
+            let remaining = self.remaining(origin, delay);
+            if remaining.is_zero() {
+                return WaitOutcome::Ready;
+            }
+            let sleep_for = remaining
+                .min(Duration::from_millis(25))
+                .max(Duration::from_millis(1));
+            tokio::select! {
+                () = tokio::time::sleep(sleep_for) => {}
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return WaitOutcome::Ready;
+                    }
+                }
+            }
         }
-        let remaining = self.remaining(origin, delay);
-        if !remaining.is_zero() {
-            return wait_with_control(remaining, control, &mut receiver, host).await;
+    }
+
+    /// Atomically reserve the pacing window if the origin is due now. Returns
+    /// the time still to wait when another request reserved it first.
+    pub(crate) fn try_reserve(&self, origin: &str, delay: Duration) -> Option<Duration> {
+        self.reserve_if_due(origin, delay)
+    }
+
+    /// Wait until an origin is due without reserving its pacing slot (used by
+    /// robots fetches before acquiring the shared gate permit).
+    pub(crate) async fn wait_until_due_uncontrolled(&self, origin: &str, delay: Duration) {
+        if delay.is_zero() {
+            return;
         }
-        WaitOutcome::Ready
+        loop {
+            let remaining = self.remaining(origin, delay);
+            if remaining.is_zero() {
+                return;
+            }
+            let sleep_for = remaining
+                .min(Duration::from_millis(25))
+                .max(Duration::from_millis(1));
+            tokio::time::sleep(sleep_for).await;
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitOutcome {
     Ready,
+    Paused,
     Cancelled,
     HostExcluded,
 }
@@ -830,6 +1409,8 @@ enum WaitOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcessOutcome {
     Continue,
+    Parked,
+    Paused,
     Cancelled,
 }
 
@@ -845,6 +1426,8 @@ struct CommitExtras {
 fn control_state(control: &RunControl, host: &str) -> Option<WaitOutcome> {
     if control.is_cancelled() {
         Some(WaitOutcome::Cancelled)
+    } else if control.is_paused() {
+        Some(WaitOutcome::Paused)
     } else if control.is_host_excluded(host) {
         Some(WaitOutcome::HostExcluded)
     } else {
@@ -852,44 +1435,21 @@ fn control_state(control: &RunControl, host: &str) -> Option<WaitOutcome> {
     }
 }
 
-async fn wait_with_control(
-    duration: Duration,
-    control: &RunControl,
-    receiver: &mut watch::Receiver<u64>,
-    host: &str,
-) -> WaitOutcome {
-    if let Some(state) = control_state(control, host) {
-        return state;
+/// Stop state used while a network request is already in flight: pause lets
+/// the in-flight request complete within the pause grace window.
+fn prompt_control_state(control: &RunControl, host: &str) -> Option<WaitOutcome> {
+    if control.is_cancelled() {
+        Some(WaitOutcome::Cancelled)
+    } else if control.is_host_excluded(host) {
+        Some(WaitOutcome::HostExcluded)
+    } else {
+        None
     }
-    if duration.is_zero() {
-        return WaitOutcome::Ready;
-    }
-    let sleep = tokio::time::sleep(duration);
-    tokio::pin!(sleep);
-    loop {
-        tokio::select! {
-            () = &mut sleep => {
-                return control_state(control, host).unwrap_or(WaitOutcome::Ready);
-            }
-            changed = receiver.changed() => {
-                if changed.is_err() {
-                    return WaitOutcome::Ready;
-                }
-                if let Some(state) = control_state(control, host) {
-                    return state;
-                }
-            }
-        }
-    }
-}
-
-async fn wait_duration(duration: Duration, control: &RunControl, host: &str) -> WaitOutcome {
-    let mut receiver = control.subscribe();
-    wait_with_control(duration, control, &mut receiver, host).await
 }
 
 enum FetchStep {
     Outcome(AttemptOutcome),
+    Paused,
     Cancelled,
     HostExcluded,
 }
@@ -898,22 +1458,29 @@ struct SessionRefresh<'a> {
     store: &'a Store,
     emitter: &'a EventEmitter,
     control: &'a RunControl,
-    browser: &'a mut BrowserRuntime,
+    browser: &'a SharedBrowser,
     scope_info: &'a ScopeInfo,
     clock: &'a Arc<dyn Clock>,
     fetcher: &'a HttpSession,
+    site_semaphore: &'a tokio::sync::Semaphore,
 }
 
 impl SessionRefresh<'_> {
     async fn ensure_gateway(&mut self) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
-        ensure_browser_gateway(
-            self.browser,
-            self.store,
-            self.emitter,
-            &self.scope_info.registrable_domain,
-            self.control,
-        )
-        .await
+        self.browser
+            .ensure_gateway(
+                self.store,
+                self.emitter,
+                &self.scope_info.registrable_domain,
+                self.control,
+            )
+            .await
+    }
+
+    fn needs_refresh(&self, origin: &str) -> bool {
+        self.fetcher
+            .jar()
+            .is_some_and(|jar| jar.needs_ttl_refresh(origin, self.clock.now()))
     }
 
     async fn ensure_fresh(&mut self, origin: &str) -> Result<bool, CrawlError> {
@@ -990,61 +1557,108 @@ async fn fetch_once_controlled(
     if let Some(state) = control_state(control, host) {
         return Ok((stop_fetch_step(state), false));
     }
-    match pacer.wait(origin, delay, control, host).await {
-        WaitOutcome::Ready => {}
-        WaitOutcome::Cancelled => return Ok((FetchStep::Cancelled, false)),
-        WaitOutcome::HostExcluded => return Ok((FetchStep::HostExcluded, false)),
+    let mut ttl_refreshed = match session.ensure_fresh(origin).await {
+        Ok(refreshed) => refreshed,
+        Err(error) => return Err(error),
+    };
+    if let Some(state) = control_state(control, host) {
+        return Ok((stop_fetch_step(state), false));
     }
-    let permit: RequestPermit<'_> = {
-        let acquire = gate.acquire();
-        tokio::pin!(acquire);
-        loop {
-            tokio::select! {
-                permit = &mut acquire => break permit,
-                changed = receiver.changed() => {
-                    if changed.is_err() {
-                        return Err(CrawlError::Storage {
-                            path: None,
-                            message: "run control channel closed while waiting for a slot"
-                                .to_owned(),
-                        });
-                    }
-                    if let Some(state) = control_state(control, host) {
-                        return Ok((stop_fetch_step(state), false));
+    // Wait for per-origin pacing before taking any request slots so a waiting
+    // origin never blocks slots needed by other origins. After both request
+    // permits are held, atomically reserve the pacing window; if another
+    // request for this origin reserved it first, release the permits and wait.
+    let (permit, site_permit) = loop {
+        match pacer
+            .wait_until_due(origin, delay, control, host, &mut receiver)
+            .await
+        {
+            WaitOutcome::Ready => {}
+            state => return Ok((stop_fetch_step(state), ttl_refreshed)),
+        }
+        // Per-run site concurrency permit.
+        let site_permit = {
+            let acquire = session.site_semaphore.acquire();
+            tokio::pin!(acquire);
+            loop {
+                if let Some(state) = control_state(control, host) {
+                    return Ok((stop_fetch_step(state), ttl_refreshed));
+                }
+                tokio::select! {
+                    permit = &mut acquire => break permit,
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            return Err(CrawlError::Storage {
+                                path: None,
+                                message: "run control channel closed while waiting for a site slot"
+                                    .to_owned(),
+                            });
+                        }
                     }
                 }
             }
+        };
+        if let Some(state) = control_state(control, host) {
+            drop(site_permit);
+            return Ok((stop_fetch_step(state), ttl_refreshed));
         }
-    };
-    if let Some(state) = control_state(control, host) {
-        drop(permit);
-        return Ok((stop_fetch_step(state), false));
-    }
-    // Re-check pacing after slot acquisition so request starts stay spaced
-    // even when the shared gate queued this request. Mark immediately before
-    // the request is actually issued.
-    let remaining = pacer.remaining(origin, delay);
-    if !remaining.is_zero() {
-        match wait_with_control(remaining, control, &mut receiver, host).await {
-            WaitOutcome::Ready => {}
-            WaitOutcome::Cancelled => {
-                drop(permit);
-                return Ok((FetchStep::Cancelled, false));
+        // Shared app-wide request gate (live-adjustable).
+        let permit: RequestPermit<'_> = {
+            let acquire = gate.acquire();
+            tokio::pin!(acquire);
+            loop {
+                if let Some(state) = control_state(control, host) {
+                    drop(site_permit);
+                    return Ok((stop_fetch_step(state), ttl_refreshed));
+                }
+                tokio::select! {
+                    permit = &mut acquire => break permit,
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            drop(site_permit);
+                            return Err(CrawlError::Storage {
+                                path: None,
+                                message: "run control channel closed while waiting for a slot"
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                }
             }
-            WaitOutcome::HostExcluded => {
-                drop(permit);
-                return Ok((FetchStep::HostExcluded, false));
-            }
-        }
-    }
-    let ttl_refreshed = match session.ensure_fresh(origin).await {
-        Ok(refreshed) => refreshed,
-        Err(error) => {
+        };
+        if let Some(state) = control_state(control, host) {
             drop(permit);
-            return Err(error);
+            drop(site_permit);
+            return Ok((stop_fetch_step(state), ttl_refreshed));
         }
+        // Session freshness can expire while waiting for pacing or permits.
+        // Release slots, re-harvest, and reacquire before sending.
+        if session.needs_refresh(origin) {
+            drop(permit);
+            drop(site_permit);
+            if session.ensure_fresh(origin).await? {
+                ttl_refreshed = true;
+            }
+            continue;
+        }
+        if let Some(remaining) = pacer.try_reserve(origin, delay) {
+            drop(permit);
+            drop(site_permit);
+            let sleep_for = remaining
+                .min(Duration::from_millis(25))
+                .max(Duration::from_millis(1));
+            tokio::select! {
+                () = tokio::time::sleep(sleep_for) => {}
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return Ok((FetchStep::HostExcluded, ttl_refreshed));
+                    }
+                }
+            }
+            continue;
+        }
+        break (permit, site_permit);
     };
-    pacer.mark(origin);
     let fetch_future = fetcher.fetch_once(url);
     tokio::pin!(fetch_future);
     let result = loop {
@@ -1053,22 +1667,24 @@ async fn fetch_once_controlled(
             changed = receiver.changed() => {
                 if changed.is_err() {
                     drop(permit);
+                    drop(site_permit);
                     return Err(CrawlError::Storage {
                         path: None,
                         message: "run control channel closed during fetch".to_owned(),
                     });
                 }
-                if let Some(state) = control_state(control, host) {
+                if let Some(state) = prompt_control_state(control, host) {
                     break match state {
                         WaitOutcome::Cancelled => None,
                         WaitOutcome::HostExcluded => None,
-                        WaitOutcome::Ready => None,
+                        _ => None,
                     };
                 }
             }
         }
     };
     drop(permit);
+    drop(site_permit);
     match result {
         Some(outcome) => Ok((FetchStep::Outcome(outcome), ttl_refreshed)),
         None => {
@@ -1083,6 +1699,7 @@ async fn fetch_once_controlled(
 
 fn stop_fetch_step(state: WaitOutcome) -> FetchStep {
     match state {
+        WaitOutcome::Paused => FetchStep::Paused,
         WaitOutcome::Cancelled => FetchStep::Cancelled,
         WaitOutcome::HostExcluded | WaitOutcome::Ready => FetchStep::HostExcluded,
     }
@@ -1091,14 +1708,83 @@ fn stop_fetch_step(state: WaitOutcome) -> FetchStep {
 struct VerificationRetryState {
     origin: String,
     host: String,
+    url_key: String,
+    trigger_url: String,
     previous_attempt: u8,
     responder: Option<oneshot::Sender<Result<(), CrawlError>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerificationGatePhase {
+    Idle = 0,
+    AwaitingCommand = 1,
+    Retrying = 2,
+}
+
+struct VerificationGate {
+    phase: AtomicU8,
+}
+
+impl VerificationGate {
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(VerificationGatePhase::Idle as u8),
+        }
+    }
+
+    fn phase(&self) -> VerificationGatePhase {
+        match self.phase.load(Ordering::SeqCst) {
+            1 => VerificationGatePhase::AwaitingCommand,
+            2 => VerificationGatePhase::Retrying,
+            _ => VerificationGatePhase::Idle,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.phase() != VerificationGatePhase::Idle
+    }
+
+    fn set_awaiting(&self) {
+        self.phase.store(
+            VerificationGatePhase::AwaitingCommand as u8,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn set_retrying(&self) {
+        self.phase
+            .store(VerificationGatePhase::Retrying as u8, Ordering::SeqCst);
+    }
+
+    fn clear(&self) {
+        self.phase
+            .store(VerificationGatePhase::Idle as u8, Ordering::SeqCst);
+    }
+}
+
+struct VerificationAcceptingGuard<'a> {
+    control: &'a RunControl,
+}
+
+impl<'a> VerificationAcceptingGuard<'a> {
+    fn new(control: &'a RunControl) -> Self {
+        control.set_verification_accepting(true);
+        Self { control }
+    }
+}
+
+impl Drop for VerificationAcceptingGuard<'_> {
+    fn drop(&mut self) {
+        self.control.set_verification_accepting(false);
+    }
 }
 
 enum ChallengeDecision {
     Retry,
     BrowserOnly,
+    Deferred,
     Continue,
+    Paused,
     Cancelled,
     Excluded,
 }
@@ -1107,6 +1793,7 @@ enum WaitAction {
     Retry(oneshot::Sender<Result<(), CrawlError>>),
     Skip,
     Excluded,
+    Paused,
     Cancelled,
 }
 
@@ -1122,9 +1809,13 @@ struct RunContext<'a> {
     robots: Option<&'a RobotsLoader>,
     gate: &'a RequestGate,
     pacer: Arc<OriginPacer>,
-    browser: &'a mut BrowserRuntime,
+    browser: &'a SharedBrowser,
+    site_semaphore: &'a tokio::sync::Semaphore,
+    render_slot: Arc<tokio::sync::Mutex<()>>,
+    verification_lock: Arc<tokio::sync::Mutex<()>>,
+    verification_gate: Arc<VerificationGate>,
     clock: Arc<dyn Clock>,
-    verification_retry: Option<VerificationRetryState>,
+    verification_retry: Arc<std::sync::Mutex<Option<VerificationRetryState>>>,
     deferred_responders: Vec<oneshot::Sender<Result<(), CrawlError>>>,
 }
 
@@ -1195,14 +1886,107 @@ impl<'a> RunContext<'a> {
     }
 
     async fn ensure_gateway(&mut self) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
-        ensure_browser_gateway(
-            self.browser,
-            self.store,
-            self.emitter,
-            &self.scope_info.registrable_domain,
-            self.control,
-        )
-        .await
+        self.browser
+            .ensure_gateway(
+                self.store,
+                self.emitter,
+                &self.scope_info.registrable_domain,
+                self.control,
+            )
+            .await
+    }
+
+    fn fork(&self) -> RunContext<'_> {
+        RunContext {
+            store: self.store,
+            emitter: self.emitter,
+            control: self.control,
+            spec: self.spec,
+            scope_info: self.scope_info,
+            filters: self.filters,
+            compiled_flags: self.compiled_flags,
+            fetcher: self.fetcher,
+            robots: self.robots,
+            gate: self.gate,
+            pacer: Arc::clone(&self.pacer),
+            browser: self.browser,
+            site_semaphore: self.site_semaphore,
+            render_slot: Arc::clone(&self.render_slot),
+            verification_lock: Arc::clone(&self.verification_lock),
+            verification_gate: Arc::clone(&self.verification_gate),
+            clock: Arc::clone(&self.clock),
+            verification_retry: Arc::clone(&self.verification_retry),
+            deferred_responders: Vec::new(),
+        }
+    }
+
+    fn verification_owner_matches(&self, claim: &ClaimedUrl) -> bool {
+        let guard = self
+            .verification_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|session| session.url_key == claim.url_key)
+    }
+
+    fn verification_session_snapshot(&self) -> Option<(String, String, String, String, u8)> {
+        let guard = self
+            .verification_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|session| {
+            (
+                session.origin.clone(),
+                session.host.clone(),
+                session.url_key.clone(),
+                session.trigger_url.clone(),
+                session.previous_attempt,
+            )
+        })
+    }
+
+    fn set_verification_session(&self, session: VerificationRetryState) {
+        let mut guard = self
+            .verification_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(session);
+    }
+
+    fn update_verification_session<F>(&self, update: F) -> bool
+    where
+        F: FnOnce(&mut VerificationRetryState),
+    {
+        let mut guard = self
+            .verification_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = guard.as_mut() {
+            update(session);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_verification_session(&self) -> Option<VerificationRetryState> {
+        let mut guard = self
+            .verification_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    }
+
+    fn clear_verification_runtime(&self) -> Option<VerificationRetryState> {
+        let session = self.take_verification_session();
+        self.verification_gate.clear();
+        self.control.set_verification_accepting(false);
+        session
+    }
+
+    fn verification_retrying(&self) -> bool {
+        self.verification_gate.phase() == VerificationGatePhase::Retrying
     }
 
     async fn apply_harvest_session(
@@ -1229,18 +2013,33 @@ impl<'a> RunContext<'a> {
         Ok(())
     }
 
-    async fn resolve_http_retry_success(&mut self, url: &Url) -> Result<(), CrawlError> {
-        let matches = self
-            .verification_retry
-            .as_ref()
-            .is_some_and(|retry| retry.origin == origin_key(url));
-        if !matches {
+    async fn resolve_http_retry_success(
+        &mut self,
+        claim: &ClaimedUrl,
+        url: &Url,
+    ) -> Result<(), CrawlError> {
+        let lock = Arc::clone(&self.verification_lock);
+        let _guard = lock.lock_owned().await;
+        let origin = origin_key(url);
+        let retry = if self.verification_retrying() {
+            let mut guard = self
+                .verification_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_some_and(|retry| retry.origin == origin && retry.url_key == claim.url_key)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(retry) = retry else {
             return Ok(());
-        }
-        let retry = self
-            .verification_retry
-            .take()
-            .expect("retry state checked above");
+        };
         let now = self.clock.now_timestamp();
         self.store
             .set_origin_verification(
@@ -1292,6 +2091,8 @@ impl<'a> RunContext<'a> {
             &now,
         )
         .await?;
+        self.verification_gate.clear();
+        self.control.set_verification_accepting(false);
         if let Some(responder) = retry.responder {
             self.deferred_responders.push(responder);
         }
@@ -1308,11 +2109,24 @@ impl<'a> RunContext<'a> {
         &mut self,
         cancelled: bool,
         error: Option<&CrawlError>,
+        claim_url_key: Option<&str>,
     ) -> Result<(), CrawlError> {
-        let Some(retry) = self.verification_retry.take() else {
+        let retry = {
+            let mut guard = self
+                .verification_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let belongs = guard
+                .as_ref()
+                .is_some_and(|retry| claim_url_key.is_none_or(|key| retry.url_key == key));
+            if belongs { guard.take() } else { None }
+        };
+        let Some(retry) = retry else {
             self.respond_deferred(error);
             return Ok(());
         };
+        self.verification_gate.clear();
+        self.control.set_verification_accepting(false);
         let snapshot = self.store.snapshot()?;
         let host_excluded = self.control.is_host_excluded(&retry.host)
             || self.store.is_host_excluded(&retry.host)?;
@@ -1471,10 +2285,14 @@ impl<'a> RunContext<'a> {
             profile_dir: profile_directory(&self.scope_info.registrable_domain),
             headful: true,
         };
-        gateway
+        let result = gateway
             .launch_verification_browser(request)
             .await
-            .map_err(|error| error.message().to_owned())
+            .map_err(|error| error.message().to_owned());
+        if result.is_ok() {
+            self.browser.mark_verification_open();
+        }
+        result
     }
 
     async fn block_origin_challenge(
@@ -1501,6 +2319,7 @@ impl<'a> RunContext<'a> {
             )
             .await?;
         if clear_pending {
+            let _ = self.clear_verification_runtime();
             self.store.set_pending_verification(None).await?;
         }
         let skipped = self
@@ -1525,6 +2344,157 @@ impl<'a> RunContext<'a> {
         Ok(skipped)
     }
 
+    async fn acquire_verification_lock(
+        &self,
+        host: &str,
+    ) -> Result<Result<tokio::sync::OwnedMutexGuard<()>, WaitOutcome>, CrawlError> {
+        let mut receiver = self.control.subscribe();
+        let lock = Arc::clone(&self.verification_lock);
+        let acquire = lock.lock_owned();
+        tokio::pin!(acquire);
+        loop {
+            if let Some(state) = control_state(self.control, host) {
+                return Ok(Err(state));
+            }
+            tokio::select! {
+                guard = &mut acquire => return Ok(Ok(guard)),
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return Ok(Err(WaitOutcome::Ready));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn resume_pending_verification(
+        &mut self,
+        pending: PendingVerification,
+        trigger_url_key: Option<String>,
+        trigger_url: Option<String>,
+    ) -> Result<WaitAction, CrawlError> {
+        let _verification_guard = match self.acquire_verification_lock(&pending.host).await? {
+            Ok(guard) => guard,
+            Err(WaitOutcome::Paused) => return Ok(WaitAction::Paused),
+            Err(WaitOutcome::Cancelled) => return Ok(WaitAction::Cancelled),
+            Err(WaitOutcome::HostExcluded) => {
+                let now = self.clock.now_timestamp();
+                self.store.set_pending_verification(None).await?;
+                self.store
+                    .set_state(RunState::Running, None, None, &now)
+                    .await?;
+                emit_state_changed(
+                    self.store,
+                    self.emitter,
+                    RunState::Running,
+                    None,
+                    None,
+                    &now,
+                )
+                .await?;
+                return Ok(WaitAction::Excluded);
+            }
+            Err(WaitOutcome::Ready) => return Ok(WaitAction::Skip),
+        };
+        let (trigger_key, trigger_url) = match trigger_url_key.filter(|key| !key.is_empty()) {
+            Some(key) => (key, trigger_url.unwrap_or_default()),
+            None => match self.store.find_url_for_origin(&pending.origin)? {
+                Some((key, url)) => {
+                    self.store
+                        .set_pending_verification_with_trigger(
+                            Some(pending.clone()),
+                            Some(key.clone()),
+                            Some(url.clone()),
+                        )
+                        .await?;
+                    (key, url)
+                }
+                None => (String::new(), trigger_url.unwrap_or_default()),
+            },
+        };
+        self.set_verification_session(VerificationRetryState {
+            origin: pending.origin.clone(),
+            host: pending.host.clone(),
+            url_key: trigger_key,
+            trigger_url,
+            previous_attempt: pending.attempt,
+            responder: None,
+        });
+        self.verification_gate.set_awaiting();
+        let now = self.clock.now_timestamp();
+        emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Info,
+            format!(
+                "Resumed pending verification for {} (attempt {})",
+                pending.origin, pending.attempt
+            ),
+        )
+        .await?;
+        emit_verification_required(self.store, self.emitter, pending.clone(), &now).await?;
+        match self.await_verification_command(&pending).await? {
+            WaitAction::Retry(responder) => {
+                let trigger_present = self
+                    .verification_session_snapshot()
+                    .is_some_and(|(_, _, key, _, _)| !key.is_empty());
+                if !trigger_present {
+                    let _ = self.clear_verification_runtime();
+                    self.control.bump_verification_epoch();
+                    self.store.set_pending_verification(None).await?;
+                    self.store
+                        .set_state(RunState::Running, None, None, &now)
+                        .await?;
+                    self.control
+                        .reject_verification_requests(
+                            RunState::Running,
+                            "apply verification command after verification retry could not start",
+                        )
+                        .await;
+                    emit_log(
+                        self.store,
+                        self.emitter,
+                        LogLevel::Warn,
+                        format!(
+                            "Verification retry for {} could not start because no triggering URL remained queued",
+                            pending.origin
+                        ),
+                    )
+                    .await?;
+                    emit_state_changed(
+                        self.store,
+                        self.emitter,
+                        RunState::Running,
+                        None,
+                        None,
+                        &now,
+                    )
+                    .await?;
+                    emit_verification_resolved(
+                        self.store,
+                        self.emitter,
+                        pending.host,
+                        VerificationOutcome::Skipped,
+                        &now,
+                    )
+                    .await?;
+                    let _ = responder.send(Err(CrawlError::Verification {
+                        message: "pending verification has no queued triggering URL to retry"
+                            .to_owned(),
+                    }));
+                    return Ok(WaitAction::Skip);
+                }
+                self.update_verification_session(|session| {
+                    session.previous_attempt = pending.attempt;
+                    session.responder = Some(responder);
+                });
+                self.verification_gate.set_retrying();
+                Ok(WaitAction::Skip)
+            }
+            other => Ok(other),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_http_challenge(
         &mut self,
@@ -1535,6 +2505,19 @@ impl<'a> RunContext<'a> {
         signal: ChallengeSignal,
         ttl_refreshed: bool,
     ) -> Result<ChallengeDecision, CrawlError> {
+        if self.verification_gate.is_active() && !self.verification_owner_matches(claim) {
+            return Ok(ChallengeDecision::Deferred);
+        }
+        let _verification_guard = match self.acquire_verification_lock(&claim.host).await? {
+            Ok(guard) => guard,
+            Err(WaitOutcome::Paused) => return Ok(ChallengeDecision::Paused),
+            Err(WaitOutcome::Cancelled) => return Ok(ChallengeDecision::Cancelled),
+            Err(WaitOutcome::HostExcluded) => return Ok(ChallengeDecision::Excluded),
+            Err(WaitOutcome::Ready) => return Ok(ChallengeDecision::Continue),
+        };
+        if self.verification_gate.is_active() && !self.verification_owner_matches(claim) {
+            return Ok(ChallengeDecision::Deferred);
+        }
         let reason_label = challenge_reason_label(signal.reason);
         emit_log(
             self.store,
@@ -1588,18 +2571,31 @@ impl<'a> RunContext<'a> {
             return Ok(ChallengeDecision::Continue);
         }
 
+        let owner_retry_attempt = {
+            let guard = self
+                .verification_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|session| session.url_key == claim.url_key)
+                .map(|session| session.previous_attempt)
+        };
+        let trigger_url_key = claim.url_key.clone();
+        let trigger_url = current_url.to_string();
         let pending: PendingVerification;
-        if let Some(retry) = self.verification_retry.as_ref()
-            && retry.origin == origin
-        {
-            if retry.previous_attempt >= 2 {
+        if let Some(previous_attempt) = owner_retry_attempt {
+            if previous_attempt >= 2 {
+                let session = self
+                    .clear_verification_runtime()
+                    .expect("verification session checked above");
                 let now = self.clock.now_timestamp();
                 self.store
                     .set_origin_verification(
                         OriginVerificationState {
                             origin: origin.to_owned(),
                             host: current_host.to_owned(),
-                            consecutive_attempts: retry.previous_attempt,
+                            consecutive_attempts: previous_attempt,
                             browser_only: true,
                             blocked_challenge: false,
                         },
@@ -1643,12 +2639,15 @@ impl<'a> RunContext<'a> {
                     &now,
                 )
                 .await?;
+                if let Some(responder) = session.responder {
+                    let _ = responder.send(Ok(()));
+                }
+                self.flush_deferred_responders_ok();
                 return Ok(ChallengeDecision::BrowserOnly);
             }
             let previous = self
-                .verification_retry
-                .take()
-                .expect("retry state checked above");
+                .clear_verification_runtime()
+                .expect("verification session checked above");
             let now = self.clock.now_timestamp();
             self.store
                 .set_origin_verification(
@@ -1670,8 +2669,21 @@ impl<'a> RunContext<'a> {
             };
             self.control.bump_verification_epoch();
             self.store
-                .set_pending_verification(Some(pending.clone()))
+                .set_pending_verification_with_trigger(
+                    Some(pending.clone()),
+                    Some(trigger_url_key.clone()),
+                    Some(trigger_url.clone()),
+                )
                 .await?;
+            self.set_verification_session(VerificationRetryState {
+                origin: origin.to_owned(),
+                host: current_host.to_owned(),
+                url_key: trigger_url_key.clone(),
+                trigger_url: trigger_url.clone(),
+                previous_attempt: 2,
+                responder: None,
+            });
+            self.verification_gate.set_awaiting();
             emit_log(
                 self.store,
                 self.emitter,
@@ -1717,8 +2729,21 @@ impl<'a> RunContext<'a> {
             };
             self.control.bump_verification_epoch();
             self.store
-                .set_pending_verification(Some(pending.clone()))
+                .set_pending_verification_with_trigger(
+                    Some(pending.clone()),
+                    Some(trigger_url_key.clone()),
+                    Some(trigger_url.clone()),
+                )
                 .await?;
+            self.set_verification_session(VerificationRetryState {
+                origin: origin.to_owned(),
+                host: current_host.to_owned(),
+                url_key: trigger_url_key.clone(),
+                trigger_url: trigger_url.clone(),
+                previous_attempt: new_attempt,
+                responder: None,
+            });
+            self.verification_gate.set_awaiting();
             self.store
                 .set_state(RunState::AwaitingVerification, None, None, &now)
                 .await?;
@@ -1744,33 +2769,49 @@ impl<'a> RunContext<'a> {
             self.flush_deferred_responders_ok();
         }
 
-        match self.await_verification_command(claim, &pending).await? {
+        match self.await_verification_command(&pending).await? {
             WaitAction::Retry(responder) => {
-                self.verification_retry = Some(VerificationRetryState {
-                    origin: origin.to_owned(),
-                    host: current_host.to_owned(),
-                    previous_attempt: pending.attempt,
-                    responder: Some(responder),
+                let updated = self.update_verification_session(|session| {
+                    session.origin = origin.to_owned();
+                    session.host = current_host.to_owned();
+                    session.previous_attempt = pending.attempt;
+                    session.responder = Some(responder);
                 });
+                if !updated {
+                    self.set_verification_session(VerificationRetryState {
+                        origin: origin.to_owned(),
+                        host: current_host.to_owned(),
+                        url_key: trigger_url_key,
+                        trigger_url,
+                        previous_attempt: pending.attempt,
+                        responder: None,
+                    });
+                }
+                self.verification_gate.set_retrying();
                 Ok(ChallengeDecision::Retry)
             }
             WaitAction::Skip => Ok(ChallengeDecision::Continue),
             WaitAction::Excluded => Ok(ChallengeDecision::Excluded),
+            WaitAction::Paused => Ok(ChallengeDecision::Paused),
             WaitAction::Cancelled => Ok(ChallengeDecision::Cancelled),
         }
     }
 
     async fn await_verification_command(
         &mut self,
-        _claim: &ClaimedUrl,
         pending: &PendingVerification,
     ) -> Result<WaitAction, CrawlError> {
+        let _accepting = VerificationAcceptingGuard::new(self.control);
         let mut control_rx = self.control.subscribe();
         let mut browser_open = false;
         loop {
             if self.control.is_cancelled() {
-                if browser_open && let Ok(Some(gateway)) = self.ensure_gateway().await {
+                let _ = self.clear_verification_runtime();
+                if (browser_open || self.browser.verification_open())
+                    && let Ok(Some(gateway)) = self.ensure_gateway().await
+                {
                     let _ = gateway.close_verification_browser().await;
+                    self.browser.mark_verification_closed();
                 }
                 self.control.bump_verification_epoch();
                 let _ = self.store.set_pending_verification(None).await;
@@ -1796,24 +2837,65 @@ impl<'a> RunContext<'a> {
                 .await;
                 return Ok(WaitAction::Cancelled);
             }
+            if self.control.is_paused() {
+                let _ = self.clear_verification_runtime();
+                if (browser_open || self.browser.verification_open())
+                    && let Ok(Some(gateway)) = self.ensure_gateway().await
+                {
+                    if let Err(error) = gateway.close_verification_browser().await {
+                        emit_log(
+                            self.store,
+                            self.emitter,
+                            LogLevel::Warn,
+                            self.store.redact_text(&format!(
+                                "Failed to close verification browser while pausing {}: {}",
+                                pending.host,
+                                error.message()
+                            )),
+                        )
+                        .await?;
+                    }
+                    self.browser.mark_verification_closed();
+                }
+                self.control
+                    .reject_verification_requests(
+                        RunState::Paused,
+                        "apply verification command while the run is paused",
+                    )
+                    .await;
+                emit_log(
+                    self.store,
+                    self.emitter,
+                    LogLevel::Info,
+                    format!(
+                        "Paused while awaiting verification for {}; pending record preserved",
+                        pending.host
+                    ),
+                )
+                .await?;
+                return Ok(WaitAction::Paused);
+            }
             if self.control.is_host_excluded(&pending.host)
                 || self.store.is_host_excluded(&pending.host)?
             {
-                if browser_open
+                let _ = self.clear_verification_runtime();
+                if (browser_open || self.browser.verification_open())
                     && let Ok(Some(gateway)) = self.ensure_gateway().await
-                    && let Err(error) = gateway.close_verification_browser().await
                 {
-                    emit_log(
-                        self.store,
-                        self.emitter,
-                        LogLevel::Warn,
-                        self.store.redact_text(&format!(
-                            "Failed to close verification browser for excluded host {}: {}",
-                            pending.host,
-                            error.message()
-                        )),
-                    )
-                    .await?;
+                    if let Err(error) = gateway.close_verification_browser().await {
+                        emit_log(
+                            self.store,
+                            self.emitter,
+                            LogLevel::Warn,
+                            self.store.redact_text(&format!(
+                                "Failed to close verification browser for excluded host {}: {}",
+                                pending.host,
+                                error.message()
+                            )),
+                        )
+                        .await?;
+                    }
+                    self.browser.mark_verification_closed();
                 }
                 let now = self.clock.now_timestamp();
                 self.control.bump_verification_epoch();
@@ -1959,7 +3041,9 @@ impl<'a> RunContext<'a> {
                                     continue;
                                 }
                             };
-                            if let Err(error) = gateway.close_verification_browser().await {
+                            let close_result = gateway.close_verification_browser().await;
+                            self.browser.mark_verification_closed();
+                            if let Err(error) = close_result {
                                 browser_open = false;
                                 self.emit_verification_failed(
                                     &pending.host,
@@ -2005,7 +3089,9 @@ impl<'a> RunContext<'a> {
                                     }));
                                     continue;
                                 };
-                                if let Err(error) = gateway.close_verification_browser().await {
+                                let close_result = gateway.close_verification_browser().await;
+                                self.browser.mark_verification_closed();
+                                if let Err(error) = close_result {
                                     browser_open = false;
                                     self.emit_verification_failed(
                                         &pending.host,
@@ -2026,6 +3112,7 @@ impl<'a> RunContext<'a> {
                                 }
                             }
                             let now = self.clock.now_timestamp();
+                            let _ = self.clear_verification_runtime();
                             self.control.bump_verification_epoch();
                             self.block_origin_challenge(&pending.origin, &pending.host, true)
                                 .await?;
@@ -2413,10 +3500,10 @@ impl<'a> RunContext<'a> {
     }
 
     async fn attempt_render(&mut self, claim: &ClaimedUrl, url: &Url) -> RenderAttempt {
-        if !self.browser.can_render() {
+        if !self.browser.can_render().await {
             return RenderAttempt::Unavailable;
         }
-        let Some(gateway) = self.browser.gateway.clone() else {
+        let Some(gateway) = self.browser.gateway().await else {
             return RenderAttempt::Unavailable;
         };
         let control = self.control;
@@ -2424,12 +3511,40 @@ impl<'a> RunContext<'a> {
         if control.is_cancelled() || control.is_host_excluded(&claim.host) {
             return RenderAttempt::Cancelled;
         }
+        if control.is_paused() {
+            return RenderAttempt::Paused;
+        }
+        let render_guard = {
+            let mut receiver = control.subscribe();
+            let acquire = self.render_slot.lock();
+            tokio::pin!(acquire);
+            loop {
+                if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+                    return RenderAttempt::Cancelled;
+                }
+                if control.is_paused() {
+                    return RenderAttempt::Paused;
+                }
+                tokio::select! {
+                    guard = &mut acquire => break guard,
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            break acquire.await;
+                        }
+                    }
+                }
+            }
+        };
         let mut receiver = control.subscribe();
         let acquire = gate.acquire();
         tokio::pin!(acquire);
         let permit = loop {
             if control.is_cancelled() || control.is_host_excluded(&claim.host) {
                 return RenderAttempt::Cancelled;
+            }
+            if control.is_paused() {
+                drop(render_guard);
+                return RenderAttempt::Paused;
             }
             tokio::select! {
                 permit = &mut acquire => break permit,
@@ -2442,7 +3557,13 @@ impl<'a> RunContext<'a> {
         };
         if control.is_cancelled() || control.is_host_excluded(&claim.host) {
             drop(permit);
+            drop(render_guard);
             return RenderAttempt::Cancelled;
+        }
+        if control.is_paused() {
+            drop(permit);
+            drop(render_guard);
+            return RenderAttempt::Paused;
         }
         let policy = Arc::new(RunRenderPolicy::new(
             self.store,
@@ -2461,6 +3582,7 @@ impl<'a> RunContext<'a> {
         };
         let result = gateway.render(render_request).await;
         drop(permit);
+        drop(render_guard);
         let redirect_links = policy.take_redirect_links();
         let blocked_count = policy.blocked_count();
         drop(policy);
@@ -2474,7 +3596,7 @@ impl<'a> RunContext<'a> {
                 blocked_count,
             },
             Err(error) => {
-                let disabled_now = self.browser.record_failure(&error);
+                let disabled_now = self.browser.record_failure(&error).await;
                 RenderAttempt::Failed {
                     message: error.message().to_owned(),
                     label: error.label(),
@@ -2510,7 +3632,7 @@ impl<'a> RunContext<'a> {
             .host_str()
             .map(scope_host_key)
             .unwrap_or_default();
-        if browser_only && self.browser.gateway.is_none() {
+        if browser_only && !self.browser.has_gateway().await {
             let _ = self.ensure_gateway().await?;
         }
         let rules = match self
@@ -2521,6 +3643,10 @@ impl<'a> RunContext<'a> {
             RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
                 self.release_claim(&claim).await?;
                 return Ok(ProcessOutcome::Cancelled);
+            }
+            RulesControl::ClaimStopped(WaitOutcome::Paused) => {
+                self.release_claim(&claim).await?;
+                return Ok(ProcessOutcome::Paused);
             }
             RulesControl::ClaimStopped(_) => {
                 let _ = self.release_claim(&claim).await;
@@ -2546,6 +3672,10 @@ impl<'a> RunContext<'a> {
             return Ok(ProcessOutcome::Continue);
         }
         match attempt {
+            RenderAttempt::Paused => {
+                let _ = self.release_claim(&claim).await;
+                Ok(ProcessOutcome::Paused)
+            }
             RenderAttempt::Cancelled => {
                 self.release_claim(&claim).await?;
                 if self.control.is_cancelled() {
@@ -2774,6 +3904,10 @@ impl<'a> RunContext<'a> {
                         Some(WaitOutcome::Cancelled) => {
                             self.release_claim(&claim).await?;
                             return Ok(ProcessOutcome::Cancelled);
+                        }
+                        Some(WaitOutcome::Paused) => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Paused);
                         }
                         Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
                             return Ok(ProcessOutcome::Continue);
@@ -3015,13 +4149,17 @@ impl<'a> RunContext<'a> {
         }
         let mut current_url = current_url;
         let mut redirects_followed = 0_u32;
-        let mut retries_in_hop = 0_u32;
+        let mut retries_in_hop = claim.retry_count;
         let mut redirect_links: Vec<LinkRow> = Vec::new();
 
         loop {
             if self.control.is_cancelled() {
                 self.release_claim(&claim).await?;
                 return Ok(ProcessOutcome::Cancelled);
+            }
+            if self.control.is_paused() {
+                self.release_claim(&claim).await?;
+                return Ok(ProcessOutcome::Paused);
             }
             if self.control.is_host_excluded(&claim.host)
                 || self.store.is_host_excluded(&claim.host)?
@@ -3058,6 +4196,10 @@ impl<'a> RunContext<'a> {
                 RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
                     self.release_claim(&claim).await?;
                     return Ok(ProcessOutcome::Cancelled);
+                }
+                RulesControl::ClaimStopped(WaitOutcome::Paused) => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Paused);
                 }
                 RulesControl::ClaimStopped(_) | RulesControl::TargetExcluded => {
                     return Ok(ProcessOutcome::Continue);
@@ -3103,6 +4245,7 @@ impl<'a> RunContext<'a> {
                 scope_info: self.scope_info,
                 clock: &self.clock,
                 fetcher: self.fetcher,
+                site_semaphore: self.site_semaphore,
             };
             let (fetch_step, ttl_refreshed) = fetch_once_controlled(
                 self.fetcher,
@@ -3117,6 +4260,10 @@ impl<'a> RunContext<'a> {
             )
             .await?;
             let outcome = match fetch_step {
+                FetchStep::Paused => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Paused);
+                }
                 FetchStep::Cancelled => {
                     self.release_claim(&claim).await?;
                     return Ok(ProcessOutcome::Cancelled);
@@ -3143,7 +4290,8 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&current_url).await?;
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let source_url = current_url.to_string();
                     let html_response = is_html_content_type(response.content_type.as_deref());
                     let decoded_html = if html_response {
@@ -3180,6 +4328,10 @@ impl<'a> RunContext<'a> {
                             return Ok(ProcessOutcome::Continue);
                         }
                         match render_attempt {
+                            RenderAttempt::Paused => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Paused);
+                            }
                             RenderAttempt::Cancelled => {
                                 self.release_claim(&claim).await?;
                                 if self.control.is_cancelled() {
@@ -3233,10 +4385,8 @@ impl<'a> RunContext<'a> {
                                 }
                             }
                             RenderAttempt::Unavailable => {
-                                if self.browser.mode == JsMode::Auto
-                                    && self.browser.unavailable
-                                    && !self.browser.disabled
-                                {
+                                let (mode, unavailable, disabled) = self.browser.mode_flags().await;
+                                if mode == JsMode::Auto && unavailable && !disabled {
                                     // The actionable warning is emitted once at run start.
                                 }
                             }
@@ -3273,6 +4423,10 @@ impl<'a> RunContext<'a> {
                                 Some(WaitOutcome::Cancelled) => {
                                     self.release_claim(&claim).await?;
                                     return Ok(ProcessOutcome::Cancelled);
+                                }
+                                Some(WaitOutcome::Paused) => {
+                                    self.release_claim(&claim).await?;
+                                    return Ok(ProcessOutcome::Paused);
                                 }
                                 Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
                                     return Ok(ProcessOutcome::Continue);
@@ -3404,6 +4558,10 @@ impl<'a> RunContext<'a> {
                                 self.release_claim(&claim).await?;
                                 return Ok(ProcessOutcome::Cancelled);
                             }
+                            Some(WaitOutcome::Paused) => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Paused);
+                            }
                             Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
                                 return Ok(ProcessOutcome::Continue);
                             }
@@ -3519,7 +4677,8 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&current_url).await?;
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let target = match canonicalize_url(target.as_str()) {
                         Ok(target) => target,
                         Err(error) => {
@@ -3653,6 +4812,10 @@ impl<'a> RunContext<'a> {
                         RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
                             self.release_claim(&claim).await?;
                             return Ok(ProcessOutcome::Cancelled);
+                        }
+                        RulesControl::ClaimStopped(WaitOutcome::Paused) => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Paused);
                         }
                         RulesControl::ClaimStopped(_) => {
                             return Ok(ProcessOutcome::Continue);
@@ -3825,7 +4988,8 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
-                        self.resolve_http_retry_success(&current_url).await?;
+                        self.resolve_http_retry_success(&claim, &current_url)
+                            .await?;
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -3861,7 +5025,7 @@ impl<'a> RunContext<'a> {
                         failure.status,
                         Some(summary.clone()),
                         Some(delay),
-                        Some(next_attempt_at),
+                        Some(next_attempt_at.clone()),
                     )
                     .await?
                     {
@@ -3877,14 +5041,33 @@ impl<'a> RunContext<'a> {
                         ),
                     )
                     .await?;
-                    match wait_duration(delay, self.control, &claim.host).await {
-                        WaitOutcome::Cancelled => {
-                            self.release_claim(&claim).await?;
-                            return Ok(ProcessOutcome::Cancelled);
-                        }
-                        WaitOutcome::HostExcluded => return Ok(ProcessOutcome::Continue),
-                        WaitOutcome::Ready => {}
+                    if self.control.is_cancelled() {
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
                     }
+                    if self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let parked = self
+                        .store
+                        .park_url_claim(
+                            &claim.url_key,
+                            &claim.lease_token,
+                            &next_attempt_at,
+                            &attempt_finished,
+                        )
+                        .await?;
+                    if !parked {
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                        {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        return Err(lease_lost());
+                    }
+                    return Ok(ProcessOutcome::Parked);
                 }
                 AttemptOutcome::Challenge(signal) => {
                     let reason_label = challenge_reason_label(signal.reason);
@@ -3918,8 +5101,16 @@ impl<'a> RunContext<'a> {
                             retries_in_hop = 0;
                             continue;
                         }
+                        ChallengeDecision::Deferred => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Continue);
+                        }
                         ChallengeDecision::Continue | ChallengeDecision::Excluded => {
                             return Ok(ProcessOutcome::Continue);
+                        }
+                        ChallengeDecision::Paused => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Paused);
                         }
                         ChallengeDecision::Cancelled => {
                             self.release_claim(&claim).await?;
@@ -3947,7 +5138,8 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&current_url).await?;
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let failed = self
                         .store
                         .fail_url_claim(
@@ -3982,11 +5174,15 @@ impl<'a> RunContext<'a> {
         }
         let mut current_host = claim.host.clone();
         let mut redirects_followed = 0_u32;
-        let mut retries_in_hop = 0_u32;
+        let mut retries_in_hop = claim.retry_count;
         loop {
             if self.control.is_cancelled() {
                 self.release_claim(&claim).await?;
                 return Ok(ProcessOutcome::Cancelled);
+            }
+            if self.control.is_paused() {
+                self.release_claim(&claim).await?;
+                return Ok(ProcessOutcome::Paused);
             }
             if self.control.is_host_excluded(&claim.host)
                 || self.store.is_host_excluded(&claim.host)?
@@ -4007,6 +5203,10 @@ impl<'a> RunContext<'a> {
                 RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
                     self.release_claim(&claim).await?;
                     return Ok(ProcessOutcome::Cancelled);
+                }
+                RulesControl::ClaimStopped(WaitOutcome::Paused) => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Paused);
                 }
                 RulesControl::ClaimStopped(_) => return Ok(ProcessOutcome::Continue),
                 RulesControl::TargetExcluded => {
@@ -4039,6 +5239,7 @@ impl<'a> RunContext<'a> {
                 scope_info: self.scope_info,
                 clock: &self.clock,
                 fetcher: self.fetcher,
+                site_semaphore: self.site_semaphore,
             };
             let (fetch_step, ttl_refreshed) = fetch_once_controlled(
                 self.fetcher,
@@ -4053,6 +5254,10 @@ impl<'a> RunContext<'a> {
             )
             .await?;
             let outcome = match fetch_step {
+                FetchStep::Paused => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Paused);
+                }
                 FetchStep::Cancelled => {
                     self.release_claim(&claim).await?;
                     return Ok(ProcessOutcome::Cancelled);
@@ -4078,7 +5283,8 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&current_url).await?;
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let completion = UrlCompletion {
                         http_status: Some(response.status),
                         content_type: response.content_type.clone(),
@@ -4263,7 +5469,8 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&current_url).await?;
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let target = match canonicalize_url(target.as_str()) {
                         Ok(target) => target,
                         Err(error) => {
@@ -4350,7 +5557,8 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
-                        self.resolve_http_retry_success(&current_url).await?;
+                        self.resolve_http_retry_success(&claim, &current_url)
+                            .await?;
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -4386,7 +5594,7 @@ impl<'a> RunContext<'a> {
                         failure.status,
                         Some(summary.clone()),
                         Some(delay),
-                        Some(next_attempt_at),
+                        Some(next_attempt_at.clone()),
                     )
                     .await?
                     {
@@ -4402,14 +5610,33 @@ impl<'a> RunContext<'a> {
                         ),
                     )
                     .await?;
-                    match wait_duration(delay, self.control, &claim.host).await {
-                        WaitOutcome::Cancelled => {
-                            self.release_claim(&claim).await?;
-                            return Ok(ProcessOutcome::Cancelled);
-                        }
-                        WaitOutcome::HostExcluded => return Ok(ProcessOutcome::Continue),
-                        WaitOutcome::Ready => {}
+                    if self.control.is_cancelled() {
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
                     }
+                    if self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?
+                    {
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                    let parked = self
+                        .store
+                        .park_url_claim(
+                            &claim.url_key,
+                            &claim.lease_token,
+                            &next_attempt_at,
+                            &attempt_finished,
+                        )
+                        .await?;
+                    if !parked {
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                        {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        return Err(lease_lost());
+                    }
+                    return Ok(ProcessOutcome::Parked);
                 }
                 AttemptOutcome::Challenge(signal) => {
                     let reason_label = challenge_reason_label(signal.reason);
@@ -4443,8 +5670,16 @@ impl<'a> RunContext<'a> {
                             retries_in_hop = 0;
                             continue;
                         }
+                        ChallengeDecision::Deferred => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Continue);
+                        }
                         ChallengeDecision::Continue | ChallengeDecision::Excluded => {
                             return Ok(ProcessOutcome::Continue);
+                        }
+                        ChallengeDecision::Paused => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Paused);
                         }
                         ChallengeDecision::Cancelled => {
                             self.release_claim(&claim).await?;
@@ -4472,7 +5707,8 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&current_url).await?;
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let failed = self
                         .store
                         .fail_url_claim(
@@ -4494,6 +5730,623 @@ impl<'a> RunContext<'a> {
     }
 }
 
+#[derive(Debug)]
+enum StopReason {
+    Paused,
+    Cancelled,
+    Error(CrawlError),
+}
+
+struct RunOwnershipLock {
+    _file: std::fs::File,
+}
+
+fn acquire_run_ownership(run_dir: &Path, state: RunState) -> Result<RunOwnershipLock, CrawlError> {
+    let lock_path = run_dir.join(".crawler.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| CrawlError::Storage {
+            path: Some(lock_path),
+            message: error.to_string(),
+        })?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(RunOwnershipLock { _file: file }),
+        Err(_) => Err(CrawlError::InvalidStateTransition {
+            state,
+            action: "start or resume a run that already has an active supervisor".to_owned(),
+        }),
+    }
+}
+
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn collect_temp_files(
+    current: &Path,
+    relative: &str,
+    out: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let entries = match std::fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(error) => {
+            errors.push(format!("{}: {error}", current.display()));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        if is_link_like(&metadata) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_relative = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        if metadata.is_dir() {
+            collect_temp_files(&path, &child_relative, out, errors);
+        } else if metadata.is_file() && name.starts_with(".tmp-") {
+            out.push(child_relative);
+        }
+    }
+}
+
+async fn cleanup_pending_artifacts(
+    store: &Store,
+    run_dir: &Path,
+    emitter: &EventEmitter,
+) -> Result<(), CrawlError> {
+    let pending = store.pending_artifact_cleanup_rows()?;
+    let mut errors = Vec::new();
+    for (artifact_id, artifact) in pending {
+        let mut removed = true;
+        if let Some(temp_path) = &artifact.temp_path
+            && let Err(error) = crate::outputs::safe_fs::remove_relative_file(run_dir, temp_path)
+        {
+            removed = false;
+            errors.push(format!("{temp_path}: {error}"));
+        }
+        if let Err(error) =
+            crate::outputs::safe_fs::remove_relative_file(run_dir, &artifact.relative_path)
+        {
+            removed = false;
+            errors.push(format!("{}: {error}", artifact.relative_path));
+        }
+        if removed {
+            let _ = store.mark_artifact_removed(&artifact_id).await?;
+        }
+    }
+    let mut temp_files = Vec::new();
+    collect_temp_files(run_dir, "", &mut temp_files, &mut errors);
+    for relative in temp_files {
+        if let Err(error) = crate::outputs::safe_fs::remove_relative_file(run_dir, &relative) {
+            errors.push(format!("{relative}: {error}"));
+        }
+    }
+    for error in errors {
+        let _ = emit_log(
+            store,
+            emitter,
+            LogLevel::Warn,
+            format!("Failed to clean up pending artifact: {error}"),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+fn manifest_is_stale(_store: &Store, run_dir: &Path, run: &crate::store::StoredRun) -> bool {
+    const REQUIRED_OUTPUTS: [&str; 5] = [
+        "links/internal.csv",
+        "links/external.csv",
+        "links/excluded.csv",
+        "flags/matches.jsonl",
+        "logs/run.log",
+    ];
+    let path = run_dir::manifest_path(run_dir);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return true;
+    };
+    let Ok(manifest) = serde_json::from_slice::<crate::outputs::RunManifest>(&bytes) else {
+        return true;
+    };
+    if manifest.state != run.state
+        || manifest.pause_reason != run.pause_reason
+        || manifest.error_summary != run.error_summary
+        || manifest.finished_at != run.finished_at
+        || manifest.export_generation != run.export_generation
+    {
+        return true;
+    }
+    if REQUIRED_OUTPUTS.iter().any(|required| {
+        !manifest
+            .outputs
+            .iter()
+            .any(|output| output.path == *required)
+    }) {
+        return true;
+    }
+    for output in &manifest.outputs {
+        if !crate::paths::is_safe_relative_path(&output.path) {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(run_dir.join(&output.path)) else {
+            return true;
+        };
+        if bytes.len() as u64 != output.size_bytes {
+            return true;
+        }
+        let digest = Sha256::digest(&bytes);
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        if !hex.eq_ignore_ascii_case(&output.sha256) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn close_verification_for_stop(
+    browser: &SharedBrowser,
+    store: &Store,
+    emitter: &EventEmitter,
+) -> Result<(), CrawlError> {
+    if !browser.verification_open() {
+        return Ok(());
+    }
+    if let Err(error) = browser.close_verification_if_open().await {
+        emit_log(
+            store,
+            emitter,
+            LogLevel::Warn,
+            store.redact_text(&format!(
+                "Failed to close verification browser while stopping the run: {}",
+                error.message()
+            )),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_persisted_session(
+    store: &Store,
+    emitter: &EventEmitter,
+    browser: &SharedBrowser,
+    control: &RunControl,
+    fetcher: &HttpSession,
+    clock: &Arc<dyn Clock>,
+    registrable_domain: &str,
+    root_origin: &str,
+) -> Result<(), CrawlError> {
+    let metadata = store.session_metadata()?;
+    let mut origins = store.distinct_origins().unwrap_or_default();
+    if !origins.iter().any(|origin| origin == root_origin) {
+        origins.push(root_origin.to_owned());
+    }
+    let mut restored_any = false;
+    if metadata.harvested_at.is_some() {
+        let gateway = browser
+            .ensure_gateway(store, emitter, registrable_domain, control)
+            .await?;
+        let mut restored = false;
+        if let Some(gateway) = gateway {
+            let request = ProfileHarvestRequest {
+                profile_dir: profile_directory(registrable_domain),
+            };
+            match gateway.harvest_profile_session(request).await {
+                Ok(snapshot) => {
+                    if let Some(jar) = fetcher.jar().cloned() {
+                        for origin in &origins {
+                            let redaction = jar.apply_harvest(origin, &snapshot, clock.now());
+                            store.add_cookie_redaction(redaction);
+                        }
+                    }
+                    let user_agent = snapshot
+                        .user_agent
+                        .clone()
+                        .or_else(|| metadata.user_agent.clone());
+                    fetcher.restore_user_agent(user_agent.as_deref());
+                    store
+                        .set_session_metadata(SessionMetadata {
+                            harvested_at: Some(clock.now_timestamp()),
+                            user_agent,
+                        })
+                        .await?;
+                    emit_log(
+                        store,
+                        emitter,
+                        LogLevel::Info,
+                        format!(
+                            "Restored browser session from the persistent profile ({} cookie(s))",
+                            snapshot.cookies.len()
+                        ),
+                    )
+                    .await?;
+                    restored = true;
+                }
+                Err(error) => {
+                    let message = store.redact_text(&format!(
+                        "Browser session restore harvest failed after resume: {}",
+                        error.message()
+                    ));
+                    emit_log(store, emitter, LogLevel::Warn, message).await?;
+                }
+            }
+        } else {
+            emit_log(
+                store,
+                emitter,
+                LogLevel::Warn,
+                "Browser session restore harvest skipped after resume: no Chromium browser is available; next request will retry the persistent profile harvest",
+            )
+            .await?;
+        }
+        if !restored && let Some(jar) = fetcher.jar().cloned() {
+            for origin in &origins {
+                jar.mark_ttl_due(origin, clock.now());
+            }
+        }
+        restored_any = restored;
+    }
+    if !restored_any && metadata.user_agent.is_some() {
+        fetcher.restore_user_agent(metadata.user_agent.as_deref());
+        emit_log(
+            store,
+            emitter,
+            LogLevel::Info,
+            "Restored browser user agent from persisted session metadata",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn finalize_pause(
+    store: &Store,
+    run_dir: &Path,
+    emitter: &EventEmitter,
+    control: &RunControl,
+    browser: &SharedBrowser,
+    reason: PauseReason,
+) -> Result<(), CrawlError> {
+    close_verification_for_stop(browser, store, emitter).await?;
+    let now = now_timestamp();
+    store.requeue_in_flight(&now).await?;
+    cleanup_pending_artifacts(store, run_dir, emitter).await?;
+    control.bump_verification_epoch();
+    control
+        .reject_verification_requests(
+            RunState::Paused,
+            "apply verification command while the run is paused",
+        )
+        .await;
+    emit_log(store, emitter, LogLevel::Info, "Run paused").await?;
+    store
+        .set_state(RunState::Paused, Some(reason), None, &now)
+        .await?;
+    emit_state_changed(store, emitter, RunState::Paused, Some(reason), None, &now).await?;
+    match store.export_snapshot().await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let failure_at = now_timestamp();
+            let summary = format!("finalization failed: {error}");
+            let _ = store
+                .set_state(
+                    RunState::Paused,
+                    Some(PauseReason::StorageError),
+                    Some(summary.clone()),
+                    &failure_at,
+                )
+                .await;
+            let _ = emit_state_changed(
+                store,
+                emitter,
+                RunState::Paused,
+                Some(PauseReason::StorageError),
+                Some(summary),
+                &failure_at,
+            )
+            .await;
+            let _ = emit_log(
+                store,
+                emitter,
+                LogLevel::Error,
+                format!("Finalization failed: {error}"),
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
+async fn finalize_cancel(
+    store: &Store,
+    run_dir: &Path,
+    emitter: &EventEmitter,
+    control: &RunControl,
+    browser: Option<&SharedBrowser>,
+) -> Result<(), CrawlError> {
+    if let Some(browser) = browser {
+        close_verification_for_stop(browser, store, emitter).await?;
+    }
+    let now = now_timestamp();
+    store.requeue_in_flight(&now).await?;
+    cleanup_pending_artifacts(store, run_dir, emitter).await?;
+    let pending = store.snapshot()?.pending_verification;
+    if let Some(pending) = pending {
+        control.bump_verification_epoch();
+        store.set_pending_verification(None).await?;
+        emit_verification_resolved(
+            store,
+            emitter,
+            pending.host,
+            VerificationOutcome::Skipped,
+            &now,
+        )
+        .await?;
+    }
+    control
+        .reject_verification_requests(
+            RunState::Cancelled,
+            "apply verification command after the run was cancelled",
+        )
+        .await;
+    emit_log(store, emitter, LogLevel::Warn, "Run cancelled").await?;
+    store
+        .set_state(RunState::Cancelled, None, None, &now)
+        .await?;
+    if let Err(error) = store.export_snapshot().await {
+        let failure_at = now_timestamp();
+        let summary = format!("finalization failed: {error}");
+        let _ = store
+            .set_state(
+                RunState::Paused,
+                Some(PauseReason::StorageError),
+                Some(summary.clone()),
+                &failure_at,
+            )
+            .await;
+        let _ = emit_state_changed(
+            store,
+            emitter,
+            RunState::Paused,
+            Some(PauseReason::StorageError),
+            Some(summary),
+            &failure_at,
+        )
+        .await;
+        let _ = emit_log(
+            store,
+            emitter,
+            LogLevel::Error,
+            format!("Finalization failed: {error}"),
+        )
+        .await;
+        return Err(error);
+    }
+    emit_state_changed(store, emitter, RunState::Cancelled, None, None, &now).await?;
+    let final_snapshot = store.snapshot()?;
+    let progress_at = now_timestamp();
+    emit_progress(
+        store,
+        emitter,
+        RunState::Cancelled,
+        final_snapshot.progress.clone(),
+        &progress_at,
+    )
+    .await?;
+    emitter.flush_all(store).await?;
+    let run_id = emitter.run_id().clone();
+    let output_dir = run_dir.to_path_buf();
+    let final_progress = final_snapshot.progress;
+    let event_at = now_timestamp();
+    emitter
+        .emit(store, &event_at, move |seq| RunEvent::RunFinished {
+            run_id,
+            seq,
+            state: RunState::Cancelled,
+            output_dir,
+            progress: final_progress,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn finalize_storage_pause(
+    store: &Store,
+    run_dir: &Path,
+    emitter: &EventEmitter,
+    control: &RunControl,
+    browser: &SharedBrowser,
+    error: &CrawlError,
+) -> Result<(), CrawlError> {
+    let _ = close_verification_for_stop(browser, store, emitter).await;
+    let now = now_timestamp();
+    let _ = store.requeue_in_flight(&now).await;
+    let _ = cleanup_pending_artifacts(store, run_dir, emitter).await;
+    control.bump_verification_epoch();
+    control
+        .reject_verification_requests(
+            RunState::Paused,
+            "apply verification command while the run is paused",
+        )
+        .await;
+    let summary = error.to_string();
+    let _ = emit_log(
+        store,
+        emitter,
+        LogLevel::Error,
+        format!("Run paused due to storage error: {error}"),
+    )
+    .await;
+    store
+        .set_state(
+            RunState::Paused,
+            Some(PauseReason::StorageError),
+            Some(summary.clone()),
+            &now,
+        )
+        .await?;
+    emit_state_changed(
+        store,
+        emitter,
+        RunState::Paused,
+        Some(PauseReason::StorageError),
+        Some(summary),
+        &now,
+    )
+    .await?;
+    let _ = store.export_snapshot().await;
+    Ok(())
+}
+
+async fn finalize_failed(
+    store: &Store,
+    emitter: &EventEmitter,
+    control: &RunControl,
+    browser: &SharedBrowser,
+    error: &CrawlError,
+) -> Result<(), CrawlError> {
+    let _ = close_verification_for_stop(browser, store, emitter).await;
+    let now = now_timestamp();
+    let _ = store.requeue_in_flight(&now).await;
+    control.bump_verification_epoch();
+    let _ = store.set_pending_verification(None).await;
+    let summary = error.to_string();
+    store
+        .set_state(RunState::Failed, None, Some(summary.clone()), &now)
+        .await?;
+    emit_state_changed(store, emitter, RunState::Failed, None, Some(summary), &now).await?;
+    Ok(())
+}
+
+async fn finalize_terminal(
+    store: &Store,
+    run_dir: &Path,
+    emitter: &EventEmitter,
+    control: &RunControl,
+) -> Result<(), CrawlError> {
+    let pending_before_terminal = store.snapshot()?.pending_verification;
+    if pending_before_terminal.is_some() {
+        control.bump_verification_epoch();
+        store.set_pending_verification(None).await?;
+    }
+    let snapshot = store.snapshot()?;
+    let blocked_challenges = store.count_skipped_reason("blocked_challenge")?;
+    let terminal_state = if snapshot.progress.failed > 0 || blocked_challenges > 0 {
+        RunState::CompletedWithErrors
+    } else {
+        RunState::Completed
+    };
+    control
+        .reject_verification_requests(
+            terminal_state,
+            "apply verification command after the run reached a terminal state",
+        )
+        .await;
+    let final_log = format!("Run finished with state {}", terminal_state.as_str());
+    emit_log(
+        store,
+        emitter,
+        if terminal_state == RunState::Completed {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        },
+        final_log,
+    )
+    .await?;
+    let finished_at = now_timestamp();
+    store
+        .set_state(terminal_state, None, None, &finished_at)
+        .await?;
+    if let Err(error) = store.export_snapshot().await {
+        let failure_at = now_timestamp();
+        let summary = format!("finalization failed: {error}");
+        store
+            .set_state(
+                RunState::Paused,
+                Some(PauseReason::StorageError),
+                Some(summary.clone()),
+                &failure_at,
+            )
+            .await?;
+        emit_state_changed(
+            store,
+            emitter,
+            RunState::Paused,
+            Some(PauseReason::StorageError),
+            Some(summary),
+            &failure_at,
+        )
+        .await?;
+        let _ = emit_log(
+            store,
+            emitter,
+            LogLevel::Error,
+            format!("Finalization failed: {error}"),
+        )
+        .await;
+        return Err(error);
+    }
+    let final_snapshot = store.snapshot()?;
+    emit_state_changed(store, emitter, terminal_state, None, None, &finished_at).await?;
+    let progress_at = now_timestamp();
+    emit_progress(
+        store,
+        emitter,
+        terminal_state,
+        final_snapshot.progress.clone(),
+        &progress_at,
+    )
+    .await?;
+    emitter.flush_all(store).await?;
+    let run_id = emitter.run_id().clone();
+    let output_dir = run_dir.to_path_buf();
+    let final_progress = final_snapshot.progress;
+    let event_at = now_timestamp();
+    emitter
+        .emit(store, &event_at, move |seq| RunEvent::RunFinished {
+            run_id,
+            seq,
+            state: terminal_state,
+            output_dir,
+            progress: final_progress,
+        })
+        .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     store: &Store,
@@ -4501,18 +6354,40 @@ async fn run_supervisor(
     spec: &CrawlRunSpec,
     secrets: &RunSecrets,
     compiled_flags: &CompiledPatternSets,
-    browser: &mut BrowserRuntime,
+    browser: &SharedBrowser,
     gate: &Arc<RequestGate>,
     emitter: &EventEmitter,
     control: &RunControl,
+    resumed: bool,
 ) -> Result<(), CrawlError> {
+    let startup_run = store.load_run()?;
+    let startup_snapshot = store.snapshot()?;
+    let startup_pending = startup_snapshot.pending_verification.clone();
+    let startup_trigger_key = startup_run.pending_trigger_url_key.clone();
+    let startup_trigger_url = startup_run.pending_trigger_url.clone();
     let started_at = now_timestamp();
+    let startup_state = if startup_pending.is_some() {
+        RunState::AwaitingVerification
+    } else {
+        RunState::Running
+    };
     store
-        .set_state(RunState::Running, None, None, &started_at)
+        .set_state(startup_state, None, None, &started_at)
         .await?;
-    emit_state_changed(store, emitter, RunState::Running, None, None, &started_at).await?;
-    emit_log(store, emitter, LogLevel::Info, "Run started").await?;
-    if spec.js_mode == JsMode::Auto && browser.gateway.is_none() {
+    emit_state_changed(store, emitter, startup_state, None, None, &started_at).await?;
+    emit_log(
+        store,
+        emitter,
+        LogLevel::Info,
+        if resumed {
+            "Run resumed"
+        } else {
+            "Run started"
+        },
+    )
+    .await?;
+    let (mode, unavailable, disabled) = browser.mode_flags().await;
+    if mode == JsMode::Auto && !browser.has_gateway().await && unavailable && !disabled {
         emit_log(
             store,
             emitter,
@@ -4520,7 +6395,7 @@ async fn run_supervisor(
             "No Chromium browser detected (Chrome, Edge, or Chromium); JavaScript app shells will be crawled over HTTP without rendering. Install Chrome, Edge, or Chromium to enable rendering.",
         )
         .await?;
-    } else if let Some(version) = &browser.version {
+    } else if let Some(version) = browser.version().await {
         emit_log(
             store,
             emitter,
@@ -4547,12 +6422,12 @@ async fn run_supervisor(
         )
         .await?;
     }
-    let running_progress = store.snapshot()?.progress;
+    let running_progress = startup_snapshot.progress.clone();
     let progress_at = now_timestamp();
     emit_progress(
         store,
         emitter,
-        RunState::Running,
+        startup_state,
         running_progress,
         &progress_at,
     )
@@ -4569,6 +6444,7 @@ async fn run_supervisor(
             message: "stored root URL has no host".to_owned(),
         });
     }
+    let root_origin = origin_key(&root_url);
     let scope_info = ScopeInfo {
         registrable_domain: config.registrable_domain.clone(),
         scope: config.scope,
@@ -4581,7 +6457,23 @@ async fn run_supervisor(
         None
     };
     let run_clock = clock_for_domain(&config.registrable_domain);
-    let mut context = RunContext {
+    restore_persisted_session(
+        store,
+        emitter,
+        browser,
+        control,
+        &fetcher,
+        &run_clock,
+        &scope_info.registrable_domain,
+        &root_origin,
+    )
+    .await?;
+    let site_semaphore = tokio::sync::Semaphore::new(spec.per_site_concurrency as usize);
+    let render_slot = Arc::new(tokio::sync::Mutex::new(()));
+    let verification_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let verification_gate = Arc::new(VerificationGate::new());
+    let pacer = Arc::new(OriginPacer::new(Arc::clone(&run_clock)));
+    let base_context = RunContext {
         store,
         emitter,
         control,
@@ -4592,177 +6484,444 @@ async fn run_supervisor(
         fetcher: &fetcher,
         robots: robots.as_ref(),
         gate,
-        pacer: Arc::new(OriginPacer::new()),
+        pacer: Arc::clone(&pacer),
         browser,
+        site_semaphore: &site_semaphore,
+        render_slot,
+        verification_lock,
+        verification_gate: Arc::clone(&verification_gate),
         clock: run_clock,
-        verification_retry: None,
+        verification_retry: Arc::new(std::sync::Mutex::new(None)),
         deferred_responders: Vec::new(),
     };
 
-    let mut cancelled = false;
-    loop {
+    let mut stop_reason: Option<StopReason> = None;
+    if let Some(pending) = startup_pending {
+        let mut pending_ctx = base_context.fork();
+        match pending_ctx
+            .resume_pending_verification(pending, startup_trigger_key, startup_trigger_url)
+            .await
+        {
+            Ok(WaitAction::Paused) => stop_reason = Some(StopReason::Paused),
+            Ok(WaitAction::Cancelled) => stop_reason = Some(StopReason::Cancelled),
+            Ok(_) => {}
+            Err(error) => stop_reason = Some(StopReason::Error(error)),
+        }
+    }
+
+    let mut workers = FuturesUnordered::new();
+    let max_workers = (spec.per_site_concurrency as usize).max(1);
+    let mut after_host = String::new();
+    let mut after_depth = 0_u32;
+    let mut flush_ticker = tokio::time::interval(Duration::from_millis(100));
+    flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    flush_ticker.tick().await;
+    let hook_context = run_dir.display().to_string();
+
+    while stop_reason.is_none() {
         if control.is_cancelled() {
-            cancelled = true;
+            stop_reason = Some(StopReason::Cancelled);
             break;
         }
-        let lease_token = Uuid::now_v7().to_string();
-        let claim_now = now_timestamp();
-        let lease_expires_at = timestamp_after(&claim_now, LEASE_DURATION);
-        let mut claim = store
-            .claim_next_url(&lease_token, &claim_now, &lease_expires_at)
-            .await?;
-        if claim.is_none() && spec.mirror_site {
-            claim = store
-                .claim_next_asset(&lease_token, &claim_now, &lease_expires_at)
-                .await?;
-        }
-        let Some(claim) = claim else {
-            break;
-        };
-        if control.is_cancelled() {
-            context.release_claim(&claim).await?;
-            cancelled = true;
+        if control.is_paused() {
+            stop_reason = Some(StopReason::Paused);
             break;
         }
-        if control.is_host_excluded(&claim.host) || store.is_host_excluded(&claim.host)? {
-            let _ = store
-                .release_url_claim(&claim.url_key, &claim.lease_token, &claim_now)
-                .await;
-            continue;
-        }
-        let cancelled_claim = context.control.is_cancelled();
-        let outcome = match claim.kind {
-            UrlKind::Asset => context.process_asset_claim(claim).await,
-            UrlKind::Page => context.process_claim(claim).await,
-        };
-        let outcome = match outcome {
-            Ok(outcome) => {
-                let owner_cancelled =
-                    cancelled_claim || matches!(outcome, ProcessOutcome::Cancelled);
-                context
-                    .settle_verification_retry(owner_cancelled, None)
-                    .await?;
-                context.control.mark_excluded_hosts_handled();
-                outcome
-            }
-            Err(error) => {
-                let _ = context.settle_verification_retry(true, Some(&error)).await;
-                context.control.mark_excluded_hosts_handled();
-                return Err(error);
-            }
-        };
-        match outcome {
-            ProcessOutcome::Continue => {
-                let progress = store.snapshot()?.progress;
-                let progress_at = now_timestamp();
-                emit_progress(store, emitter, RunState::Running, progress, &progress_at).await?;
-            }
-            ProcessOutcome::Cancelled => {
-                cancelled = true;
+        while stop_reason.is_none()
+            && workers.len() < max_workers
+            && !control.is_cancelled()
+            && !control.is_paused()
+        {
+            let special_retry = verification_gate.phase() == VerificationGatePhase::Retrying;
+            let claim = if special_retry {
+                let Some((_origin, _host, url_key, _trigger_url, _previous)) =
+                    base_context.verification_session_snapshot()
+                else {
+                    break;
+                };
+                if url_key.is_empty() {
+                    break;
+                }
+                let schedule = match store.url_claim_schedule(&url_key) {
+                    Ok(schedule) => schedule,
+                    Err(error) => {
+                        stop_reason = Some(StopReason::Error(error));
+                        break;
+                    }
+                };
+                match schedule {
+                    Some((state, _)) if matches!(state.as_str(), "queued" | "in_flight") => {
+                        let lease_token = Uuid::now_v7().to_string();
+                        let claim_now = now_timestamp();
+                        let lease_expires_at = timestamp_after(&claim_now, LEASE_DURATION);
+                        match store
+                            .claim_url_by_key_fenced(
+                                &url_key,
+                                &lease_token,
+                                &claim_now,
+                                &lease_expires_at,
+                            )
+                            .await
+                        {
+                            Ok(claim) => claim,
+                            Err(error) => {
+                                stop_reason = Some(StopReason::Error(error));
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) | None => break,
+                }
+            } else if verification_gate.is_active() {
+                break;
+            } else {
+                let lease_token = Uuid::now_v7().to_string();
+                let claim_now = now_timestamp();
+                let lease_expires_at = timestamp_after(&claim_now, LEASE_DURATION);
+                let mut claim = match store
+                    .claim_next_url_fair(
+                        &lease_token,
+                        &claim_now,
+                        &lease_expires_at,
+                        &after_host,
+                        after_depth,
+                    )
+                    .await
+                {
+                    Ok(claim) => claim,
+                    Err(error) => {
+                        stop_reason = Some(StopReason::Error(error));
+                        break;
+                    }
+                };
+                if claim.is_none() && spec.mirror_site {
+                    claim = match store
+                        .claim_next_asset(&lease_token, &claim_now, &lease_expires_at)
+                        .await
+                    {
+                        Ok(claim) => claim,
+                        Err(error) => {
+                            stop_reason = Some(StopReason::Error(error));
+                            break;
+                        }
+                    };
+                }
+                claim
+            };
+            let Some(claim) = claim else {
+                break;
+            };
+            if let Err(error) = crate::test_hooks::point("claim", &hook_context) {
+                let _ = store
+                    .release_url_claim(&claim.url_key, &claim.lease_token, &now_timestamp())
+                    .await;
+                stop_reason = Some(StopReason::Error(error));
                 break;
             }
+            if !special_retry {
+                after_host = claim.host.clone();
+                after_depth = claim.depth;
+            }
+            if control.is_cancelled() {
+                let _ = store
+                    .release_url_claim(&claim.url_key, &claim.lease_token, &now_timestamp())
+                    .await;
+                stop_reason = Some(StopReason::Cancelled);
+                break;
+            }
+            if control.is_paused() {
+                let _ = store
+                    .release_url_claim(&claim.url_key, &claim.lease_token, &now_timestamp())
+                    .await;
+                stop_reason = Some(StopReason::Paused);
+                break;
+            }
+            let host_excluded = match store.is_host_excluded(&claim.host) {
+                Ok(excluded) => excluded,
+                Err(error) => {
+                    stop_reason = Some(StopReason::Error(error));
+                    break;
+                }
+            };
+            if control.is_host_excluded(&claim.host) || host_excluded {
+                let _ = store
+                    .release_url_claim(&claim.url_key, &claim.lease_token, &now_timestamp())
+                    .await;
+                continue;
+            }
+            let mut worker_ctx = base_context.fork();
+            let claim_key = claim.url_key.clone();
+            workers.push(async move {
+                let cancelled_claim = worker_ctx.control.is_cancelled();
+                let outcome = match claim.kind {
+                    UrlKind::Asset => worker_ctx.process_asset_claim(claim).await,
+                    UrlKind::Page => worker_ctx.process_claim(claim).await,
+                };
+                match outcome {
+                    Ok(outcome) => {
+                        let owner_cancelled =
+                            cancelled_claim || matches!(outcome, ProcessOutcome::Cancelled);
+                        let settle =
+                            if matches!(outcome, ProcessOutcome::Parked | ProcessOutcome::Paused) {
+                                Ok(())
+                            } else {
+                                worker_ctx
+                                    .settle_verification_retry(
+                                        owner_cancelled,
+                                        None,
+                                        Some(&claim_key),
+                                    )
+                                    .await
+                            };
+                        worker_ctx.control.mark_excluded_hosts_handled();
+                        settle.map(|()| outcome)
+                    }
+                    Err(error) => {
+                        let _ = worker_ctx
+                            .settle_verification_retry(true, Some(&error), Some(&claim_key))
+                            .await;
+                        worker_ctx.control.mark_excluded_hosts_handled();
+                        Err(error)
+                    }
+                }
+            });
+        }
+        if stop_reason.is_some() {
+            break;
+        }
+        if workers.is_empty() {
+            if verification_gate.is_active() {
+                let mut sleep_for = Duration::from_millis(25);
+                if verification_gate.phase() == VerificationGatePhase::Retrying {
+                    let session = base_context.verification_session_snapshot();
+                    match session {
+                        Some((_origin, _host, url_key, _trigger_url, _previous))
+                            if !url_key.is_empty() =>
+                        {
+                            match store.url_claim_schedule(&url_key) {
+                                Ok(Some((state, next_attempt))) if state == "queued" => {
+                                    if let Some(next_attempt) = next_attempt
+                                        && let Some(due) = parse_timestamp(&next_attempt)
+                                    {
+                                        let wait = (due - Utc::now()).to_std().unwrap_or_default();
+                                        if !wait.is_zero() {
+                                            sleep_for = wait.min(Duration::from_millis(250));
+                                        }
+                                    }
+                                }
+                                Ok(Some((state, _)))
+                                    if !matches!(state.as_str(), "queued" | "in_flight") =>
+                                {
+                                    let mut stop_ctx = base_context.fork();
+                                    if let Err(error) =
+                                        stop_ctx.settle_verification_retry(false, None, None).await
+                                    {
+                                        stop_reason = Some(StopReason::Error(error));
+                                    }
+                                    continue;
+                                }
+                                Ok(None) => {
+                                    let mut stop_ctx = base_context.fork();
+                                    if let Err(error) =
+                                        stop_ctx.settle_verification_retry(false, None, None).await
+                                    {
+                                        stop_reason = Some(StopReason::Error(error));
+                                    }
+                                    continue;
+                                }
+                                Ok(Some(_)) => {}
+                                Err(error) => {
+                                    stop_reason = Some(StopReason::Error(error));
+                                    break;
+                                }
+                            }
+                        }
+                        Some((_origin, _host, url_key, _trigger_url, _previous))
+                            if url_key.is_empty() =>
+                        {
+                            let mut stop_ctx = base_context.fork();
+                            if let Err(error) =
+                                stop_ctx.settle_verification_retry(false, None, None).await
+                            {
+                                stop_reason = Some(StopReason::Error(error));
+                            }
+                            continue;
+                        }
+                        Some(_) | None => {}
+                    }
+                }
+                let mut receiver = control.subscribe();
+                let sleep = tokio::time::sleep(sleep_for);
+                tokio::pin!(sleep);
+                let mut flush_error = None;
+                tokio::select! {
+                    () = &mut sleep => {}
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    _ = flush_ticker.tick() => {
+                        if let Err(error) = emitter.flush_pending(store).await {
+                            flush_error = Some(error);
+                        }
+                    }
+                }
+                if let Some(error) = flush_error {
+                    stop_reason = Some(StopReason::Error(error));
+                }
+                continue;
+            }
+            let next_parked = match store.next_parked_at(spec.mirror_site) {
+                Ok(next) => next,
+                Err(error) => {
+                    stop_reason = Some(StopReason::Error(error));
+                    break;
+                }
+            };
+            let Some(next_at) = next_parked else {
+                break;
+            };
+            let wait = parse_timestamp(&next_at)
+                .map(|due| (due - Utc::now()).to_std().unwrap_or_default())
+                .unwrap_or_default();
+            let mut receiver = control.subscribe();
+            let sleep_for = if wait.is_zero() {
+                Duration::from_millis(25)
+            } else {
+                wait.min(Duration::from_millis(250))
+            };
+            let sleep = tokio::time::sleep(sleep_for);
+            tokio::pin!(sleep);
+            let mut flush_error = None;
+            tokio::select! {
+                () = &mut sleep => {}
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                _ = flush_ticker.tick() => {
+                    if let Err(error) = emitter.flush_pending(store).await {
+                        flush_error = Some(error);
+                    }
+                }
+            }
+            if let Some(error) = flush_error {
+                stop_reason = Some(StopReason::Error(error));
+            }
+            continue;
+        }
+        let mut receiver = control.subscribe();
+        let mut worker_result = None;
+        let mut flush_error = None;
+        tokio::select! {
+            maybe = workers.next() => { worker_result = maybe; }
+            changed = receiver.changed() => {
+                if changed.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            _ = flush_ticker.tick() => {
+                if let Err(error) = emitter.try_flush_pending(store).await {
+                    flush_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = flush_error {
+            stop_reason = Some(StopReason::Error(error));
+            break;
+        }
+        if let Some(result) = worker_result {
+            match result {
+                Ok(ProcessOutcome::Continue | ProcessOutcome::Parked) => match store.snapshot() {
+                    Ok(snapshot) => {
+                        let progress_at = now_timestamp();
+                        if let Err(error) = emit_progress(
+                            store,
+                            emitter,
+                            snapshot.state,
+                            snapshot.progress,
+                            &progress_at,
+                        )
+                        .await
+                        {
+                            stop_reason = Some(StopReason::Error(error));
+                        }
+                    }
+                    Err(error) => stop_reason = Some(StopReason::Error(error)),
+                },
+                Ok(ProcessOutcome::Paused) => {
+                    stop_reason = Some(StopReason::Paused);
+                }
+                Ok(ProcessOutcome::Cancelled) => {
+                    stop_reason = Some(StopReason::Cancelled);
+                }
+                Err(error) => {
+                    stop_reason = Some(StopReason::Error(error));
+                }
+            }
         }
     }
 
-    let pending_before_terminal = store.snapshot()?.pending_verification;
-    if pending_before_terminal.is_some() {
-        control.bump_verification_epoch();
-        store.set_pending_verification(None).await?;
-    }
-    let terminal_state = if cancelled {
-        RunState::Cancelled
-    } else {
-        let snapshot = store.snapshot()?;
-        let blocked_challenges = store.count_skipped_reason("blocked_challenge")?;
-        if snapshot.progress.failed > 0 || blocked_challenges > 0 {
-            RunState::CompletedWithErrors
-        } else {
-            RunState::Completed
+    match stop_reason {
+        None => finalize_terminal(store, run_dir, emitter, control).await,
+        Some(StopReason::Paused) => {
+            quiesce_workers(&mut workers, Duration::from_millis(1200)).await;
+            drop(workers);
+            if control.is_cancelled() {
+                let mut stop_ctx = base_context.fork();
+                let _ = stop_ctx.settle_verification_retry(true, None, None).await;
+                finalize_cancel(store, run_dir, emitter, control, Some(browser)).await
+            } else {
+                let _ = base_context.clear_verification_runtime();
+                let reason = control.pause_reason().unwrap_or(PauseReason::User);
+                finalize_pause(store, run_dir, emitter, control, browser, reason).await
+            }
         }
-    };
-    control
-        .reject_verification_requests(
-            terminal_state,
-            "apply verification command after the run reached a terminal state",
-        )
-        .await;
-    let final_log = if cancelled {
-        "Run cancelled".to_owned()
-    } else {
-        format!("Run finished with state {}", terminal_state.as_str())
-    };
-    emit_log(
-        store,
-        emitter,
-        if terminal_state == RunState::Completed {
-            LogLevel::Info
-        } else {
-            LogLevel::Warn
-        },
-        final_log,
-    )
-    .await?;
-
-    let finished_at = now_timestamp();
-    store
-        .set_state(terminal_state, None, None, &finished_at)
-        .await?;
-
-    if let Err(error) = store.export_snapshot().await {
-        let failure_at = now_timestamp();
-        let summary = format!("finalization failed: {error}");
-        store
-            .set_state(
-                RunState::Paused,
-                Some(PauseReason::StorageError),
-                Some(summary.clone()),
-                &failure_at,
-            )
-            .await?;
-        emit_state_changed(
-            store,
-            emitter,
-            RunState::Paused,
-            Some(PauseReason::StorageError),
-            Some(summary.clone()),
-            &failure_at,
-        )
-        .await?;
-        let _ = emit_log(
-            store,
-            emitter,
-            LogLevel::Error,
-            format!("Finalization failed: {error}"),
-        )
-        .await;
-        return Err(error);
+        Some(StopReason::Cancelled) => {
+            quiesce_workers(&mut workers, Duration::from_millis(500)).await;
+            drop(workers);
+            let mut stop_ctx = base_context.fork();
+            let _ = stop_ctx.settle_verification_retry(true, None, None).await;
+            finalize_cancel(store, run_dir, emitter, control, Some(browser)).await
+        }
+        Some(StopReason::Error(error)) => {
+            if matches!(error, CrawlError::Storage { .. }) && !control.is_cancelled() {
+                drop(workers);
+                finalize_storage_pause(store, run_dir, emitter, control, browser, &error).await?;
+                Err(error)
+            } else if control.is_cancelled() {
+                quiesce_workers(&mut workers, Duration::from_millis(500)).await;
+                drop(workers);
+                let mut stop_ctx = base_context.fork();
+                let _ = stop_ctx.settle_verification_retry(true, None, None).await;
+                finalize_cancel(store, run_dir, emitter, control, Some(browser)).await
+            } else {
+                drop(workers);
+                finalize_failed(store, emitter, control, browser, &error).await?;
+                Err(error)
+            }
+        }
     }
+}
 
-    let final_snapshot = store.snapshot()?;
-    emit_state_changed(store, emitter, terminal_state, None, None, &finished_at).await?;
-    let progress_at = now_timestamp();
-    emit_progress(
-        store,
-        emitter,
-        terminal_state,
-        final_snapshot.progress.clone(),
-        &progress_at,
-    )
-    .await?;
-    let run_id = emitter.run_id().clone();
-    let output_dir = run_dir.to_path_buf();
-    let final_progress = final_snapshot.progress.clone();
-    let event_at = now_timestamp();
-    emitter
-        .emit(store, &event_at, move |seq| RunEvent::RunFinished {
-            run_id,
-            seq,
-            state: terminal_state,
-            output_dir,
-            progress: final_progress,
-        })
-        .await?;
-    Ok(())
+async fn quiesce_workers<F>(workers: &mut FuturesUnordered<F>, grace: Duration)
+where
+    F: std::future::Future,
+{
+    let deadline = tokio::time::Instant::now() + grace;
+    while !workers.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, workers.next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
 }
 
 fn is_html_content_type(content_type: Option<&str>) -> bool {
@@ -4922,8 +7081,9 @@ mod tests {
         let compiled_flags = CompiledPatternSets::compile(&spec.pattern_sets).expect("flags");
         let fetcher = HttpSession::for_robots(&spec).expect("fetcher");
         let gate = RequestGate::new(1);
-        let pacer = Arc::new(OriginPacer::new());
-        let mut browser = BrowserRuntime {
+        let run_clock = clock_for_domain("example.test");
+        let pacer = Arc::new(OriginPacer::new(Arc::clone(&run_clock)));
+        let browser = SharedBrowser::new(BrowserRuntime {
             mode: JsMode::Never,
             gateway: None,
             version: None,
@@ -4931,7 +7091,8 @@ mod tests {
             crashes: 0,
             disabled: false,
             disabled_warning_emitted: false,
-        };
+        });
+        let site_semaphore = tokio::sync::Semaphore::new(1);
         let context = RunContext {
             store: &store,
             emitter: &emitter,
@@ -4944,9 +7105,13 @@ mod tests {
             robots: None,
             gate: &gate,
             pacer,
-            browser: &mut browser,
-            clock: clock_for_domain("example.test"),
-            verification_retry: None,
+            browser: &browser,
+            site_semaphore: &site_semaphore,
+            render_slot: Arc::new(tokio::sync::Mutex::new(())),
+            verification_lock: Arc::new(tokio::sync::Mutex::new(())),
+            verification_gate: Arc::new(VerificationGate::new()),
+            clock: run_clock,
+            verification_retry: Arc::new(std::sync::Mutex::new(None)),
             deferred_responders: Vec::new(),
         };
         let extras = CommitExtras {
@@ -4990,5 +7155,106 @@ mod tests {
             })
             .expect("query claim row");
         assert_eq!(row, ("queued".to_owned(), None));
+    }
+
+    #[test]
+    fn origin_pacer_tracks_clock_advances_and_wall_fallback() {
+        let clock = crate::clock::TestClock::new("2026-12-16T00:00:00.000Z");
+        let pacer = OriginPacer::new(clock.clone() as Arc<dyn Clock>);
+        pacer.mark("http://pace.example.test");
+        assert!(
+            !pacer
+                .remaining("http://pace.example.test", Duration::from_millis(1000))
+                .is_zero()
+        );
+        clock.advance(Duration::from_millis(1500));
+        assert_eq!(
+            pacer.remaining("http://pace.example.test", Duration::from_millis(1000)),
+            Duration::ZERO
+        );
+        assert!(
+            pacer
+                .reserve_if_due("http://pace.example.test", Duration::from_millis(1000))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn event_emitter_batches_logs_and_throttles_progress_and_data() {
+        let dir = std::env::temp_dir().join(format!("mc-emitter-unit-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open_in_run_dir(&dir).expect("open store");
+        let (sender, mut receiver) = mpsc::channel(32);
+        let emitter = EventEmitter::new("unit-run".to_owned(), sender, 0);
+        let at = now_timestamp();
+        emitter.queue_log(LogEntry {
+            seq: 1,
+            at: at.clone(),
+            level: LogLevel::Info,
+            message: "first".to_owned(),
+        });
+        emitter.queue_log(LogEntry {
+            seq: 2,
+            at: at.clone(),
+            level: LogLevel::Info,
+            message: "second".to_owned(),
+        });
+        emitter.queue_progress(
+            RunState::Running,
+            RunProgress {
+                queued: 1,
+                ..RunProgress::default()
+            },
+        );
+        emitter.queue_data_changed(vec![DataKind::Links]);
+        emitter.flush_pending(&store).await.expect("flush pending");
+        let mut first = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            first.push(event);
+        }
+        assert_eq!(first.len(), 3);
+        assert!(matches!(
+            &first[0],
+            RunEvent::RunLog { entries, .. } if entries.len() == 2
+        ));
+        assert!(matches!(first[1], RunEvent::RunProgress { .. }));
+        assert!(
+            matches!(&first[2], RunEvent::RunDataChanged { kinds, .. } if kinds == &vec![DataKind::Links])
+        );
+
+        emitter.queue_progress(
+            RunState::Running,
+            RunProgress {
+                queued: 2,
+                ..RunProgress::default()
+            },
+        );
+        emitter.queue_data_changed(vec![DataKind::Links, DataKind::Matches]);
+        emitter
+            .flush_pending(&store)
+            .await
+            .expect("throttled flush");
+        assert!(
+            receiver.try_recv().is_err(),
+            "progress/data must be throttled within the coalescing window"
+        );
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        emitter.flush_all(&store).await.expect("flush all");
+        let mut later = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            later.push(event);
+        }
+        assert!(later.iter().any(|event| matches!(
+            event,
+            RunEvent::RunProgress { progress, .. } if progress.queued == 2
+        )));
+        assert!(later.iter().any(|event| matches!(
+            event,
+            RunEvent::RunDataChanged { kinds, .. }
+                if kinds == &vec![DataKind::Links, DataKind::Matches]
+        )));
+        drop(emitter);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

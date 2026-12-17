@@ -306,6 +306,7 @@ impl CrawlRun {
 pub struct CrawlHandle { /* clonable control + query handle; crawler assigns seq */ }
 impl CrawlHandle {
     pub async fn pause(&self) -> Result<RunSnapshot, CrawlError>;
+    pub async fn pause_with_reason(&self, reason: PauseReason) -> Result<RunSnapshot, CrawlError>;
     pub async fn cancel(&self) -> Result<RunSnapshot, CrawlError>;
     pub async fn exclude_subdomain(&self, host: &str) -> Result<SubdomainRecord, CrawlError>;
     pub async fn begin_verification(&self) -> Result<(), CrawlError>;

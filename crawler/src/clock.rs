@@ -20,6 +20,13 @@ pub trait Clock: Send + Sync {
     fn now_timestamp(&self) -> Timestamp {
         self.now().to_rfc3339_opts(SecondsFormat::Millis, true)
     }
+
+    /// Whether pacing waits may release using monotonic wall time as a
+    /// fallback when this clock does not advance. Controllable test clocks
+    /// must stay driven only by explicit advances so pacing is deterministic.
+    fn pacing_wall_fallback(&self) -> bool {
+        true
+    }
 }
 
 /// Wall-clock implementation used in production.
@@ -96,6 +103,10 @@ impl Clock for TestClock {
             .now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn pacing_wall_fallback(&self) -> bool {
+        false
     }
 }
 

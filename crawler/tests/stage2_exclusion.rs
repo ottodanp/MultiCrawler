@@ -53,10 +53,17 @@ fn spec_for(root_url: &str) -> CrawlRunSpec {
 }
 
 async fn start_run(run_dir: &Path, root_url: &str) -> (CrawlHandle, mpsc::Receiver<RunEvent>) {
+    start_run_with_spec(run_dir, spec_for(root_url)).await
+}
+
+async fn start_run_with_spec(
+    run_dir: &Path,
+    spec: CrawlRunSpec,
+) -> (CrawlHandle, mpsc::Receiver<RunEvent>) {
     let (events_tx, events_rx) = mpsc::channel(512);
     let handle = CrawlRun::start(
         run_dir,
-        spec_for(root_url),
+        spec,
         RunSecrets::default(),
         RequestGate::new(4),
         events_tx,
@@ -219,7 +226,11 @@ async fn excluding_blog_cancels_in_flight_parks_queued_and_leaves_shop_blog_runn
 
     let temp = TempDir::new("stage2-excl-inflight");
     let run_dir = temp.run_dir("run");
-    let (handle, _events) = start_run(&run_dir, &root).await;
+    // Keep a single in-flight slot so the queued same-host URL is still
+    // queued when the exclusion races the slow request.
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    let (handle, _events) = start_run_with_spec(&run_dir, spec).await;
     wait_for_request(&fixture, "/slow-blog", Duration::from_secs(5)).await;
 
     let started = Instant::now();
