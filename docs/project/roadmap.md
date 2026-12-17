@@ -44,7 +44,7 @@ This is the persistent source of truth for project status, active work, blockers
 **Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
 - crawler U10 merged to `main` `48c0798` (review fixes `37dff2c`, 215 tests + 3 ignored real-browser passed, OS profile lock, schema v5, delta review clean of critical/high/medium). U11 (pause/resume/crash/storage recovery, durable retry parking, concurrency) agent running.
 - client U6 returned at `c96d007` (batch/gate/pause-resume/cancel/reconciliation/shutdown/history/DPAPI + tests; 59/62 pass, 3 blocked only by crawler pause/resume stubs until crawler Stage 4 sync); independent review found 2 HIGH (lifecycle serialization/untracked handle; event seq fencing/pause_reason), 3 MEDIUM (shutdown concurrency, paused reconciliation missing store, inactive cancel secrets/no-run.db), 5 LOW; contract schema_version bumped to 3 (runs.last_event_seq); fix agent running; frontend fixture bump pending sync; U7 next.
-- frontend U7 fixed in `8c2255e` (205 tests) + schema v3 sync `829b016`; delta review found remaining MEDIUM stale in-flight getRun snapshot race (M4); fix agent running, then final check + U8.
+- frontend U7 fixed in `8c2255e`/`829b016` + M4 fix `1ab2e64` (213 tests, getRun snapshot epoch fencing); final delta check then merge + U8.
 
 Stage 3 gate is complete. Independent read-only review required for each branch before merge; update persistent docs after every return/fix/merge/gate.
 
