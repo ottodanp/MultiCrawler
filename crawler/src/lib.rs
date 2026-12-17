@@ -37,6 +37,8 @@ pub use api::{
     LinkKind, LinkPage, LinkQuery, LinkRow, MatchPage, MatchQuery, MatchRow, RunReader,
     ScanCoverage, SubdomainList, SubdomainRecord,
 };
+#[doc(hidden)]
+pub use clock::{TestClock, TestClockHandle, set_test_clock};
 pub use config::{
     CrawlRunSpec, JsMode, MAX_DEPTH, MAX_PAGES, MAX_PATTERN_BYTES, MAX_PER_SITE_CONCURRENCY,
     MAX_REQUEST_DELAY_MS, Pattern, PatternKind, PatternSet, RunConfigSnapshot, RunSecrets,

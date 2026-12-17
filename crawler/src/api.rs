@@ -1,6 +1,7 @@
 //! Frozen `Crawler Crate API (v1)` surface and query DTOs.
 //!
-//! Entry points whose behavior arrives in later stages validate their inputs
+//! Entry points whose behavior arrives in later stages (run resume, pause, and
+//! the remaining Stage 4 concurrency/recovery controls) validate their inputs
 //! and return a typed [`CrawlError::NotImplemented`] until wired.
 
 use std::fmt;
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 use crate::Timestamp;
@@ -17,7 +18,7 @@ use crate::config::{CrawlRunSpec, PatternKind, RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{DataKind, LogLevel, LogPage, RunEvent, RunSnapshot};
 use crate::gate::RequestGate;
-use crate::run::{EventEmitter, RunControl, emit_data_changed, emit_log};
+use crate::run::{EventEmitter, RunControl, VerificationCommand, emit_data_changed, emit_log};
 use crate::store::{Store, open_read_connection, queries};
 use crate::url_scope::{ScopeInfo, host_in_scope, scope_host_key};
 
@@ -400,13 +401,39 @@ impl CrawlHandle {
                 message: "host is outside the run's registrable-domain scope".to_owned(),
             });
         }
+        let pending_was_this_host = run
+            .pending_verification
+            .as_ref()
+            .is_some_and(|pending| scope_host_key(&pending.host) == normalized);
         let now = now_timestamp();
+        let mut handled_rx = self.inner.control.subscribe();
         let outcome = self
             .inner
             .store
             .exclude_host(&normalized, &root_host, &now)
             .await?;
         self.inner.control.mark_host_excluded(&normalized);
+        if pending_was_this_host {
+            // Wait for the supervisor acknowledgement after it closed any
+            // visible verification browser and left awaiting_verification.
+            let wait = async {
+                loop {
+                    if self.inner.control.is_host_exclusion_handled(&normalized) {
+                        return;
+                    }
+                    if handled_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(15), wait)
+                .await
+                .map_err(|_| CrawlError::Verification {
+                    message: format!(
+                        "timed out waiting for run supervisor to close verification for excluded host {normalized}"
+                    ),
+                })?;
+        }
         let mut cleanup_errors = Vec::new();
         for pending in &outcome.pending_artifacts {
             // Delete the temp path before the final path so a concurrent
@@ -469,17 +496,48 @@ impl CrawlHandle {
 
     /// Open the visible verification browser for the pending origin.
     pub async fn begin_verification(&self) -> Result<(), CrawlError> {
-        Err(stub("CrawlHandle::begin_verification"))
+        self.send_verification_command(VerificationCommand::Begin, "begin verification")
+            .await
     }
 
     /// Harvest cookies and user agent, close the browser, and retry the URL.
     pub async fn complete_verification(&self) -> Result<(), CrawlError> {
-        Err(stub("CrawlHandle::complete_verification"))
+        self.send_verification_command(VerificationCommand::Complete, "complete verification")
+            .await
     }
 
     /// Close the visible browser and block the pending origin for this run.
     pub async fn skip_verification(&self) -> Result<(), CrawlError> {
-        Err(stub("CrawlHandle::skip_verification"))
+        self.send_verification_command(VerificationCommand::Skip, "skip verification")
+            .await
+    }
+
+    async fn send_verification_command(
+        &self,
+        command: VerificationCommand,
+        action: &'static str,
+    ) -> Result<(), CrawlError> {
+        let epoch = self.inner.control.verification_epoch();
+        let snapshot = self.inner.store.snapshot()?;
+        if snapshot.state != crate::RunState::AwaitingVerification {
+            return Err(CrawlError::InvalidStateTransition {
+                state: snapshot.state,
+                action: action.to_owned(),
+            });
+        }
+        let Some(expected) = snapshot.pending_verification.clone() else {
+            return Err(CrawlError::InvalidStateTransition {
+                state: snapshot.state,
+                action: format!("{action} without a pending verification record"),
+            });
+        };
+        let (responder, response) = oneshot::channel();
+        self.inner
+            .control
+            .request_verification(command, expected, epoch, responder)?;
+        response.await.map_err(|_| CrawlError::Verification {
+            message: "verification command was dropped without a result".to_owned(),
+        })?
     }
 
     /// Return the current run snapshot.

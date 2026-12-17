@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use crate::error::CrawlError;
 
 /// Current schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE run (
@@ -192,6 +192,27 @@ CREATE TABLE mirror_paths (
 ) STRICT;
 "#;
 
+const SCHEMA_V5: &str = r#"
+CREATE TABLE origin_verification (
+    origin TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    consecutive_attempts INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_attempts >= 0),
+    browser_only INTEGER NOT NULL DEFAULT 0 CHECK (browser_only IN (0, 1)),
+    blocked_challenge INTEGER NOT NULL DEFAULT 0 CHECK (blocked_challenge IN (0, 1)),
+    updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX origin_verification_host_idx ON origin_verification (host);
+
+CREATE TABLE session_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    harvested_at TEXT,
+    user_agent TEXT
+) STRICT;
+
+INSERT INTO session_state (id, harvested_at, user_agent) VALUES (1, NULL, NULL);
+"#;
+
 /// Configure every writer connection with the contract pragmas.
 pub(crate) fn configure_writer(conn: &Connection, db_path: &Path) -> Result<(), CrawlError> {
     let journal_mode: String = conn
@@ -260,6 +281,11 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Crawl
     if version < 4 {
         transaction
             .execute_batch(SCHEMA_V4)
+            .map_err(|error| storage_error(db_path, error))?;
+    }
+    if version < 5 {
+        transaction
+            .execute_batch(SCHEMA_V5)
             .map_err(|error| storage_error(db_path, error))?;
     }
     transaction
