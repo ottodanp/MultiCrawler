@@ -54,6 +54,8 @@ export function SettingsView() {
   const [pickerNote, setPickerNote] = useState<string | null>(null);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const saveInFlightRef = useRef(false);
+  const pickInFlightRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -121,9 +123,17 @@ export function SettingsView() {
   }
 
   async function handlePickFolder() {
-    if (picking || saving || loading || current === null) {
+    if (
+      pickInFlightRef.current ||
+      saveInFlightRef.current ||
+      picking ||
+      saving ||
+      loading ||
+      current === null
+    ) {
       return;
     }
+    pickInFlightRef.current = true;
     setPicking(true);
     setPickerError(null);
     setPickerNote(null);
@@ -135,8 +145,10 @@ export function SettingsView() {
         return;
       }
       if (choice.path === null) {
-        // Cancelling leaves the saved root (and any current draft) unchanged
-        // and never calls save_app_settings.
+        // Cancelling leaves the saved root unchanged (reverting any unsaved
+        // draft selection) and never calls save_app_settings.
+        setDraftRoot(current.output_root);
+        clearFieldError("output_root");
         setPickerNote(PICKER_CANCELLED_COPY);
         return;
       }
@@ -148,6 +160,7 @@ export function SettingsView() {
         setPickerError(describeError(caught));
       }
     } finally {
+      pickInFlightRef.current = false;
       if (mountedRef.current) {
         setPicking(false);
       }
@@ -155,7 +168,14 @@ export function SettingsView() {
   }
 
   async function handleSave() {
-    if (saving || picking || loading || current === null) {
+    if (
+      saveInFlightRef.current ||
+      pickInFlightRef.current ||
+      saving ||
+      picking ||
+      loading ||
+      current === null
+    ) {
       return;
     }
     const localError = validateGlobalConcurrency(concurrencyRaw);
@@ -176,6 +196,7 @@ export function SettingsView() {
       output_root: draftRoot,
       global_concurrency: concurrency,
     };
+    saveInFlightRef.current = true;
     setSaving(true);
     setFieldErrors({});
     setFormError(null);
@@ -210,6 +231,7 @@ export function SettingsView() {
         setFormError(message);
       }
     } finally {
+      saveInFlightRef.current = false;
       if (mountedRef.current) {
         setSaving(false);
       }

@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ReactNode } from "react";
 import { fileURLToPath } from "node:url";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -327,6 +328,42 @@ describe("accessibility DOM and ARIA coverage", () => {
     expect(alert?.getAttribute("aria-live")).toBe("assertive");
   });
 
+  it("shows the no-history empty state without filters and the filtered no-match state with filters", async () => {
+    const api = new MockApi();
+    const view = renderProviders(
+      api,
+      <div>
+        <NoRunsEmptyState />
+      </div>,
+    );
+    expect(
+      screen.getByRole("heading", { level: 3, name: "No run history yet." }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/No runs have been recorded yet\. Start a run or batch/),
+    ).toBeTruthy();
+    expect(screen.queryByText("No runs match these filters.")).toBeNull();
+    view.unmount();
+
+    renderProviders(
+      api,
+      <div>
+        <NoRunsEmptyState hasFilters />
+      </div>,
+    );
+    expect(
+      screen.getByRole("heading", {
+        level: 3,
+        name: "No runs match these filters.",
+      }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        /No saved run history matches the current state or host filter/,
+      ),
+    ).toBeTruthy();
+  });
+
   it("renders empty states as semantic headings with explanatory next actions", async () => {
     const api = new MockApi();
     renderProviders(
@@ -420,6 +457,7 @@ describe("accessibility DOM and ARIA coverage", () => {
     expect(css).toMatch(/transition-duration:\s*0\.01ms/);
     expect(css).toMatch(/\.mc-table-scroll\s*\{[^}]*overflow-x:\s*auto/);
     expect(css).toMatch(/\[role="dialog"\]\s*\{[^}]*max-height:/);
+    expect(css).not.toMatch(/mc-wrap-anywhere/);
 
     vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
       matches: query === "(max-width: 1179px)",
@@ -450,5 +488,73 @@ describe("accessibility DOM and ARIA coverage", () => {
     renderProviders(api, <LinksTab runId={fixtureRunIds.primary} />);
     const table = await screen.findByRole("table", { name: "Internal links" });
     expect(table.closest(".mc-table-scroll")).toBeTruthy();
+  });
+
+  it("reopens an auto-collapsed rail when leaving narrow widths but preserves a manual collapse", async () => {
+    let narrow = false;
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+      return {
+        get matches() {
+          return query === "(max-width: 1179px)" ? narrow : false;
+        },
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn((type: string, listener: EventListener) => {
+          if (type === "change") {
+            listeners.add(listener as unknown as (event: MediaQueryListEvent) => void);
+          }
+        }),
+        removeEventListener: vi.fn((type: string, listener: EventListener) => {
+          if (type === "change") {
+            listeners.delete(listener as unknown as (event: MediaQueryListEvent) => void);
+          }
+        }),
+        dispatchEvent: vi.fn(),
+      } as unknown as MediaQueryList;
+    });
+    const setNarrow = (next: boolean) => {
+      narrow = next;
+      act(() => {
+        for (const listener of [...listeners]) {
+          listener({
+            matches: next,
+            media: "(max-width: 1179px)",
+          } as MediaQueryListEvent);
+        }
+      });
+    };
+
+    const api = new MockApi();
+    renderProviders(api, <AppShell />);
+    await screen.findByRole("heading", { level: 1, name: "Dashboard" });
+    const aside = () =>
+      document.querySelector('aside[aria-label="Primary navigation"]');
+    await waitFor(() => {
+      expect(aside()?.getAttribute("data-state")).toBe("open");
+    });
+
+    setNarrow(true);
+    await waitFor(() => {
+      expect(aside()?.getAttribute("data-state")).toBe("rail");
+    });
+    setNarrow(false);
+    await waitFor(() => {
+      expect(aside()?.getAttribute("data-state")).toBe("open");
+    });
+
+    // A user-initiated collapse before narrowing is preserved across the
+    // breakpoint instead of being undone by the media listener.
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Collapse sidebar" })[0],
+    );
+    await waitFor(() => {
+      expect(aside()?.getAttribute("data-state")).toBe("rail");
+    });
+    setNarrow(true);
+    setNarrow(false);
+    expect(aside()?.getAttribute("data-state")).toBe("rail");
   });
 });

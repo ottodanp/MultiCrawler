@@ -19,11 +19,6 @@
   border-collapse: collapse;
 }
 
-.mc-wrap-anywhere {
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
 /* Once UI overlays render role=dialog panels; cap height and scroll inside. */
 [role="dialog"] {
   max-height: calc(100dvh - 2rem);

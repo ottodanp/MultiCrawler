@@ -75,7 +75,13 @@ const NARROW_RAIL_QUERY = "(max-width: 1179px)";
  * The threshold matches the narrow-window CSS in app/globals.css.
  */
 function NarrowRailSync() {
-  const { setCollapsed } = useSidebar();
+  const { collapsed, setCollapsed } = useSidebar();
+  const collapsedRef = useRef(collapsed);
+  const autoCollapsedRef = useRef(false);
+
+  useEffect(() => {
+    collapsedRef.current = collapsed;
+  }, [collapsed]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -84,7 +90,16 @@ function NarrowRailSync() {
     const query = window.matchMedia(NARROW_RAIL_QUERY);
     const apply = () => {
       if (query.matches) {
-        setCollapsed(true);
+        if (!collapsedRef.current) {
+          // Remember that the shell folded the rail automatically so leaving
+          // the narrow breakpoint can reopen it without overriding a manual
+          // collapse. A user who already collapsed it keeps their choice.
+          autoCollapsedRef.current = true;
+          setCollapsed(true);
+        }
+      } else if (autoCollapsedRef.current) {
+        autoCollapsedRef.current = false;
+        setCollapsed(false);
       }
     };
     apply();

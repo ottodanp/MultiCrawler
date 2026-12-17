@@ -340,6 +340,26 @@ export function scanExport(targetDir = outDir) {
         if (NAMESPACE_ATTRIBUTES.has(name)) {
           continue;
         }
+        if (name.startsWith("data-")) {
+          // Lazy-load style data attributes (data-src, data-srcset, etc.) can
+          // still trigger remote requests once script reads them; report
+          // remote or javascript values without requiring local placeholders
+          // to exist on disk.
+          const dataName = name.slice("data-".length);
+          if (SRCSET_ATTRIBUTES.has(dataName)) {
+            for (const candidate of value.split(",")) {
+              const url = candidate.trim().split(/\s+/)[0];
+              if (url) {
+                checkUrlValue(file, content, tagIndex, url, { checkLocal: false });
+              }
+            }
+            continue;
+          }
+          if (URL_ATTRIBUTES.has(dataName)) {
+            checkUrlValue(file, content, tagIndex, value, { checkLocal: false });
+            continue;
+          }
+        }
         if (name === "style") {
           checkCssFragment(file, content, value, tagIndex);
           continue;

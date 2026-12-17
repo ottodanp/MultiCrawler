@@ -71,7 +71,7 @@ export function NoPatternSetsEmptyState() {
 export function NoRunsEmptyState({ hasFilters = false }: { hasFilters?: boolean }) {
   return (
     <EmptyState
-      title="No runs match these filters."
+      title={hasFilters ? "No runs match these filters." : "No run history yet."}
       description={
         hasFilters
           ? "No saved run history matches the current state or host filter."

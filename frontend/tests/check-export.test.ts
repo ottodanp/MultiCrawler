@@ -98,6 +98,95 @@ describe("check-export scanner", () => {
     const joined = result.errors.join("\n");
     expect(joined).toContain("missing-local.png");
     expect(joined).toContain("missing.png");
+
+    const escaping = scanExport(
+      makeExport(
+        baseFiles({
+          "index.html":
+            '<!doctype html><html><head><link rel="stylesheet" href="../outside.css"><link rel="stylesheet" href="./_next/static/app.css"></head><body><script src="./_next/static/app.js"></script></body></html>',
+        }),
+      ),
+    );
+    expect(escaping.errors.join("\n")).toContain(
+      "local asset escapes export directory",
+    );
+  });
+
+  it("reports every newly pinned JS network pattern and CSS/HTML lazy-load edge", async () => {
+    const scanExport = await loadScanner();
+    const jsCases: Array<{ label: string; snippet: string }> = [
+      {
+        label: "new Request",
+        snippet:
+          'const req = new Request("https://api.remote-host.com/req");',
+      },
+      {
+        label: "new Audio",
+        snippet:
+          'const audio = new Audio("https://cdn.remote-host.com/sound.mp3");',
+      },
+      {
+        label: "export from",
+        snippet:
+          'export { value } from "https://cdn.remote-host.com/mod.js";',
+      },
+      {
+        label: "dynamic import",
+        snippet:
+          'const mod = import("https://cdn.remote-host.com/dynamic.js");',
+      },
+      {
+        label: "require",
+        snippet:
+          'const cjs = require("https://cdn.remote-host.com/common.js");',
+      },
+      {
+        label: "new Worker",
+        snippet:
+          'const worker = new Worker("https://cdn.remote-host.com/worker.js");',
+      },
+      {
+        label: "XMLHttpRequest open",
+        snippet:
+          'const xhr = new XMLHttpRequest(); xhr.open("GET", "https://api.remote-host.com/xhr");',
+      },
+    ];
+    for (const testCase of jsCases) {
+      const result = scanExport(
+        makeExport(
+          baseFiles({
+            "_next/static/app.js": testCase.snippet,
+          }),
+        ),
+      );
+      expect(
+        result.errors.join("\n"),
+        `${testCase.label} should be reported`,
+      ).toMatch(/_next[\\/]static[\\/]app\.js/);
+    }
+
+    const css = scanExport(
+      makeExport(
+        baseFiles({
+          "_next/static/app.css":
+            '@import "https://fonts.remote-host.com/css"; /* url(https://images.remote-host.com/bg.png) */ body { color: #fff; }',
+        }),
+      ),
+    );
+    expect(css.errors.join("\n")).toMatch(/_next[\\/]static[\\/]app\.css/);
+
+    const lazyAttributes = scanExport(
+      makeExport(
+        baseFiles({
+          "index.html":
+            '<!doctype html><html><head><link rel="stylesheet" href="./_next/static/app.css"></head><body><img data-src="https://cdn.remote-host.com/lazy.png" data-srcset="//cdn.remote-host.com/a.png 1x, //cdn.remote-host.com/b.png 2x"><img data-srcset="./not-required-local.png 1x"><script src="./_next/static/app.js"></script></body></html>',
+        }),
+      ),
+    );
+    const lazyErrors = lazyAttributes.errors.join("\n");
+    expect(lazyErrors).toContain("cdn.remote-host.com/lazy.png");
+    expect(lazyErrors).toContain("//cdn.remote-host.com/a.png");
+    expect(lazyErrors).not.toContain("not-required-local.png");
   });
 
   it("keeps the documented inert framework/doc URL allowlist narrow", async () => {

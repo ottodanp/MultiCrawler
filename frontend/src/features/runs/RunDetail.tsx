@@ -63,7 +63,9 @@ function RunLogTab({ runId }: { runId: string }) {
   const nextCursor = state.runLogCursors[runId] ?? null;
 
   useEffect(() => {
-    if (loaded) {
+    // The newest page was already loaded into the store; only a retry
+    // (reloadToken > 0) forces a fresh newest-page request.
+    if (loaded && reloadToken === 0) {
       return;
     }
     let cancelled = false;
@@ -79,6 +81,7 @@ function RunLogTab({ runId }: { runId: string }) {
           items: page.items,
           nextCursor: page.next_cursor,
         });
+        setError(null);
         setLoading(false);
       } catch (caught: unknown) {
         if (cancelled) {

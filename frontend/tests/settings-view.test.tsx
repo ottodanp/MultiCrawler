@@ -162,6 +162,112 @@ describe("SettingsView", () => {
     );
   });
 
+  it("reverts an unsaved picked draft to the saved root when the picker is cancelled", async () => {
+    const api = new MockApi();
+    const saveSpy = vi.spyOn(api, "saveAppSettings");
+    const draftRoot = "D:\\Unsaved Draft Root";
+    api.queueOutputRootChoice(draftRoot);
+    api.queueOutputRootCancel();
+    renderSettings(api);
+
+    const outputRoot = (await screen.findByLabelText("Output root")) as HTMLInputElement;
+    const change = screen.getByRole("button", { name: "Change folder" });
+    fireEvent.click(change);
+    await waitFor(() => {
+      expect(outputRoot.value).toBe(draftRoot);
+    });
+    expect(screen.getByText(PICKER_SELECTED_COPY)).toBeTruthy();
+    expect(
+      screen.getByText(/Selected folder is not saved yet/),
+    ).toBeTruthy();
+
+    fireEvent.click(change);
+    await waitFor(() => {
+      expect(outputRoot.value).toBe(fixtureAppSettings.output_root);
+    });
+    expect(await screen.findByText(PICKER_CANCELLED_COPY)).toBeTruthy();
+    expect(screen.queryByText(/Selected folder is not saved yet/)).toBeNull();
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    // Saving after cancel keeps the saved root.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(SETTINGS_SAVED_COPY)).toBeTruthy();
+    expect(saveSpy).toHaveBeenCalledWith({
+      output_root: fixtureAppSettings.output_root,
+      global_concurrency: fixtureAppSettings.global_concurrency,
+    });
+  });
+
+  it("guards Save against a double click while the request is pending", async () => {
+    const api = new MockApi();
+    let resolveSave!: (settings: AppSettings) => void;
+    const deferred = new Promise<AppSettings>((resolve) => {
+      resolveSave = resolve;
+    });
+    const saveSpy = vi
+      .spyOn(api, "saveAppSettings")
+      .mockReturnValueOnce(deferred);
+    renderSettings(api);
+    const save = (await screen.findByRole("button", {
+      name: "Save",
+    })) as HTMLButtonElement;
+
+    fireEvent.click(save);
+    fireEvent.click(save);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(save.disabled).toBe(true);
+    });
+    fireEvent.click(save);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSave({
+        output_root: fixtureAppSettings.output_root,
+        global_concurrency: fixtureAppSettings.global_concurrency,
+      });
+    });
+    await waitFor(() => {
+      expect(save.disabled).toBe(false);
+    });
+  });
+
+  it("guards Change folder against a double click while the picker is pending", async () => {
+    const api = new MockApi();
+    let resolvePick!: (choice: { path: string | null }) => void;
+    const deferred = new Promise<{ path: string | null }>((resolve) => {
+      resolvePick = resolve;
+    });
+    const pickSpy = vi
+      .spyOn(api, "pickOutputRoot")
+      .mockReturnValueOnce(deferred);
+    renderSettings(api);
+    const outputRoot = (await screen.findByLabelText(
+      "Output root",
+    )) as HTMLInputElement;
+    const change = screen.getByRole("button", {
+      name: "Change folder",
+    }) as HTMLButtonElement;
+
+    fireEvent.click(change);
+    fireEvent.click(change);
+    expect(pickSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(change.disabled).toBe(true);
+    });
+    fireEvent.click(change);
+    expect(pickSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePick({ path: null });
+    });
+    expect(await screen.findByText(PICKER_CANCELLED_COPY)).toBeTruthy();
+    await waitFor(() => {
+      expect(change.disabled).toBe(false);
+    });
+    expect(outputRoot.value).toBe(fixtureAppSettings.output_root);
+  });
+
   it("surfaces picker failures inline without changing the draft root", async () => {
     const api = new MockApi();
     vi.spyOn(api, "pickOutputRoot").mockRejectedValueOnce({
