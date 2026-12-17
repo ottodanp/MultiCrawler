@@ -11,10 +11,11 @@ aho-corasick = "=1.1.5"
 chardetng = "=1.0.0"
 chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std", "serde"] }
 chromiumoxide = "=0.9.1"
-cookie_store = "=0.22.1"
+cookie_store = { version = "=0.22.1", features = ["preserve_order"] }
 cssparser = "=0.38.0"
 csv = "=1.4.0"
 encoding_rs = "=0.8.44"
+fs2 = "=0.4.3"
 futures-util = "=0.3.34"
 psl = "=2.1.280"
 regex = "=1.13.2"

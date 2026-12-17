@@ -8,14 +8,16 @@ use std::time::{Duration, Instant};
 
 use fixture_server::{FixtureServer, RouteSpec};
 use multicrawler_crawler::browser::session::BrowserCookie;
-use multicrawler_crawler::browser::{BrowserGateway, ProfileHarvestRequest, SessionSnapshot};
+use multicrawler_crawler::browser::{
+    BrowserGateway, ProfileHarvestRequest, SessionSnapshot, VerificationBrowserRequest,
+};
 use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::store::Store;
-use multicrawler_crawler::store::queries::{OriginVerificationState, SessionMetadata};
+use multicrawler_crawler::store::queries::{NewRun, OriginVerificationState, SessionMetadata};
 use multicrawler_crawler::{
     CrawlError, CrawlHandle, CrawlRun, CrawlRunSpec, JsMode, LinkClassification, LinkKind,
-    LinkQuery, PendingVerification, RequestGate, RunEvent, RunReader, RunSecrets, RunSnapshot,
-    RunState, VerificationOutcome, VerificationReason,
+    LinkQuery, LogLevel, PauseReason, PendingVerification, RequestGate, RunEvent, RunReader,
+    RunSecrets, RunSnapshot, RunState, VerificationOutcome, VerificationReason,
 };
 use rusqlite::OpenFlags;
 use session_gateway::{FakePage, FakeSessionError, SessionGateway};
@@ -226,6 +228,26 @@ async fn wait_for_resolution(
         })
     })
     .await;
+}
+
+async fn wait_for_request_count(
+    fixture: &FixtureServer,
+    path: &str,
+    count: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if fixture.request_count(path) >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} requests to {path}; got {}",
+            fixture.request_count(path)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn drain_events(rx: &mut mpsc::Receiver<RunEvent>, history: &mut Vec<RunEvent>) {
@@ -1602,6 +1624,15 @@ async fn verification_close_failure_emits_failed_keeps_pending_and_is_retryable(
     assert_eq!(snapshot.state, RunState::AwaitingVerification);
     assert_eq!(snapshot.pending_verification, Some(pending));
     assert_eq!(gateway.close_verification_calls(), 1);
+    assert!(
+        !gateway.is_open(),
+        "close failure consumes the visible session"
+    );
+    handle
+        .begin_verification()
+        .await
+        .expect("begin relaunches after close failure");
+    assert_eq!(gateway.launch_calls().len(), 2);
     handle
         .complete_verification()
         .await
@@ -1773,6 +1804,15 @@ async fn upgrading_v4_database_to_v5_preserves_data_and_creates_strict_state_tab
             })
             .await
             .expect("session metadata");
+        store
+            .set_pending_verification(Some(PendingVerification {
+                host: "migrate.example.com".to_owned(),
+                origin: "https://migrate.example.com".to_owned(),
+                attempt: 2,
+                reason: VerificationReason::Login,
+            }))
+            .await
+            .expect("pending verification before downgrade");
     }
     {
         let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open");
@@ -1849,25 +1889,967 @@ async fn upgrading_v4_database_to_v5_preserves_data_and_creates_strict_state_tab
         upgraded.session_metadata().expect("session metadata"),
         SessionMetadata::default()
     );
-    upgraded
-        .set_pending_verification(Some(PendingVerification {
-            host: "migrate.example.com".to_owned(),
-            origin: "https://migrate.example.com".to_owned(),
-            attempt: 1,
-            reason: VerificationReason::Challenge,
-        }))
-        .await
-        .expect("pending");
+    let migrated_pending = PendingVerification {
+        host: "migrate.example.com".to_owned(),
+        origin: "https://migrate.example.com".to_owned(),
+        attempt: 2,
+        reason: VerificationReason::Login,
+    };
+    assert_eq!(
+        upgraded.load_run().expect("run").pending_verification,
+        Some(migrated_pending.clone()),
+        "v4 pending_verification_json must survive the v5 migration"
+    );
     let reader = RunReader::open(&run_dir).expect("reader");
     assert_eq!(
         reader.snapshot().expect("snapshot").pending_verification,
-        Some(PendingVerification {
-            host: "migrate.example.com".to_owned(),
-            origin: "https://migrate.example.com".to_owned(),
-            attempt: 1,
-            reason: VerificationReason::Challenge,
-        })
+        Some(migrated_pending)
     );
+}
+
+#[tokio::test]
+async fn asset_verification_retry_exhaustion_resolves_retry_and_leaves_no_pending() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4-asset-exhaust.test";
+    let root_url = base_url(&fixture, host, "/");
+    let asset_url = base_url(&fixture, host, "/asset.png");
+    fixture.set_page(
+        host,
+        "/",
+        "<html><body><img src=\"/asset.png\"><p>asset page</p></body></html>",
+    );
+    fixture.set_sequence(
+        host,
+        "/asset.png",
+        vec![
+            challenge_route(),
+            RouteSpec::empty(500),
+            RouteSpec::empty(500),
+            RouteSpec::empty(500),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+        "clearance",
+        "asset-exhaust-cookie",
+        host,
+        true,
+        "/",
+        false,
+        false,
+    )])));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-asset-exhaust");
+    let run_dir = temp.run_dir("run");
+    let mut spec = spec_for(&root_url);
+    spec.mirror_site = true;
+    let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    tokio::time::timeout(Duration::from_secs(8), handle.complete_verification())
+        .await
+        .expect("complete must not hang on asset retry exhaustion")
+        .expect("asset retry exhaustion resolves cleanly");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::Resumed,
+        Duration::from_secs(5),
+    )
+    .await;
+    let final_snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert!(
+        matches!(
+            final_snapshot.state,
+            RunState::Completed | RunState::CompletedWithErrors
+        ),
+        "unexpected terminal state {:?}",
+        final_snapshot.state
+    );
+    assert_eq!(final_snapshot.pending_verification, None);
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader")
+            .snapshot()
+            .expect("reader snapshot")
+            .pending_verification,
+        None
+    );
+    let rows = read_url_rows(&run_dir);
+    let asset_row = rows
+        .iter()
+        .find(|(url, _, _)| url == &asset_url)
+        .expect("asset row");
+    assert_eq!(asset_row.1, "failed");
+    let state = origin_state(&run_dir, &origin_of(&asset_url)).expect("origin state");
+    assert_eq!(state.consecutive_attempts, 0);
+}
+
+#[tokio::test]
+async fn exclude_during_retry_window_converges_and_clears_pending() {
+    let fixture = FixtureServer::start().await;
+    let root_host = "www.stage4retryexcl.test";
+    let blocked_host = "blocked.stage4retryexcl.test";
+    let root_url = base_url(&fixture, root_host, "/");
+    let blocked_url = base_url(&fixture, blocked_host, "/slow");
+    fixture.set_page(
+        root_host,
+        "/",
+        &format!("<html><body><a href=\"{blocked_url}\">blocked</a></body></html>"),
+    );
+    fixture.set_sequence(
+        blocked_host,
+        "/slow",
+        vec![
+            challenge_route(),
+            RouteSpec::html("<html><body>slow retry</body></html>").delay_ms(800),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+        "clearance",
+        "retry-exclude-cookie",
+        blocked_host,
+        true,
+        "/",
+        false,
+        false,
+    )])));
+    register_gateway("stage4retryexcl.test", &gateway);
+    let temp = TempDir::new("stage4-exclude-retry");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    let pending = wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    assert_eq!(pending.host, blocked_host);
+    handle.begin_verification().await.expect("begin");
+    let complete_handle = handle.clone();
+    let complete_task = tokio::spawn(async move { complete_handle.complete_verification().await });
+    wait_for_request_count(&fixture, "/slow", 2, Duration::from_secs(5)).await;
+    let record = handle
+        .exclude_subdomain(blocked_host)
+        .await
+        .expect("exclude during retry");
+    assert!(!record.is_root);
+    tokio::time::timeout(Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete did not hang")
+        .expect("complete task joined")
+        .expect("complete returns cleanly after exclusion");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::Skipped,
+        Duration::from_secs(5),
+    )
+    .await;
+    let snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert!(snapshot.state.is_terminal());
+    assert_eq!(snapshot.pending_verification, None);
+    let rows = read_url_rows(&run_dir);
+    let blocked_row = rows
+        .iter()
+        .find(|(url, _, _)| url == &blocked_url)
+        .expect("blocked row");
+    assert_eq!(blocked_row.1, "excluded");
+}
+
+#[tokio::test]
+async fn cancel_during_retry_window_clears_pending_and_cancels() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4retrycancel.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_sequence(
+        host,
+        "/start",
+        vec![
+            challenge_route(),
+            RouteSpec::html("<html><body>slow retry</body></html>").delay_ms(800),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+        "clearance",
+        "retry-cancel-cookie",
+        host,
+        true,
+        "/",
+        false,
+        false,
+    )])));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-cancel-retry");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    let complete_handle = handle.clone();
+    let complete_task = tokio::spawn(async move { complete_handle.complete_verification().await });
+    wait_for_request_count(&fixture, "/start", 2, Duration::from_secs(5)).await;
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), handle.cancel())
+        .await
+        .expect("cancel did not hang")
+        .expect("cancel result");
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.pending_verification, None);
+    tokio::time::timeout(Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete did not hang after cancel")
+        .expect("complete task joined")
+        .expect("complete returns after cancel");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::Skipped,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader")
+            .snapshot()
+            .expect("reader snapshot")
+            .pending_verification,
+        None,
+        "cancelled terminal run must not keep a pending record"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_skip_during_retry_is_rejected_without_hanging() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4concurrent1.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_sequence(
+        host,
+        "/start",
+        vec![
+            challenge_route(),
+            RouteSpec::html("<html><body>resumed concurrent</body></html>").delay_ms(600),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+        "clearance",
+        "concurrent-cookie-one",
+        host,
+        true,
+        "/",
+        false,
+        false,
+    )])));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-concurrent-skip");
+    let (handle, mut rx) = start_run(
+        &temp.run_dir("run"),
+        spec_for(&root_url),
+        RunSecrets::default(),
+    )
+    .await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    let complete_handle = handle.clone();
+    let complete_task = tokio::spawn(async move { complete_handle.complete_verification().await });
+    wait_for_request_count(&fixture, "/start", 2, Duration::from_secs(5)).await;
+    let skip_result = tokio::time::timeout(Duration::from_secs(5), handle.skip_verification())
+        .await
+        .expect("skip must not hang")
+        .expect_err("stale skip during retry must be rejected");
+    assert!(
+        matches!(skip_result, CrawlError::InvalidStateTransition { .. }),
+        "{skip_result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete did not hang")
+        .expect("complete task joined")
+        .expect("complete succeeded");
+    let final_snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(final_snapshot.state, RunState::Completed);
+    assert_eq!(final_snapshot.pending_verification, None);
+}
+
+#[tokio::test]
+async fn concurrent_begin_and_double_complete_during_retry_are_rejected_without_hanging() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4concurrent2.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_sequence(
+        host,
+        "/start",
+        vec![
+            challenge_route(),
+            RouteSpec::html("<html><body>resumed double</body></html>").delay_ms(600),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+        "clearance",
+        "concurrent-cookie-two",
+        host,
+        true,
+        "/",
+        false,
+        false,
+    )])));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-concurrent-begin");
+    let (handle, mut rx) = start_run(
+        &temp.run_dir("run"),
+        spec_for(&root_url),
+        RunSecrets::default(),
+    )
+    .await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    let complete_handle = handle.clone();
+    let complete_task = tokio::spawn(async move { complete_handle.complete_verification().await });
+    wait_for_request_count(&fixture, "/start", 2, Duration::from_secs(5)).await;
+    let begin_result = tokio::time::timeout(Duration::from_secs(5), handle.begin_verification())
+        .await
+        .expect("concurrent begin must not hang")
+        .expect_err("concurrent begin during retry must be rejected");
+    assert!(
+        matches!(begin_result, CrawlError::InvalidStateTransition { .. }),
+        "{begin_result:?}"
+    );
+    let second_complete =
+        tokio::time::timeout(Duration::from_secs(5), handle.complete_verification())
+            .await
+            .expect("double complete must not hang")
+            .expect_err("double complete during retry must be rejected");
+    assert!(
+        matches!(second_complete, CrawlError::InvalidStateTransition { .. }),
+        "{second_complete:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete did not hang")
+        .expect("complete task joined")
+        .expect("complete succeeded");
+    let final_snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(final_snapshot.state, RunState::Completed);
+    assert_eq!(final_snapshot.pending_verification, None);
+}
+
+#[tokio::test]
+async fn stale_command_after_attempt_change_is_rejected() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4concurrent3.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_sequence(
+        host,
+        "/start",
+        vec![
+            challenge_route(),
+            challenge_route().delay_ms(600),
+            RouteSpec::html("<html><body>resumed attempt two</body></html>"),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    for value in ["stale-one", "stale-two"] {
+        gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+            "clearance",
+            value,
+            host,
+            true,
+            "/",
+            false,
+            false,
+        )])));
+    }
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-stale-attempt");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin 1");
+    let complete_handle = handle.clone();
+    let complete_task = tokio::spawn(async move { complete_handle.complete_verification().await });
+    wait_for_request_count(&fixture, "/start", 2, Duration::from_secs(5)).await;
+    let stale_skip = tokio::time::timeout(Duration::from_secs(5), handle.skip_verification())
+        .await
+        .expect("stale skip must not hang")
+        .expect_err("skip for attempt one must be rejected after attempt two starts");
+    assert!(
+        matches!(stale_skip, CrawlError::InvalidStateTransition { .. }),
+        "{stale_skip:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete 1 did not hang")
+        .expect("complete task joined")
+        .expect("complete 1 returns after escalation");
+    let awaiting = handle.snapshot().await.expect("awaiting attempt 2");
+    assert_eq!(awaiting.state, RunState::AwaitingVerification);
+    assert_eq!(awaiting.pending_verification.expect("pending").attempt, 2);
+    assert!(
+        !resolutions(&events)
+            .iter()
+            .any(|(_, outcome)| *outcome == VerificationOutcome::Skipped),
+        "stale skip must not apply: {:?}",
+        resolutions(&events)
+    );
+    handle.begin_verification().await.expect("begin 2");
+    handle.complete_verification().await.expect("complete 2");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::Resumed,
+        Duration::from_secs(5),
+    )
+    .await;
+    let final_snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(final_snapshot.state, RunState::Completed);
+}
+
+#[tokio::test]
+async fn browser_only_200_page_with_login_modal_and_captcha_script_is_not_blocked() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4m4ok.test";
+    let root_url = base_url(&fixture, host, "/start");
+    let next_url = base_url(&fixture, host, "/next");
+    fixture.set_route(host, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    for value in ["m4-one", "m4-two"] {
+        gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+            "clearance",
+            value,
+            host,
+            true,
+            "/",
+            false,
+            false,
+        )])));
+    }
+    let normal_dom = format!(
+        r#"<html><head><title>Sign in</title>
+        <script>var captcha = "captcha"; var text = "Just a moment";</script>
+        </head><body>
+        <h1>Normal page</h1>
+        <div style="display:none" class="login-modal">
+          <form><input type="password" name="password"><button>Sign in to continue</button></form>
+        </div>
+        <p>Visible article content for a normal 200 page with a link <a href="{next_url}">next</a>.</p>
+        <script>document.body.insertAdjacentHTML('beforeend', 'verify you are human');</script>
+        </body></html>"#
+    );
+    gateway.set_page(&root_url, FakePage::dom(&normal_dom).with_http_status(200));
+    gateway.set_page(
+        &next_url,
+        FakePage::dom(
+            "<html><head><title>Next page</title></head><body><p>Next content.</p></body></html>",
+        )
+        .with_http_status(200),
+    );
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-m4-normal-200");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin 1");
+    handle.complete_verification().await.expect("complete 1");
+    collect_until(&mut rx, &mut events, Duration::from_secs(5), |events| {
+        required_attempts(events) == vec![1, 2]
+    })
+    .await;
+    handle.begin_verification().await.expect("begin 2");
+    handle.complete_verification().await.expect("complete 2");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::BrowserOnly,
+        Duration::from_secs(5),
+    )
+    .await;
+    let final_snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(final_snapshot.state, RunState::Completed);
+    assert_eq!(final_snapshot.progress.done, 2);
+    assert!(
+        !resolutions(&events)
+            .iter()
+            .any(|(_, outcome)| *outcome == VerificationOutcome::Blocked),
+        "normal 200 page must not be challenge-blocked: {:?}",
+        resolutions(&events)
+    );
+    let state = origin_state(&run_dir, &origin_of(&root_url)).expect("origin state");
+    assert!(state.browser_only);
+    assert!(!state.blocked_challenge);
+    assert!(gateway.render_calls().len() >= 2);
+}
+
+#[tokio::test]
+async fn browser_only_403_status_and_mitigation_header_challenges_are_still_blocked() {
+    let fixture = FixtureServer::start().await;
+    let cases = [
+        (
+            "stage4m4status.test",
+            FakePage::dom("<html><body>Access issue page</body></html>").with_http_status(403),
+        ),
+        (
+            "stage4m4header.test",
+            FakePage::dom("<html><body>Plain challenge body</body></html>")
+                .with_http_status(200)
+                .with_mitigation_header("cf-mitigated"),
+        ),
+    ];
+    let temp = TempDir::new("stage4-m4-blocked");
+    for (index, (host, page)) in cases.into_iter().enumerate() {
+        let root_url = base_url(&fixture, host, "/start");
+        fixture.set_route(host, "/start", challenge_route());
+        let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+        for value in ["block-one", "block-two"] {
+            gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+                "clearance",
+                value,
+                host,
+                true,
+                "/",
+                false,
+                false,
+            )])));
+        }
+        gateway.set_page(&root_url, page);
+        register_gateway(host, &gateway);
+        let run_dir = temp.run_dir(&format!("run-{index}"));
+        let (handle, mut rx) =
+            start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+        let mut events = Vec::new();
+        wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+        handle.begin_verification().await.expect("begin 1");
+        handle.complete_verification().await.expect("complete 1");
+        collect_until(&mut rx, &mut events, Duration::from_secs(5), |events| {
+            required_attempts(events) == vec![1, 2]
+        })
+        .await;
+        handle.begin_verification().await.expect("begin 2");
+        handle.complete_verification().await.expect("complete 2");
+        wait_for_resolution(
+            &mut rx,
+            &mut events,
+            VerificationOutcome::Blocked,
+            Duration::from_secs(5),
+        )
+        .await;
+        let final_snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+        assert_eq!(
+            final_snapshot.state,
+            RunState::CompletedWithErrors,
+            "{host}"
+        );
+        assert_eq!(final_snapshot.pending_verification, None);
+        let state = origin_state(&run_dir, &origin_of(&root_url)).expect("origin state");
+        assert!(state.blocked_challenge, "{host}");
+        assert!(fixture.request_count("/start") >= 3, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn browser_only_asset_is_skipped_with_browser_only_asset_reason() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4assetbo.test";
+    let root_url = base_url(&fixture, host, "/start");
+    let asset_url = base_url(&fixture, host, "/asset.png");
+    fixture.set_route(host, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    for value in ["asset-one", "asset-two"] {
+        gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+            "clearance",
+            value,
+            host,
+            true,
+            "/",
+            false,
+            false,
+        )])));
+    }
+    gateway.set_page(
+        &root_url,
+        FakePage::dom(
+            "<html><body><img src=\"/asset.png\"><p>browser only asset page</p></body></html>",
+        )
+        .with_http_status(200),
+    );
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-browser-only-asset");
+    let run_dir = temp.run_dir("run");
+    let mut spec = spec_for(&root_url);
+    spec.mirror_site = true;
+    let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin 1");
+    handle.complete_verification().await.expect("complete 1");
+    collect_until(&mut rx, &mut events, Duration::from_secs(5), |events| {
+        required_attempts(events) == vec![1, 2]
+    })
+    .await;
+    handle.begin_verification().await.expect("begin 2");
+    handle.complete_verification().await.expect("complete 2");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::BrowserOnly,
+        Duration::from_secs(5),
+    )
+    .await;
+    let final_snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert!(final_snapshot.state.is_terminal());
+    assert_eq!(final_snapshot.pending_verification, None);
+    assert_eq!(fixture.request_count("/asset.png"), 0);
+    let rows = read_url_rows(&run_dir);
+    let asset_row = rows
+        .iter()
+        .find(|(url, _, _)| url == &asset_url)
+        .expect("asset row");
+    assert_eq!(asset_row.1, "skipped");
+    assert_eq!(asset_row.2.as_deref(), Some("browser_only_asset"));
+}
+
+#[tokio::test]
+async fn browser_only_cross_host_redirect_challenge_blocks_final_origin_and_host() {
+    let fixture = FixtureServer::start().await;
+    let root_host = "www.stage4l3.test";
+    let left_host = "left.stage4l3.test";
+    let final_host = "final.stage4l3.test";
+    let root_url = base_url(&fixture, root_host, "/");
+    let left_url = base_url(&fixture, left_host, "/start");
+    let final_target = base_url(&fixture, final_host, "/challenge");
+    let final_other = base_url(&fixture, final_host, "/other");
+    fixture.set_page(
+        root_host,
+        "/",
+        &format!(
+            "<html><body><a href=\"{left_url}\">left</a><a href=\"{final_other}\">other</a></body></html>"
+        ),
+    );
+    fixture.set_route(left_host, "/start", challenge_route());
+    fixture.set_page(
+        final_host,
+        "/other",
+        "<html><body>other final page</body></html>",
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    for value in ["l3-one", "l3-two"] {
+        gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+            "clearance",
+            value,
+            left_host,
+            true,
+            "/",
+            false,
+            false,
+        )])));
+    }
+    gateway.set_page(&left_url, FakePage::dom("").with_redirect(&final_target));
+    gateway.set_page(
+        &final_target,
+        FakePage::dom("<html><body>Final challenge page</body></html>")
+            .with_final_url(&final_target)
+            .with_http_status(403),
+    );
+    register_gateway("stage4l3.test", &gateway);
+    let temp = TempDir::new("stage4-l3-final-origin");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin 1");
+    handle.complete_verification().await.expect("complete 1");
+    collect_until(&mut rx, &mut events, Duration::from_secs(5), |events| {
+        required_attempts(events) == vec![1, 2]
+    })
+    .await;
+    handle.begin_verification().await.expect("begin 2");
+    handle.complete_verification().await.expect("complete 2");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::Blocked,
+        Duration::from_secs(5),
+    )
+    .await;
+    let final_snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(final_snapshot.state, RunState::CompletedWithErrors);
+    let final_state =
+        origin_state(&run_dir, &origin_of(&final_target)).expect("final origin state");
+    assert!(final_state.blocked_challenge);
+    let left_state = origin_state(&run_dir, &origin_of(&left_url)).expect("left origin state");
+    assert!(left_state.browser_only);
+    assert!(!left_state.blocked_challenge);
+    let blocked_resolution = events
+        .iter()
+        .find_map(|event| match event {
+            RunEvent::VerificationResolved {
+                host,
+                outcome: VerificationOutcome::Blocked,
+                ..
+            } => Some(host.clone()),
+            _ => None,
+        })
+        .expect("blocked resolution");
+    assert_eq!(blocked_resolution, final_host);
+    assert!(
+        fixture.requests_for_host(final_host).is_empty(),
+        "final host must not be fetched over HTTP"
+    );
+    let rows = read_url_rows(&run_dir);
+    for url in [&left_url, &final_other] {
+        let row = rows
+            .iter()
+            .find(|(seen, _, _)| seen == url)
+            .unwrap_or_else(|| panic!("missing row {url}"));
+        assert_eq!(row.1, "skipped", "{url}");
+        assert_eq!(row.2.as_deref(), Some("blocked_challenge"), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn slow_close_exclusion_waits_for_supervisor_acknowledgement() {
+    let fixture = FixtureServer::start().await;
+    let root_host = "root.stage4slowclose.test";
+    let blocked_host = "blocked.stage4slowclose.test";
+    let root_url = base_url(&fixture, root_host, "/");
+    let blocked_url = base_url(&fixture, blocked_host, "/start");
+    fixture.set_page(
+        root_host,
+        "/",
+        &format!("<html><body><a href=\"{blocked_url}\">blocked</a></body></html>"),
+    );
+    fixture.set_route(blocked_host, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.set_close_delay_ms(350);
+    register_gateway("stage4slowclose.test", &gateway);
+    let temp = TempDir::new("stage4-slow-close-exclude");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    let started = Instant::now();
+    let record = handle
+        .exclude_subdomain(blocked_host)
+        .await
+        .expect("exclude slow close");
+    let elapsed = started.elapsed();
+    assert!(!record.is_root);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "exclude_subdomain must wait for supervisor close convergence; elapsed {elapsed:?}"
+    );
+    let snapshot = handle.snapshot().await.expect("snapshot after exclusion");
+    assert_ne!(snapshot.state, RunState::AwaitingVerification);
+    assert_eq!(snapshot.pending_verification, None);
+    assert_eq!(gateway.close_verification_calls(), 1);
+    let final_snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(final_snapshot.state, RunState::Completed);
+}
+
+#[tokio::test]
+async fn cancellation_while_awaiting_closes_browser_clears_pending_and_cancels() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4cancelawait.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_route(host, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-cancel-await");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    assert!(gateway.is_open());
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), handle.cancel())
+        .await
+        .expect("cancel did not hang")
+        .expect("cancel result");
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.pending_verification, None);
+    assert_eq!(gateway.close_verification_calls(), 1);
+    assert!(!gateway.is_open());
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader")
+            .snapshot()
+            .expect("reader snapshot")
+            .pending_verification,
+        None
+    );
+}
+
+#[tokio::test]
+async fn verification_commands_reject_non_awaiting_states() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4statecheck.test";
+    let root_url = base_url(&fixture, host, "/slow");
+    fixture.set_route(
+        host,
+        "/slow",
+        RouteSpec::html("<html><body>slow page</body></html>").delay_ms(300),
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-state-check");
+    let (handle, _rx) = start_run(
+        &temp.run_dir("run"),
+        spec_for(&root_url),
+        RunSecrets::default(),
+    )
+    .await;
+    wait_for_request_count(&fixture, "/slow", 1, Duration::from_secs(5)).await;
+    for result in [
+        handle.begin_verification().await,
+        handle.complete_verification().await,
+        handle.skip_verification().await,
+    ] {
+        let error = result.expect_err("running state rejects verification commands");
+        assert!(
+            matches!(error, CrawlError::InvalidStateTransition { .. }),
+            "{error:?}"
+        );
+    }
+    let completed = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    for result in [
+        handle.begin_verification().await,
+        handle.complete_verification().await,
+        handle.skip_verification().await,
+    ] {
+        let error = result.expect_err("terminal state rejects verification commands");
+        assert!(
+            matches!(error, CrawlError::InvalidStateTransition { .. }),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fake_gateway_validates_open_closed_and_profile_state() {
+    let gateway = SessionGateway::new("FakeChrome/159.0.0");
+    assert!(
+        gateway.harvest_verification_session().await.is_err(),
+        "harvest on closed gateway fails"
+    );
+    let request = VerificationBrowserRequest {
+        origin: url::Url::parse("https://fake-session.example.test/").unwrap(),
+        profile_dir: PathBuf::from("C:/profiles/fake-session"),
+        headful: true,
+    };
+    gateway
+        .launch_verification_browser(request.clone())
+        .await
+        .expect("launch");
+    assert!(gateway.is_open());
+    assert_eq!(
+        gateway.visible_profile().as_deref(),
+        Some(Path::new("C:/profiles/fake-session"))
+    );
+    assert_eq!(gateway.launch_calls().len(), 1);
+    gateway
+        .launch_verification_browser(request.clone())
+        .await
+        .expect("idempotent launch");
+    assert_eq!(gateway.launch_calls().len(), 1);
+    gateway
+        .harvest_verification_session()
+        .await
+        .expect("harvest while open");
+    gateway.push_close_result(Err(FakeSessionError::Failed));
+    let close_error = gateway
+        .close_verification_browser()
+        .await
+        .expect_err("configured close failure");
+    assert!(matches!(
+        close_error,
+        multicrawler_crawler::browser::BrowserRenderError::Failed(_)
+    ));
+    assert!(!gateway.is_open());
+    assert!(gateway.visible_profile().is_none());
+    assert!(
+        gateway.harvest_verification_session().await.is_err(),
+        "harvest after close failure fails cleanly"
+    );
+    gateway
+        .launch_verification_browser(request.clone())
+        .await
+        .expect("relaunch");
+    assert_eq!(gateway.launch_calls().len(), 2);
+    assert!(gateway.is_open());
+    let profile_harvest = ProfileHarvestRequest {
+        profile_dir: request.profile_dir.clone(),
+    };
+    assert!(
+        gateway
+            .harvest_profile_session(profile_harvest.clone())
+            .await
+            .is_err(),
+        "profile harvest rejected while visible browser is open"
+    );
+    gateway.close_verification_browser().await.expect("close");
+    assert!(gateway.visible_profile().is_none());
+    gateway
+        .harvest_profile_session(profile_harvest)
+        .await
+        .expect("profile harvest after close");
+}
+
+#[tokio::test]
+async fn short_cookie_secrets_are_redacted_in_store_logs_and_errors() {
+    let temp = TempDir::new("stage4-short-redaction");
+    let run_dir = temp.run_dir("run");
+    let spec = spec_for("https://redact-short.example.test/");
+    let store = Store::open_in_run_dir(&run_dir).expect("store");
+    store
+        .initialize_run(NewRun {
+            run_id: spec.run_id.clone().expect("run id"),
+            site_id: spec.site_id.clone(),
+            batch_id: spec.batch_id.clone(),
+            original_root_url: spec.root_url.clone(),
+            config: spec.snapshot().expect("snapshot"),
+            created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+        })
+        .await
+        .expect("initialize run");
+    store.set_redaction_secrets(&RunSecrets {
+        imported_cookie_header: Some("sid=ab; flag=x".to_owned()),
+    });
+    store.add_short_redaction_values(vec!["cd".to_owned()]);
+    store
+        .append_log(
+            LogLevel::Info,
+            "Cookie: sid=ab\nsecret value ab leaked\nrequest token sid=ab\nharvest secret cd\nnormal alphabet message",
+        )
+        .await
+        .expect("append log");
+    store
+        .set_state(
+            RunState::Paused,
+            Some(PauseReason::User),
+            Some("error secret value ab leaked".to_owned()),
+            "2026-12-16T00:00:01.000Z",
+        )
+        .await
+        .expect("set state");
+    let logs = store.list_logs(None, 20).expect("logs");
+    let message = &logs.items[0].message;
+    assert!(!message.contains("sid=ab"), "{message}");
+    assert!(!message.contains("secret value ab"), "{message}");
+    assert!(!message.contains("secret cd"), "{message}");
+    assert!(message.contains("normal alphabet message"), "{message}");
+    let error_summary = store
+        .load_run()
+        .expect("run")
+        .error_summary
+        .expect("error summary");
+    assert!(!error_summary.contains("ab"), "{error_summary}");
+    assert!(!format!("{logs:?}").contains("sid=ab"));
 }
 
 #[tokio::test]

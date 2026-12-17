@@ -825,9 +825,74 @@ pub(crate) fn page_challenge_signal(text: &str) -> Option<(VerificationReason, &
         .map(|marker| (VerificationReason::Login, marker))
 }
 
-/// Detect a challenge/login page returned by a browser-only navigation.
-pub(crate) fn detect_rendered_challenge(html: &str) -> Option<(VerificationReason, &'static str)> {
-    page_challenge_signal(html)
+const STRONG_VISIBLE_CHALLENGE_MARKERS: &[&str] = &[
+    "just a moment",
+    "checking your browser",
+    "cf-chl",
+    "challenge-platform",
+    "verify you are human",
+    "__cf_chl",
+    "attention required! | cloudflare",
+    "cf-browser-verification",
+    "enable javascript and cookies to continue",
+    "please wait while we verify",
+];
+
+fn rendered_title(html: &str) -> String {
+    let document = scraper::Html::parse_document(html);
+    scraper::Selector::parse("title")
+        .ok()
+        .and_then(|selector| document.select(&selector).next())
+        .map(|element| element.text().collect::<String>())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn sanitized_visible_challenge_marker(html: &str) -> Option<&'static str> {
+    let title = rendered_title(html);
+    let visible = crate::extract::html_visible_text(html).to_ascii_lowercase();
+    STRONG_VISIBLE_CHALLENGE_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| title.contains(marker) || visible.contains(marker))
+}
+
+/// Detect a challenge/login response from a browser-only top-level navigation.
+///
+/// Status/mitigation headers guard challenge and login detection. Without a
+/// challenge status or mitigation header, only sanitized visible text/title is
+/// scanned for strong challenge signals; scripts, hidden forms, and ordinary
+/// login modals on 2xx pages are not challenges.
+pub(crate) fn detect_rendered_challenge(
+    outcome: &crate::browser::RenderOutcome,
+) -> Option<(VerificationReason, String)> {
+    if let Some(header) = outcome
+        .mitigation_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+    {
+        return Some((
+            VerificationReason::Challenge,
+            format!("challenge header: {header}"),
+        ));
+    }
+    match outcome.http_status {
+        Some(401) => return Some((VerificationReason::Login, "status 401".to_owned())),
+        Some(status @ (403 | 429 | 503)) => {
+            let evidence = sanitized_visible_challenge_marker(&outcome.dom)
+                .map(|marker| format!("status {status}; visible page marker: {marker}"))
+                .unwrap_or_else(|| format!("status {status}"));
+            return Some((VerificationReason::Challenge, evidence));
+        }
+        _ => {}
+    }
+    sanitized_visible_challenge_marker(&outcome.dom).map(|marker| {
+        (
+            VerificationReason::Challenge,
+            format!("visible page marker: {marker}"),
+        )
+    })
 }
 
 #[cfg(test)]

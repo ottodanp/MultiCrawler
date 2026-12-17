@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use multicrawler_crawler::browser::session::{
     ProfileHarvestRequest, SessionSnapshot, VerificationBrowserRequest,
@@ -46,6 +47,9 @@ pub struct SessionGateway {
     profile_harvest_calls: AtomicUsize,
     shutdown_calls: AtomicUsize,
     launch_failures: AtomicUsize,
+    open: AtomicBool,
+    close_delay_ms: AtomicU64,
+    visible_profile: Mutex<Option<PathBuf>>,
     verification_harvests: Mutex<VecDeque<Result<SessionSnapshot, FakeSessionError>>>,
     profile_harvests: Mutex<VecDeque<Result<SessionSnapshot, FakeSessionError>>>,
     close_results: Mutex<VecDeque<Result<(), FakeSessionError>>>,
@@ -62,6 +66,9 @@ impl SessionGateway {
             profile_harvest_calls: AtomicUsize::new(0),
             shutdown_calls: AtomicUsize::new(0),
             launch_failures: AtomicUsize::new(0),
+            open: AtomicBool::new(false),
+            close_delay_ms: AtomicU64::new(0),
+            visible_profile: Mutex::new(None),
             verification_harvests: Mutex::new(VecDeque::new()),
             profile_harvests: Mutex::new(VecDeque::new()),
             close_results: Mutex::new(VecDeque::new()),
@@ -74,6 +81,21 @@ impl SessionGateway {
 
     pub fn fail_next_launch(&self, count: usize) {
         self.launch_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub fn set_close_delay_ms(&self, delay_ms: u64) {
+        self.close_delay_ms.store(delay_ms, Ordering::SeqCst);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    pub fn visible_profile(&self) -> Option<PathBuf> {
+        self.visible_profile
+            .lock()
+            .expect("visible profile")
+            .clone()
     }
 
     pub fn push_verification_harvest(&self, result: Result<SessionSnapshot, FakeSessionError>) {
@@ -161,6 +183,8 @@ impl BrowserGateway for SessionGateway {
         Box::pin(async move {
             self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
             self.record("shutdown");
+            self.open.store(false, Ordering::SeqCst);
+            *self.visible_profile.lock().expect("visible profile") = None;
             self.inner.shutdown().await
         })
     }
@@ -170,11 +194,14 @@ impl BrowserGateway for SessionGateway {
         request: VerificationBrowserRequest,
     ) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
         Box::pin(async move {
+            if self.open.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             self.record("launch_verification");
             self.launch_calls
                 .lock()
                 .expect("launch calls")
-                .push(request);
+                .push(request.clone());
             if self
                 .launch_failures
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -186,6 +213,8 @@ impl BrowserGateway for SessionGateway {
                     "fake verification launch failure".to_owned(),
                 ));
             }
+            *self.visible_profile.lock().expect("visible profile") = Some(request.profile_dir);
+            self.open.store(true, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -194,6 +223,11 @@ impl BrowserGateway for SessionGateway {
         &'a self,
     ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
         Box::pin(async move {
+            if !self.open.load(Ordering::SeqCst) {
+                return Err(BrowserRenderError::Failed(
+                    "no visible verification browser is open".to_owned(),
+                ));
+            }
             self.record("harvest_verification");
             self.harvest_verification_calls
                 .fetch_add(1, Ordering::SeqCst);
@@ -214,11 +248,18 @@ impl BrowserGateway for SessionGateway {
         Box::pin(async move {
             self.record("close_verification");
             self.close_verification_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.close_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
             let next = self
                 .close_results
                 .lock()
                 .expect("close result queue")
                 .pop_front();
+            // The gateway consumes the visible session even when close fails.
+            self.open.store(false, Ordering::SeqCst);
+            *self.visible_profile.lock().expect("visible profile") = None;
             match next {
                 Some(Ok(())) | None => Ok(()),
                 Some(Err(error)) => Err(error.into_render_error("fake verification close")),
@@ -231,6 +272,11 @@ impl BrowserGateway for SessionGateway {
         request: ProfileHarvestRequest,
     ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
         Box::pin(async move {
+            if self.open.load(Ordering::SeqCst) {
+                return Err(BrowserRenderError::Failed(
+                    "visible verification browser is open; close it before harvesting".to_owned(),
+                ));
+            }
             self.record(format!("harvest_profile:{}", request.profile_dir.display()));
             self.profile_harvest_calls.fetch_add(1, Ordering::SeqCst);
             let next = self

@@ -54,16 +54,22 @@ pub(crate) enum VerificationCommand {
 
 pub(crate) struct VerificationRequest {
     pub(crate) command: VerificationCommand,
+    pub(crate) expected: PendingVerification,
+    pub(crate) epoch: u64,
     pub(crate) responder: oneshot::Sender<Result<(), CrawlError>>,
 }
 
 /// Shared cancellation and exclusion control for a run.
 pub(crate) struct RunControl {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     excluded_hosts: RwLock<HashSet<String>>,
+    excluded_handled: RwLock<HashSet<String>>,
     revision: watch::Sender<u64>,
     verification_tx: mpsc::UnboundedSender<VerificationRequest>,
     verification_rx: Mutex<mpsc::UnboundedReceiver<VerificationRequest>>,
+    verification_epoch: AtomicU64,
+    verification_closed: std::sync::Mutex<bool>,
+    verification_send_lock: std::sync::Mutex<()>,
 }
 
 impl RunControl {
@@ -71,28 +77,109 @@ impl RunControl {
         let (revision, _receiver) = watch::channel(0_u64);
         let (verification_tx, verification_rx) = mpsc::unbounded_channel();
         Self {
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             excluded_hosts: RwLock::new(HashSet::new()),
+            excluded_handled: RwLock::new(HashSet::new()),
             revision,
             verification_tx,
             verification_rx: Mutex::new(verification_rx),
+            verification_epoch: AtomicU64::new(0),
+            verification_closed: std::sync::Mutex::new(false),
+            verification_send_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    pub(crate) fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     pub(crate) fn request_verification(
         &self,
         command: VerificationCommand,
+        expected: PendingVerification,
+        epoch: u64,
         responder: oneshot::Sender<Result<(), CrawlError>>,
     ) -> Result<(), CrawlError> {
+        let _send_guard = self
+            .verification_send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let closed = self
+            .verification_closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *closed {
+            return Err(CrawlError::Verification {
+                message: "run supervisor is no longer accepting verification commands".to_owned(),
+            });
+        }
+        if epoch != self.verification_epoch() {
+            return Err(CrawlError::InvalidStateTransition {
+                state: RunState::AwaitingVerification,
+                action: "apply verification command to a stale pending verification".to_owned(),
+            });
+        }
         self.verification_tx
-            .send(VerificationRequest { command, responder })
+            .send(VerificationRequest {
+                command,
+                expected,
+                epoch,
+                responder,
+            })
             .map_err(|_| CrawlError::Verification {
                 message: "run supervisor is not accepting verification commands".to_owned(),
             })
     }
 
+    pub(crate) fn verification_epoch(&self) -> u64 {
+        self.verification_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_verification_epoch(&self) -> u64 {
+        self.verification_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     async fn recv_verification(&self) -> Option<VerificationRequest> {
         self.verification_rx.lock().await.recv().await
+    }
+
+    pub(crate) async fn reject_verification_requests(&self, state: RunState, action: &str) {
+        let mut receiver = self.verification_rx.lock().await;
+        let _send_guard = self
+            .verification_send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Ok(request) = receiver.try_recv() {
+            let _ = request
+                .responder
+                .send(Err(CrawlError::InvalidStateTransition {
+                    state,
+                    action: action.to_owned(),
+                }));
+        }
+    }
+
+    pub(crate) async fn close_and_reject_verification_requests(&self, state: RunState) {
+        let mut receiver = self.verification_rx.lock().await;
+        let _send_guard = self
+            .verification_send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut closed = self
+                .verification_closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *closed = true;
+        }
+        while let Ok(request) = receiver.try_recv() {
+            let _ = request
+                .responder
+                .send(Err(CrawlError::InvalidStateTransition {
+                    state,
+                    action: "apply verification command after run ended".to_owned(),
+                }));
+        }
     }
 
     pub(crate) fn request_cancel(&self) {
@@ -105,6 +192,37 @@ impl RunControl {
             excluded.insert(scope_host_key(host));
         }
         self.bump();
+    }
+
+    pub(crate) fn mark_host_exclusion_handled(&self, host: &str) {
+        if let Ok(mut handled) = self.excluded_handled.write() {
+            handled.insert(scope_host_key(host));
+        }
+        self.bump();
+    }
+
+    pub(crate) fn mark_excluded_hosts_handled(&self) {
+        let hosts: Vec<String> = self
+            .excluded_hosts
+            .read()
+            .map(|excluded| excluded.iter().cloned().collect())
+            .unwrap_or_default();
+        if hosts.is_empty() {
+            return;
+        }
+        if let Ok(mut handled) = self.excluded_handled.write() {
+            for host in hosts {
+                handled.insert(host);
+            }
+        }
+        self.bump();
+    }
+
+    pub(crate) fn is_host_exclusion_handled(&self, host: &str) -> bool {
+        self.excluded_handled
+            .read()
+            .map(|handled| handled.contains(&scope_host_key(host)))
+            .unwrap_or(false)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -422,8 +540,10 @@ async fn ensure_browser_gateway(
     store: &Store,
     emitter: &EventEmitter,
     registrable_domain: &str,
+    control: &RunControl,
 ) -> Result<Option<Arc<dyn BrowserGateway>>, CrawlError> {
     if let Some(gateway) = browser.gateway.clone() {
+        gateway.set_cancellation_flag(control.cancelled_flag());
         return Ok(Some(gateway));
     }
     if browser.unavailable {
@@ -455,6 +575,7 @@ async fn ensure_browser_gateway(
         return Ok(None);
     };
     browser.unavailable = false;
+    gateway.set_cancellation_flag(control.cancelled_flag());
     browser.gateway = Some(Arc::clone(&gateway));
     if browser.version.is_none() {
         browser.version = version.clone();
@@ -563,6 +684,9 @@ pub(crate) async fn start_run(
     let task_secrets = secrets;
     let task_compiled_flags = compiled_flags;
     let task_browser = BrowserRuntime::from_provision(task_mode, provision);
+    if let Some(gateway) = &task_browser.gateway {
+        gateway.set_cancellation_flag(control.cancelled_flag());
+    }
     tokio::spawn(async move {
         let result = run_with_fallback(
             task_store,
@@ -625,6 +749,10 @@ async fn run_with_fallback(
                 CrawlError::Storage { .. } => (RunState::Paused, Some(PauseReason::StorageError)),
                 _ => (RunState::Failed, None),
             };
+            if state == RunState::Failed {
+                control.bump_verification_epoch();
+                let _ = store.set_pending_verification(None).await;
+            }
             let summary = error.to_string();
             let _ = store
                 .set_state(state, pause_reason, Some(summary.clone()), &at)
@@ -633,6 +761,14 @@ async fn run_with_fallback(
                 emit_state_changed(&store, &emitter, state, pause_reason, Some(summary), &at).await;
         }
     }
+    control.mark_excluded_hosts_handled();
+    let final_state = store
+        .snapshot()
+        .map(|snapshot| snapshot.state)
+        .unwrap_or(RunState::Failed);
+    control
+        .close_and_reject_verification_requests(final_state)
+        .await;
     result
 }
 
@@ -761,6 +897,7 @@ enum FetchStep {
 struct SessionRefresh<'a> {
     store: &'a Store,
     emitter: &'a EventEmitter,
+    control: &'a RunControl,
     browser: &'a mut BrowserRuntime,
     scope_info: &'a ScopeInfo,
     clock: &'a Arc<dyn Clock>,
@@ -774,6 +911,7 @@ impl SessionRefresh<'_> {
             self.store,
             self.emitter,
             &self.scope_info.registrable_domain,
+            self.control,
         )
         .await
     }
@@ -804,8 +942,8 @@ impl SessionRefresh<'_> {
         };
         match gateway.harvest_profile_session(request).await {
             Ok(snapshot) => {
-                let secret_values = jar.apply_harvest(origin, &snapshot, self.clock.now());
-                self.store.add_redaction_values(secret_values);
+                let redaction = jar.apply_harvest(origin, &snapshot, self.clock.now());
+                self.store.add_cookie_redaction(redaction);
                 self.store
                     .set_session_metadata(SessionMetadata {
                         harvested_at: Some(self.clock.now_timestamp()),
@@ -1062,6 +1200,7 @@ impl<'a> RunContext<'a> {
             self.store,
             self.emitter,
             &self.scope_info.registrable_domain,
+            self.control,
         )
         .await
     }
@@ -1079,8 +1218,8 @@ impl<'a> RunContext<'a> {
                 path: None,
                 message: "run HTTP session has no cookie jar".to_owned(),
             })?;
-        let secret_values = jar.apply_harvest(origin, snapshot, self.clock.now());
-        self.store.add_redaction_values(secret_values);
+        let redaction = jar.apply_harvest(origin, snapshot, self.clock.now());
+        self.store.add_cookie_redaction(redaction);
         self.store
             .set_session_metadata(SessionMetadata {
                 harvested_at: Some(self.clock.now_timestamp()),
@@ -1115,10 +1254,17 @@ impl<'a> RunContext<'a> {
                 &now,
             )
             .await?;
+        self.control.bump_verification_epoch();
         self.store.set_pending_verification(None).await?;
         self.store
             .set_state(RunState::Running, None, None, &now)
             .await?;
+        self.control
+            .reject_verification_requests(
+                RunState::Running,
+                "apply verification command after verification resolved",
+            )
+            .await;
         emit_log(
             self.store,
             self.emitter,
@@ -1158,23 +1304,134 @@ impl<'a> RunContext<'a> {
         }
     }
 
-    fn finish_retry_responder(&mut self) {
-        if let Some(retry) = self.verification_retry.take()
-            && let Some(responder) = retry.responder
-        {
-            let _ = responder.send(Ok(()));
+    async fn settle_verification_retry(
+        &mut self,
+        cancelled: bool,
+        error: Option<&CrawlError>,
+    ) -> Result<(), CrawlError> {
+        let Some(retry) = self.verification_retry.take() else {
+            self.respond_deferred(error);
+            return Ok(());
+        };
+        let snapshot = self.store.snapshot()?;
+        let host_excluded = self.control.is_host_excluded(&retry.host)
+            || self.store.is_host_excluded(&retry.host)?;
+        let is_cancelled = cancelled || self.control.is_cancelled();
+        if snapshot.pending_verification.is_none() && !host_excluded {
+            if let Some(responder) = retry.responder {
+                let _ = responder.send(match error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                });
+            }
+            self.respond_deferred(error);
+            return Ok(());
         }
-        self.flush_deferred_responders_ok();
+        let now = self.clock.now_timestamp();
+        self.control.bump_verification_epoch();
+        self.store.set_pending_verification(None).await?;
+        if host_excluded {
+            self.control.mark_host_exclusion_handled(&retry.host);
+        }
+        if is_cancelled {
+            let state = self.store.snapshot()?.state;
+            self.control
+                .reject_verification_requests(
+                    state,
+                    "apply verification command while the run is cancelling",
+                )
+                .await;
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Info,
+                format!(
+                    "Verification retry for {} was abandoned because the run was cancelled",
+                    retry.origin
+                ),
+            )
+            .await?;
+            emit_verification_resolved(
+                self.store,
+                self.emitter,
+                retry.host.clone(),
+                VerificationOutcome::Skipped,
+                &now,
+            )
+            .await?;
+        } else {
+            if !host_excluded {
+                self.store
+                    .set_origin_verification(
+                        OriginVerificationState {
+                            origin: retry.origin.clone(),
+                            host: retry.host.clone(),
+                            consecutive_attempts: 0,
+                            browser_only: false,
+                            blocked_challenge: false,
+                        },
+                        &now,
+                    )
+                    .await?;
+            }
+            let was_awaiting = self.store.snapshot()?.state == RunState::AwaitingVerification;
+            if was_awaiting {
+                self.store
+                    .set_state(RunState::Running, None, None, &now)
+                    .await?;
+            }
+            self.control
+                .reject_verification_requests(
+                    RunState::Running,
+                    "apply verification command after verification retry ended",
+                )
+                .await;
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Info,
+                format!(
+                    "Verification retry for {} ended before resuming; pending verification cleared",
+                    retry.origin
+                ),
+            )
+            .await?;
+            if was_awaiting {
+                emit_state_changed(
+                    self.store,
+                    self.emitter,
+                    RunState::Running,
+                    None,
+                    None,
+                    &now,
+                )
+                .await?;
+            }
+            emit_verification_resolved(
+                self.store,
+                self.emitter,
+                retry.host.clone(),
+                VerificationOutcome::Skipped,
+                &now,
+            )
+            .await?;
+        }
+        if let Some(responder) = retry.responder {
+            let _ = responder.send(match error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            });
+        }
+        self.respond_deferred(error);
+        Ok(())
     }
 
-    fn fail_retry_responder(&mut self, error: &CrawlError) {
-        if let Some(retry) = self.verification_retry.take()
-            && let Some(responder) = retry.responder
-        {
-            let _ = responder.send(Err(error.clone()));
-        }
+    fn respond_deferred(&mut self, error: Option<&CrawlError>) {
         for responder in self.deferred_responders.drain(..) {
-            let _ = responder.send(Err(error.clone()));
+            let _ = responder.send(match error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            });
         }
     }
 
@@ -1349,10 +1606,17 @@ impl<'a> RunContext<'a> {
                         &now,
                     )
                     .await?;
+                self.control.bump_verification_epoch();
                 self.store.set_pending_verification(None).await?;
                 self.store
                     .set_state(RunState::Running, None, None, &now)
                     .await?;
+                self.control
+                    .reject_verification_requests(
+                        RunState::Running,
+                        "apply verification command after origin switched to browser-only mode",
+                    )
+                    .await;
                 emit_log(
                     self.store,
                     self.emitter,
@@ -1404,6 +1668,7 @@ impl<'a> RunContext<'a> {
                 attempt: 2,
                 reason: signal.reason,
             };
+            self.control.bump_verification_epoch();
             self.store
                 .set_pending_verification(Some(pending.clone()))
                 .await?;
@@ -1450,6 +1715,7 @@ impl<'a> RunContext<'a> {
                 attempt: new_attempt,
                 reason: signal.reason,
             };
+            self.control.bump_verification_epoch();
             self.store
                 .set_pending_verification(Some(pending.clone()))
                 .await?;
@@ -1506,7 +1772,28 @@ impl<'a> RunContext<'a> {
                 if browser_open && let Ok(Some(gateway)) = self.ensure_gateway().await {
                     let _ = gateway.close_verification_browser().await;
                 }
+                self.control.bump_verification_epoch();
                 let _ = self.store.set_pending_verification(None).await;
+                let state = self
+                    .store
+                    .snapshot()
+                    .map(|snapshot| snapshot.state)
+                    .unwrap_or(RunState::AwaitingVerification);
+                self.control
+                    .reject_verification_requests(
+                        state,
+                        "apply verification command while the run is cancelling",
+                    )
+                    .await;
+                let now = self.clock.now_timestamp();
+                let _ = emit_verification_resolved(
+                    self.store,
+                    self.emitter,
+                    pending.host.clone(),
+                    VerificationOutcome::Skipped,
+                    &now,
+                )
+                .await;
                 return Ok(WaitAction::Cancelled);
             }
             if self.control.is_host_excluded(&pending.host)
@@ -1529,10 +1816,17 @@ impl<'a> RunContext<'a> {
                     .await?;
                 }
                 let now = self.clock.now_timestamp();
+                self.control.bump_verification_epoch();
                 self.store.set_pending_verification(None).await?;
                 self.store
                     .set_state(RunState::Running, None, None, &now)
                     .await?;
+                self.control
+                    .reject_verification_requests(
+                        RunState::Running,
+                        "apply verification command after pending host was excluded",
+                    )
+                    .await;
                 emit_log(
                     self.store,
                     self.emitter,
@@ -1560,6 +1854,7 @@ impl<'a> RunContext<'a> {
                     &now,
                 )
                 .await?;
+                self.control.mark_host_exclusion_handled(&pending.host);
                 return Ok(WaitAction::Excluded);
             }
             tokio::select! {
@@ -1574,6 +1869,21 @@ impl<'a> RunContext<'a> {
                             message: "verification control channel closed".to_owned(),
                         });
                     };
+                    if request.epoch != self.control.verification_epoch()
+                        || request.expected != *pending
+                    {
+                        let state = self
+                            .store
+                            .snapshot()
+                            .map(|snapshot| snapshot.state)
+                            .unwrap_or(RunState::AwaitingVerification);
+                        let _ = request.responder.send(Err(CrawlError::InvalidStateTransition {
+                            state,
+                            action: "apply verification command to a stale pending verification"
+                                .to_owned(),
+                        }));
+                        continue;
+                    }
                     match request.command {
                         VerificationCommand::Begin => {
                             if browser_open {
@@ -1650,6 +1960,7 @@ impl<'a> RunContext<'a> {
                                 }
                             };
                             if let Err(error) = gateway.close_verification_browser().await {
+                                browser_open = false;
                                 self.emit_verification_failed(
                                     &pending.host,
                                     &format!(
@@ -1695,6 +2006,7 @@ impl<'a> RunContext<'a> {
                                     continue;
                                 };
                                 if let Err(error) = gateway.close_verification_browser().await {
+                                    browser_open = false;
                                     self.emit_verification_failed(
                                         &pending.host,
                                         &format!(
@@ -1714,11 +2026,18 @@ impl<'a> RunContext<'a> {
                                 }
                             }
                             let now = self.clock.now_timestamp();
+                            self.control.bump_verification_epoch();
                             self.block_origin_challenge(&pending.origin, &pending.host, true)
                                 .await?;
                             self.store
                                 .set_state(RunState::Running, None, None, &now)
                                 .await?;
+                            self.control
+                                .reject_verification_requests(
+                                    RunState::Running,
+                                    "apply verification command after pending verification was skipped",
+                                )
+                                .await;
                             emit_log(
                                 self.store,
                                 self.emitter,
@@ -2325,17 +2644,16 @@ impl<'a> RunContext<'a> {
                 blocked_count,
             } => {
                 if browser_only
-                    && let Some((reason, marker)) = detect_rendered_challenge(&outcome.dom)
+                    && let Some((reason, evidence)) = detect_rendered_challenge(&outcome)
                 {
                     let reason_label = challenge_reason_label(reason);
-                    let evidence = format!("page marker: {marker}");
                     let _ = record_attempt(
                         self.store,
                         &claim,
                         &attempt_started,
                         &attempt_finished,
                         "challenge",
-                        None,
+                        outcome.http_status,
                         Some(format!("{reason_label}: {evidence}")),
                         None,
                         None,
@@ -2346,18 +2664,35 @@ impl<'a> RunContext<'a> {
                         self.emitter,
                         LogLevel::Warn,
                         format!(
-                            "Challenge detected for browser-only fetch {current_url} ({reason_label}): {evidence}"
+                            "Challenge detected for browser-only fetch {} ({reason_label}): {evidence}",
+                            outcome.final_url
                         ),
                     )
                     .await?;
-                    let origin = origin_key(&current_url);
-                    self.block_origin_challenge(&origin, &claim.host, false)
-                        .await?;
+                    let final_origin = origin_key(&outcome.final_url);
+                    let final_host = outcome
+                        .final_url
+                        .host_str()
+                        .map(scope_host_key)
+                        .unwrap_or_else(|| claim.host.clone());
                     let now = self.clock.now_timestamp();
+                    if final_host != claim.host {
+                        let _ = self
+                            .store
+                            .skip_url_claim(
+                                &claim.url_key,
+                                &claim.lease_token,
+                                "blocked_challenge",
+                                &now,
+                            )
+                            .await?;
+                    }
+                    self.block_origin_challenge(&final_origin, &final_host, false)
+                        .await?;
                     emit_verification_resolved(
                         self.store,
                         self.emitter,
-                        claim.host.clone(),
+                        final_host,
                         VerificationOutcome::Blocked,
                         &now,
                     )
@@ -2763,6 +3098,7 @@ impl<'a> RunContext<'a> {
             let mut session_refresh = SessionRefresh {
                 store: self.store,
                 emitter: self.emitter,
+                control: self.control,
                 browser: self.browser,
                 scope_info: self.scope_info,
                 clock: &self.clock,
@@ -3490,7 +3826,6 @@ impl<'a> RunContext<'a> {
                             return Ok(ProcessOutcome::Continue);
                         }
                         self.resolve_http_retry_success(&current_url).await?;
-                        self.resolve_http_retry_success(&current_url).await?;
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -3699,6 +4034,7 @@ impl<'a> RunContext<'a> {
             let mut session_refresh = SessionRefresh {
                 store: self.store,
                 emitter: self.emitter,
+                control: self.control,
                 browser: self.browser,
                 scope_info: self.scope_info,
                 clock: &self.clock,
@@ -4014,6 +4350,7 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
+                        self.resolve_http_retry_success(&current_url).await?;
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -4293,17 +4630,24 @@ async fn run_supervisor(
                 .await;
             continue;
         }
+        let cancelled_claim = context.control.is_cancelled();
         let outcome = match claim.kind {
             UrlKind::Asset => context.process_asset_claim(claim).await,
             UrlKind::Page => context.process_claim(claim).await,
         };
         let outcome = match outcome {
             Ok(outcome) => {
-                context.finish_retry_responder();
+                let owner_cancelled =
+                    cancelled_claim || matches!(outcome, ProcessOutcome::Cancelled);
+                context
+                    .settle_verification_retry(owner_cancelled, None)
+                    .await?;
+                context.control.mark_excluded_hosts_handled();
                 outcome
             }
             Err(error) => {
-                context.fail_retry_responder(&error);
+                let _ = context.settle_verification_retry(true, Some(&error)).await;
+                context.control.mark_excluded_hosts_handled();
                 return Err(error);
             }
         };
@@ -4320,6 +4664,11 @@ async fn run_supervisor(
         }
     }
 
+    let pending_before_terminal = store.snapshot()?.pending_verification;
+    if pending_before_terminal.is_some() {
+        control.bump_verification_epoch();
+        store.set_pending_verification(None).await?;
+    }
     let terminal_state = if cancelled {
         RunState::Cancelled
     } else {
@@ -4331,6 +4680,12 @@ async fn run_supervisor(
             RunState::Completed
         }
     };
+    control
+        .reject_verification_requests(
+            terminal_state,
+            "apply verification command after the run reached a terminal state",
+        )
+        .await;
     let final_log = if cancelled {
         "Run cancelled".to_owned()
     } else {

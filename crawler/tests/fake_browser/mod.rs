@@ -48,6 +48,8 @@ pub struct FakePage {
     pub settle_delay_ms: u64,
     pub hard_cap_ms: Option<u64>,
     pub error: Option<FakeError>,
+    pub http_status: Option<u16>,
+    pub mitigation_header: Option<String>,
 }
 
 impl FakePage {
@@ -63,6 +65,8 @@ impl FakePage {
             settle_delay_ms: 0,
             hard_cap_ms: None,
             error: None,
+            http_status: None,
+            mitigation_header: None,
         }
     }
 
@@ -105,6 +109,18 @@ impl FakePage {
     #[must_use]
     pub fn with_error(mut self, error: FakeError) -> Self {
         self.error = Some(error);
+        self
+    }
+
+    #[must_use]
+    pub fn with_http_status(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
+    }
+
+    #[must_use]
+    pub fn with_mitigation_header(mut self, header: &str) -> Self {
+        self.mitigation_header = Some(header.to_owned());
         self
     }
 }
@@ -208,6 +224,8 @@ impl FakeGateway {
                 dom: String::new(),
                 final_url: request.url.clone(),
                 top_level_blocked: true,
+                http_status: page.http_status,
+                mitigation_header: page.mitigation_header.clone(),
             });
         }
         let mut active = page;
@@ -236,6 +254,8 @@ impl FakeGateway {
                         dom: String::new(),
                         final_url: target,
                         top_level_blocked: true,
+                        http_status: active.http_status,
+                        mitigation_header: active.mitigation_header.clone(),
                     });
                 }
                 InterceptDecision::Allow => {
@@ -310,6 +330,8 @@ impl FakeGateway {
             dom: active.dom,
             final_url,
             top_level_blocked: false,
+            http_status: active.http_status,
+            mitigation_header: active.mitigation_header,
         })
     }
 }

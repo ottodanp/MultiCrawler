@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,15 @@ use chromiumoxide::cdp::browser_protocol::browser::{
 use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EventRequestPaused, FailRequestParams,
 };
-use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
+use chromiumoxide::cdp::browser_protocol::network::{
+    EnableParams as NetworkEnableParams, ErrorReason, EventResponseReceived, Headers as CdpHeaders,
+    ResourceType,
+};
 use chromiumoxide::cdp::browser_protocol::page::{
     EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
 };
 use chromiumoxide::cdp::browser_protocol::storage::GetCookiesParams as StorageGetCookiesParams;
+use fs2::FileExt;
 use futures_util::StreamExt;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
@@ -143,10 +148,51 @@ async fn decide_request_with_budget(
     }
 }
 
+/// OS advisory exclusive lock held for the browser session's lifetime so two
+/// MultiCrawler processes cannot launch browsers on the same persistent profile.
+#[derive(Debug)]
+struct ProfileFileLock {
+    file: std::fs::File,
+}
+
+impl ProfileFileLock {
+    const FILE_NAME: &'static str = ".multicrawler-profile.lock";
+
+    fn try_acquire(profile_dir: &Path) -> Result<Self, BrowserRenderError> {
+        let path = profile_dir.join(Self::FILE_NAME);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| {
+                BrowserRenderError::LaunchFailed(format!(
+                    "failed to open browser profile lock file {}: {error}",
+                    path.display()
+                ))
+            })?;
+        file.try_lock_exclusive().map_err(|error| {
+            BrowserRenderError::LaunchFailed(format!(
+                "browser profile {} is already in use by another MultiCrawler process or could not be locked ({error}); close the other browser window and retry",
+                profile_dir.display()
+            ))
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ProfileFileLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
 struct BrowserSession {
     browser: Browser,
     handler_task: JoinHandle<()>,
     _profile_guard: OwnedMutexGuard<()>,
+    _profile_file_lock: ProfileFileLock,
     visible: bool,
     _verification_page: Option<Page>,
 }
@@ -172,6 +218,7 @@ pub struct ChromiumGateway {
     profile_dir: PathBuf,
     session: AsyncMutex<Option<BrowserSession>>,
     profile_lock: Arc<AsyncMutex<()>>,
+    cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl std::fmt::Debug for ChromiumGateway {
@@ -194,6 +241,54 @@ impl ChromiumGateway {
             profile_dir,
             session: AsyncMutex::new(None),
             profile_lock,
+            cancel_flag: Mutex::new(None),
+        }
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel_flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn lock_session_cancellable(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<BrowserSession>>, BrowserRenderError> {
+        let cancel = self.cancel_flag();
+        let mut acquire = Box::pin(self.session.lock());
+        loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                return Err(BrowserRenderError::Failed(
+                    "browser operation cancelled while waiting for the browser session".to_owned(),
+                ));
+            }
+            tokio::select! {
+                guard = &mut acquire => return Ok(guard),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
+
+    async fn lock_profile_cancellable(&self) -> Result<OwnedMutexGuard<()>, BrowserRenderError> {
+        let cancel = self.cancel_flag();
+        let mut acquire = Box::pin(self.profile_lock.clone().lock_owned());
+        loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                return Err(BrowserRenderError::Failed(
+                    "browser operation cancelled while waiting for the profile lock".to_owned(),
+                ));
+            }
+            tokio::select! {
+                guard = &mut acquire => return Ok(guard),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
         }
     }
 
@@ -209,6 +304,7 @@ impl ChromiumGateway {
                 self.profile_dir.display()
             ))
         })?;
+        let profile_file_lock = ProfileFileLock::try_acquire(&self.profile_dir)?;
         prepare_profile_preferences(&self.profile_dir).map_err(BrowserRenderError::LaunchFailed)?;
         let mut builder = BrowserConfig::builder()
             .chrome_executable(&self.installation.executable)
@@ -319,6 +415,7 @@ impl ChromiumGateway {
             browser,
             handler_task,
             _profile_guard: profile_guard,
+            _profile_file_lock: profile_file_lock,
             visible,
             _verification_page: verification_page,
         })
@@ -370,6 +467,28 @@ impl ChromiumGateway {
         };
         tokio::pin!(request_paused);
         tokio::pin!(dialogs);
+        let _ = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            page.execute(NetworkEnableParams::default()),
+        )
+        .await;
+        let network_responses = match command(
+            "registering response listener",
+            COMMAND_TIMEOUT,
+            page.event_listener::<EventResponseReceived>(),
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(error);
+            }
+        };
+        tokio::pin!(network_responses);
+        let mut response_stream_closed = false;
+        let mut top_status: Option<u16> = None;
+        let mut top_mitigation: Option<String> = None;
 
         let nav_page = page.clone();
         let target = request.url.to_string();
@@ -476,6 +595,25 @@ impl ChromiumGateway {
                         }
                     }
                 }
+                response = network_responses.next(), if !response_stream_closed => {
+                    let Some(event) = response else {
+                        response_stream_closed = true;
+                        continue;
+                    };
+                    let is_main_document = event.r#type == ResourceType::Document
+                        && main_frame_id
+                            .as_ref()
+                            .is_none_or(|main| event.frame_id.as_ref() == Some(main));
+                    if is_main_document {
+                        let status = event.response.status;
+                        if (100..=999).contains(&status) {
+                            top_status = Some(status as u16);
+                        }
+                        if let Some(header) = mitigation_header_from_cdp(&event.response.headers) {
+                            top_mitigation = Some(header);
+                        }
+                    }
+                }
                 dialog = dialogs.next(), if !dialog_stream_closed => {
                     if dialog.is_none() {
                         dialog_stream_closed = true;
@@ -500,6 +638,8 @@ impl ChromiumGateway {
                             dom: String::new(),
                             final_url: url,
                             top_level_blocked: true,
+                            http_status: top_status,
+                            mitigation_header: top_mitigation.clone(),
                         });
                     }
                     if let Some((message, at)) = &navigation_error
@@ -585,6 +725,8 @@ impl ChromiumGateway {
             dom,
             final_url,
             top_level_blocked: false,
+            http_status: top_status,
+            mitigation_header: top_mitigation,
         })
     }
 }
@@ -599,7 +741,7 @@ impl BrowserGateway for ChromiumGateway {
         request: RenderRequest<'a>,
     ) -> BoxFuture<'a, Result<RenderOutcome, BrowserRenderError>> {
         Box::pin(async move {
-            let mut guard = self.session.lock().await;
+            let mut guard = self.lock_session_cancellable().await?;
             if let Some(existing) = guard.as_ref()
                 && existing.handler_task.is_finished()
             {
@@ -611,7 +753,7 @@ impl BrowserGateway for ChromiumGateway {
                 ));
             }
             if guard.is_none() {
-                let profile_guard = self.profile_lock.clone().lock_owned().await;
+                let profile_guard = self.lock_profile_cancellable().await?;
                 *guard = Some(self.launch_session(profile_guard, false, None).await?);
             }
             let session = guard.as_mut().expect("session launched");
@@ -634,6 +776,13 @@ impl BrowserGateway for ChromiumGateway {
         })
     }
 
+    fn set_cancellation_flag(&self, flag: Arc<AtomicBool>) {
+        *self
+            .cancel_flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flag);
+    }
+
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
         Box::pin(async move {
             let mut guard = self.session.lock().await;
@@ -649,7 +798,7 @@ impl BrowserGateway for ChromiumGateway {
         request: VerificationBrowserRequest,
     ) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
         Box::pin(async move {
-            let mut guard = self.session.lock().await;
+            let mut guard = self.lock_session_cancellable().await?;
             if let Some(existing) = guard.as_ref()
                 && existing.visible
             {
@@ -658,7 +807,7 @@ impl BrowserGateway for ChromiumGateway {
             if let Some(existing) = guard.take() {
                 let _ = close_browser_session(existing).await;
             }
-            let profile_guard = self.profile_lock.clone().lock_owned().await;
+            let profile_guard = self.lock_profile_cancellable().await?;
             let session = self
                 .launch_session(profile_guard, true, Some(&request.origin))
                 .await?;
@@ -671,7 +820,7 @@ impl BrowserGateway for ChromiumGateway {
         &'a self,
     ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
         Box::pin(async move {
-            let guard = self.session.lock().await;
+            let guard = self.lock_session_cancellable().await?;
             let Some(session) = guard.as_ref() else {
                 return Err(BrowserRenderError::Failed(
                     "no visible verification browser is open".to_owned(),
@@ -705,7 +854,7 @@ impl BrowserGateway for ChromiumGateway {
         _request: ProfileHarvestRequest,
     ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
         Box::pin(async move {
-            let mut guard = self.session.lock().await;
+            let mut guard = self.lock_session_cancellable().await?;
             if let Some(existing) = guard.as_ref() {
                 if existing.visible {
                     return Err(BrowserRenderError::Failed(
@@ -723,7 +872,7 @@ impl BrowserGateway for ChromiumGateway {
                 }
             }
             if guard.is_none() {
-                let profile_guard = self.profile_lock.clone().lock_owned().await;
+                let profile_guard = self.lock_profile_cancellable().await?;
                 *guard = Some(self.launch_session(profile_guard, false, None).await?);
             }
             let session = guard.as_ref().expect("headless session launched");
@@ -734,11 +883,17 @@ impl BrowserGateway for ChromiumGateway {
 
 async fn close_browser_session(mut session: BrowserSession) -> Result<(), BrowserRenderError> {
     let close_result = tokio::time::timeout(CLOSE_TIMEOUT, session.browser.close()).await;
-    if matches!(&close_result, Ok(Ok(_))) {
+    let close_ok = matches!(&close_result, Ok(Ok(_)));
+    if close_ok {
         let _ = tokio::time::timeout(Duration::from_secs(3), session.browser.wait()).await;
+    } else {
+        let _ = tokio::time::timeout(Duration::from_secs(3), session.browser.kill()).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(3), &mut session.handler_task).await;
     session.handler_task.abort();
+    // Dropping the session releases both the in-process guard and OS profile
+    // file lock on every close outcome so a later launch can retry cleanly.
+    drop(session);
     match close_result {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(error)) => Err(BrowserRenderError::Failed(format!(
@@ -748,6 +903,32 @@ async fn close_browser_session(mut session: BrowserSession) -> Result<(), Browse
             "browser close timed out".to_owned(),
         )),
     }
+}
+
+fn mitigation_header_from_cdp(headers: &CdpHeaders) -> Option<String> {
+    let object = headers.inner().as_object()?;
+    for (name, value) in object {
+        let lower = name.to_ascii_lowercase();
+        let texts = |value: &serde_json::Value| -> Option<String> {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| value.as_array()?.first()?.as_str().map(str::to_owned))
+        };
+        match lower.as_str() {
+            "cf-mitigated" => {
+                let text = texts(value).unwrap_or_default().to_ascii_lowercase();
+                if text.contains("challenge") || text.contains("block") {
+                    return Some("cf-mitigated".to_owned());
+                }
+            }
+            "cf-challenge" | "x-challenge" | "cf-chl-bypass" | "x-cf-challenge" => {
+                return Some(name.clone());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 async fn harvest_browser(
@@ -981,5 +1162,78 @@ mod tests {
             "quick decision timeout should be prompt, elapsed {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn profile_file_lock_contends_and_releases() {
+        let dir =
+            std::env::temp_dir().join(format!("mc-profile-file-lock-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp profile dir");
+        let first = super::ProfileFileLock::try_acquire(&dir).expect("first lock");
+        let error = match super::ProfileFileLock::try_acquire(&dir) {
+            Ok(_) => panic!("second same-process lock must fail while first is held"),
+            Err(error) => error,
+        };
+        assert!(
+            error.message().contains("already in use"),
+            "actionable contention message: {}",
+            error.message()
+        );
+        drop(first);
+        let second = super::ProfileFileLock::try_acquire(&dir).expect("lock released on drop");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn profile_lock_wait_is_cancellation_aware() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::{ChromiumGateway, InstalledBrowser};
+        use crate::browser::session::ProfileHarvestRequest;
+        use crate::browser::{BrowserGateway, BrowserKind};
+
+        let dir =
+            std::env::temp_dir().join(format!("mc-profile-cancel-wait-{}", uuid::Uuid::now_v7()));
+        let profile_dir = dir.join("profile");
+        let gateway = ChromiumGateway::new(
+            InstalledBrowser {
+                kind: BrowserKind::Chrome,
+                executable: std::path::PathBuf::from("missing-chrome.exe"),
+                version: "0".to_owned(),
+            },
+            profile_dir.clone(),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        gateway.set_cancellation_flag(Arc::clone(&flag));
+        let held_guard = Arc::clone(&gateway.profile_lock).lock_owned().await;
+        let setter = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            gateway.harvest_profile_session(ProfileHarvestRequest {
+                profile_dir: profile_dir.clone(),
+            }),
+        )
+        .await
+        .expect("profile lock wait must be bounded by cancellation")
+        .expect_err("cancelled profile lock wait fails");
+        assert!(
+            error.message().contains("cancelled"),
+            "unexpected cancellation error: {}",
+            error.message()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation wait took too long: {:?}",
+            started.elapsed()
+        );
+        drop(held_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

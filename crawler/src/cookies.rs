@@ -1,7 +1,7 @@
 //! Per-run cookie bridge, RFC 6265 matching helpers, harvested-session TTL,
 //! and secret-safe log redaction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -45,6 +45,85 @@ struct SessionProfile {
     client_hints: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HarvestedCookieStamp {
+    name: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+}
+
+impl HarvestedCookieStamp {
+    fn from_cookie(cookie: &BrowserCookie) -> Self {
+        let path = if cookie.path.starts_with('/') {
+            cookie.path.clone()
+        } else {
+            "/".to_owned()
+        };
+        Self {
+            name: cookie.name.clone(),
+            domain: cookie
+                .domain
+                .trim()
+                .trim_start_matches('.')
+                .trim_matches(|character| character == '[' || character == ']')
+                .to_ascii_lowercase(),
+            host_only: cookie.host_only,
+            path,
+            secure: cookie.secure,
+        }
+    }
+
+    fn matches_url(&self, url: &Url) -> bool {
+        let Some(request_host) = url.host_str() else {
+            return false;
+        };
+        let request_host = request_host
+            .trim_matches(|character| character == '[' || character == ']')
+            .to_ascii_lowercase();
+        let host_matches = if self.host_only {
+            request_host == self.domain
+        } else {
+            request_host == self.domain
+                || (request_host.len() > self.domain.len()
+                    && request_host.ends_with(&self.domain)
+                    && request_host.as_bytes()[request_host.len() - self.domain.len() - 1] == b'.')
+        };
+        if !host_matches {
+            return false;
+        }
+        if self.secure && url.scheme() != "https" {
+            return false;
+        }
+        let request_path = url.path();
+        request_path == self.path
+            || (request_path.starts_with(&self.path)
+                && (self.path.ends_with('/')
+                    || request_path.as_bytes().get(self.path.len()) == Some(&b'/')))
+    }
+}
+
+/// Secret redaction rules split into globally unique tokens/values and short
+/// values scrubbed only in cookie/header/secret contexts.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CookieRedaction {
+    pub(crate) global: Vec<String>,
+    pub(crate) short: Vec<String>,
+}
+
+impl CookieRedaction {
+    fn finish(mut self) -> Self {
+        self.global
+            .sort_by_key(|value| std::cmp::Reverse(value.len()));
+        self.global.dedup();
+        self.short
+            .sort_by_key(|value| std::cmp::Reverse(value.len()));
+        self.short.dedup();
+        self
+    }
+}
+
 /// Per-run cookie jar combining RFC 6265 response cookies, harvested CDP
 /// cookies, and an optional host-only imported Cookie header.
 ///
@@ -52,7 +131,7 @@ struct SessionProfile {
 pub(crate) struct RunCookieJar {
     jar: CookieStoreRwLock,
     imported: Option<ImportedCookie>,
-    harvested_names: RwLock<HashSet<String>>,
+    harvested_cookies: RwLock<Vec<HarvestedCookieStamp>>,
     harvest_times: RwLock<HashMap<String, DateTime<Utc>>>,
     profile: RwLock<SessionProfile>,
 }
@@ -64,9 +143,9 @@ impl fmt::Debug for RunCookieJar {
             .field(
                 "harvested_cookie_names",
                 &self
-                    .harvested_names
+                    .harvested_cookies
                     .read()
-                    .map(|names| names.len())
+                    .map(|cookies| cookies.len())
                     .unwrap_or(0),
             )
             .finish_non_exhaustive()
@@ -109,7 +188,7 @@ impl RunCookieJar {
         Self {
             jar: CookieStoreRwLock::default(),
             imported,
-            harvested_names: RwLock::new(HashSet::new()),
+            harvested_cookies: RwLock::new(Vec::new()),
             harvest_times: RwLock::new(HashMap::new()),
             profile: RwLock::new(SessionProfile::default()),
         }
@@ -138,7 +217,8 @@ impl RunCookieJar {
         origin: &str,
         snapshot: &SessionSnapshot,
         now: DateTime<Utc>,
-    ) -> Vec<String> {
+    ) -> CookieRedaction {
+        let mut stamps = Vec::new();
         {
             let mut store = self
                 .jar
@@ -148,15 +228,14 @@ impl RunCookieJar {
             for cookie in &snapshot.cookies {
                 if let Some(line) = cookie_set_cookie_line(cookie)
                     && let Some(request_url) = cookie_request_url(cookie)
+                    && store.parse(&line, &request_url).is_ok()
                 {
-                    let _ = store.parse(&line, &request_url);
+                    stamps.push(HarvestedCookieStamp::from_cookie(cookie));
                 }
             }
         }
-        if let Ok(mut names) = self.harvested_names.write() {
-            for cookie in &snapshot.cookies {
-                names.insert(cookie.name.clone());
-            }
+        if let Ok(mut cookies) = self.harvested_cookies.write() {
+            *cookies = stamps;
         }
         if let Ok(mut times) = self.harvest_times.write() {
             times.insert(origin.to_owned(), now);
@@ -174,7 +253,7 @@ impl RunCookieJar {
                 profile.client_hints = snapshot.client_hints.clone();
             }
         }
-        harvested_secret_values(&snapshot.cookies)
+        harvested_redaction(&snapshot.cookies)
     }
 
     /// Whether the harvested browser snapshot for `origin` has lapsed.
@@ -217,14 +296,10 @@ impl RunCookieJar {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut matched: Vec<_> = store.matches(url).into_iter().collect();
-            matched.sort_by(|left, right| {
-                right
-                    .path
-                    .len()
-                    .cmp(&left.path.len())
-                    .then_with(|| left.path.as_ref().cmp(right.path.as_ref()))
-                    .then_with(|| left.name().cmp(right.name()))
-            });
+            // `cookie_store`/`preserve_order` yields creation order; a stable
+            // sort by path length keeps RFC 6265 longer-path-first while
+            // preserving creation order for equal path lengths.
+            matched.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
             matched
                 .into_iter()
                 .map(|cookie| {
@@ -236,17 +311,22 @@ impl RunCookieJar {
                 })
                 .collect()
         };
-        let harvested_names = self
-            .harvested_names
+        let harvested_cookies = self
+            .harvested_cookies
             .read()
-            .map(|names| names.clone())
+            .map(|cookies| cookies.clone())
             .unwrap_or_default();
+        let is_harvested_for_url = |name: &str| {
+            harvested_cookies
+                .iter()
+                .any(|stamp| stamp.name == name && stamp.matches_url(url))
+        };
         if let Some(imported) = imported {
             if let Some(raw) = &imported.raw_fallback {
                 return HeaderValue::from_str(raw).ok();
             }
             for pair in &mut jar_pairs {
-                if harvested_names.contains(&pair.0) {
+                if is_harvested_for_url(&pair.0) {
                     continue;
                 }
                 if let Some((_, value)) = imported
@@ -259,7 +339,7 @@ impl RunCookieJar {
                 }
             }
             for (name, value) in &imported.pairs {
-                if harvested_names.contains(name) {
+                if is_harvested_for_url(name) {
                     continue;
                 }
                 if !jar_pairs.iter().any(|(existing, _, _)| existing == name) {
@@ -340,58 +420,132 @@ pub(crate) fn build_cookie_jar(start_url: &Url, secrets: &RunSecrets) -> Arc<Run
     Arc::new(RunCookieJar::new(start_url, secrets))
 }
 
-/// Extract secret values that must be redacted from logs and errors.
-pub(crate) fn secret_values(secrets: &RunSecrets) -> Vec<String> {
+/// Build redaction rules for the imported Cookie header secret.
+pub(crate) fn secret_redaction(secrets: &RunSecrets) -> CookieRedaction {
     let Some(header) = secrets.imported_cookie_header.as_deref() else {
-        return Vec::new();
+        return CookieRedaction::default();
     };
     let header = header.trim();
     if header.is_empty() {
-        return Vec::new();
+        return CookieRedaction::default();
     }
-    let mut values = vec![header.to_owned()];
+    let mut redaction = CookieRedaction {
+        global: vec![header.to_owned()],
+        short: Vec::new(),
+    };
     for part in header.split(';') {
-        if let Some((_, value)) = part.trim().split_once('=') {
-            let value = value.trim();
-            if value.len() >= 4 {
-                values.push(value.to_owned());
-            }
+        if let Some((name, value)) = part.trim().split_once('=') {
+            add_pair_redaction(&mut redaction, name.trim(), value.trim());
         }
     }
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    values.dedup();
-    values
+    redaction.finish()
 }
 
-/// Extract secret values from harvested browser cookies.
-pub(crate) fn harvested_secret_values(cookies: &[BrowserCookie]) -> Vec<String> {
-    let mut values = Vec::new();
+/// Build redaction rules for harvested browser cookies.
+pub(crate) fn harvested_redaction(cookies: &[BrowserCookie]) -> CookieRedaction {
+    let mut redaction = CookieRedaction::default();
     for cookie in cookies {
-        let value = cookie.value.trim();
-        if value.len() >= 4 {
-            values.push(value.to_owned());
-            values.push(format!("{}={}", cookie.name.trim(), value));
-        }
+        add_pair_redaction(&mut redaction, cookie.name.trim(), cookie.value.trim());
     }
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    values.dedup();
-    values
+    redaction.finish()
 }
 
-/// Redact explicit secret values and sensitive header lines from a message.
-pub(crate) fn redact_sensitive_text(message: &str, values: &[String]) -> String {
+fn add_pair_redaction(redaction: &mut CookieRedaction, name: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    if !name.is_empty() {
+        redaction.global.push(format!("{name}={value}"));
+    }
+    if value.len() >= 4 {
+        redaction.global.push(value.to_owned());
+    } else {
+        redaction.short.push(value.to_owned());
+    }
+}
+
+/// Redact global secrets everywhere, header lines from the header marker, and
+/// short secrets only in cookie/header/secret contexts.
+pub(crate) fn redact_sensitive_text_with_short(
+    message: &str,
+    values: &[String],
+    short_values: &[String],
+) -> String {
     let mut redacted = message.to_owned();
-    for value in values {
+    let mut ordered: Vec<&String> = values.iter().collect();
+    ordered.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for value in ordered {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
             redacted = redacted.replace(trimmed, REDACTED);
         }
     }
+    let short_values: Vec<&str> = short_values
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .collect();
     redacted
         .split('\n')
-        .map(redact_header_line)
+        .map(|line| {
+            let mut line = redact_header_line(line);
+            if !short_values.is_empty() && is_secret_context_line(&line) {
+                for short_value in &short_values {
+                    line = replace_bounded(&line, short_value, REDACTED);
+                }
+            }
+            line
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn is_secret_context_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "cookie",
+        "authorization",
+        "secret",
+        "token",
+        "session",
+        "credential",
+        "password",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn replace_bounded(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    while cursor < text.len() {
+        let Some(relative) = text[cursor..].find(needle) else {
+            output.push_str(&text[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        let end = start + needle.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !(character.is_ascii_alphanumeric() || character == '_'));
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|character| !(character.is_ascii_alphanumeric() || character == '_'));
+        if before_ok && after_ok {
+            output.push_str(&text[cursor..start]);
+            output.push_str(replacement);
+            cursor = end;
+        } else {
+            output.push_str(&text[cursor..end]);
+            cursor = end;
+        }
+    }
+    output
 }
 
 fn redact_header_line(line: &str) -> String {
@@ -589,6 +743,162 @@ mod tests {
             header(&jar, "https://app.example.test/").as_deref(),
             Some("session=harvested-value; theme=dark")
         );
+    }
+
+    #[test]
+    fn same_path_cookies_keep_creation_order() {
+        let jar = RunCookieJar::new(
+            &Url::parse("https://app.example.test/").unwrap(),
+            &RunSecrets::default(),
+        );
+        jar.apply_harvest(
+            "https://app.example.test",
+            &SessionSnapshot {
+                cookies: vec![
+                    cookie("zeta", "1", "app.example.test", true, "/", false, false),
+                    cookie("alpha", "2", "app.example.test", true, "/", false, false),
+                ],
+                ..SessionSnapshot::default()
+            },
+            Utc::now(),
+        );
+        assert_eq!(
+            header(&jar, "https://app.example.test/").as_deref(),
+            Some("zeta=1; alpha=2")
+        );
+    }
+
+    #[test]
+    fn harvested_same_name_on_other_host_or_path_does_not_suppress_imported() {
+        let secrets = RunSecrets {
+            imported_cookie_header: Some("session=imported-secret; theme=dark".to_owned()),
+        };
+        let jar = RunCookieJar::new(&Url::parse("https://app.example.test/").unwrap(), &secrets);
+        jar.apply_harvest(
+            "https://app.example.test",
+            &SessionSnapshot {
+                cookies: vec![
+                    cookie(
+                        "session",
+                        "sub-harvested",
+                        "sub.app.example.test",
+                        true,
+                        "/",
+                        false,
+                        false,
+                    ),
+                    cookie(
+                        "session",
+                        "admin-harvested",
+                        "app.example.test",
+                        true,
+                        "/admin",
+                        false,
+                        false,
+                    ),
+                ],
+                ..SessionSnapshot::default()
+            },
+            Utc::now(),
+        );
+        let public = header(&jar, "https://app.example.test/public").unwrap();
+        assert!(public.contains("session=imported-secret"), "{public}");
+        assert!(!public.contains("sub-harvested"));
+        assert!(!public.contains("admin-harvested"));
+        assert!(public.contains("theme=dark"));
+        let admin = header(&jar, "https://app.example.test/admin/page").unwrap();
+        assert!(admin.contains("session=admin-harvested"), "{admin}");
+        assert!(!admin.contains("imported-secret"));
+        assert!(admin.contains("theme=dark"));
+        let sub = header(&jar, "https://sub.app.example.test/").unwrap();
+        assert!(sub.contains("session=sub-harvested"), "{sub}");
+        assert!(!sub.contains("imported-secret"));
+    }
+
+    #[test]
+    fn expired_cookies_are_filtered_and_path_prefix_boundary_is_respected() {
+        let jar = RunCookieJar::new(
+            &Url::parse("https://app.example.test/").unwrap(),
+            &RunSecrets::default(),
+        );
+        let fresh_expiry = Utc::now().timestamp() + 3600;
+        let mut expired = cookie(
+            "expired",
+            "old",
+            "app.example.test",
+            true,
+            "/",
+            false,
+            false,
+        );
+        expired.expires_unix = Some(1);
+        let mut fresh = cookie("fresh", "ok", "app.example.test", true, "/", false, false);
+        fresh.expires_unix = Some(fresh_expiry);
+        jar.apply_harvest(
+            "https://app.example.test",
+            &SessionSnapshot {
+                cookies: vec![
+                    expired,
+                    fresh,
+                    cookie(
+                        "scoped",
+                        "app",
+                        "app.example.test",
+                        true,
+                        "/app",
+                        false,
+                        false,
+                    ),
+                ],
+                ..SessionSnapshot::default()
+            },
+            Utc::now(),
+        );
+        let application = header(&jar, "https://app.example.test/application/x").unwrap();
+        assert!(application.contains("fresh=ok"));
+        assert!(!application.contains("expired"));
+        assert!(
+            !application.contains("scoped=app"),
+            "/app cookie must not match /application: {application}"
+        );
+        let app = header(&jar, "https://app.example.test/app/x").unwrap();
+        assert!(app.contains("scoped=app"));
+        assert!(app.contains("fresh=ok"));
+        assert!(!app.contains("expired"));
+    }
+
+    #[test]
+    fn short_secrets_are_redacted_in_header_and_secret_contexts_without_destroying_logs() {
+        let secrets = RunSecrets {
+            imported_cookie_header: Some("sid=ab; flag=x".to_owned()),
+        };
+        let redaction = secret_redaction(&secrets);
+        assert!(redaction.global.iter().any(|value| value == "sid=ab"));
+        assert!(redaction.short.iter().any(|value| value == "ab"));
+        let message = "Cookie: sid=ab
+request sid=ab failed
+secret value ab leaked
+normal alphabet log
+token sid=ab";
+        let redacted =
+            redact_sensitive_text_with_short(message, &redaction.global, &redaction.short);
+        assert!(!redacted.contains("sid=ab"), "{redacted}");
+        assert!(!redacted.contains("secret value ab"), "{redacted}");
+        assert!(
+            redacted.contains("normal alphabet log"),
+            "short secret must not corrupt unrelated words: {redacted}"
+        );
+        let harvested = harvested_redaction(&[cookie(
+            "sid",
+            "cd",
+            "app.example.test",
+            true,
+            "/",
+            false,
+            false,
+        )]);
+        assert!(harvested.global.iter().any(|value| value == "sid=cd"));
+        assert!(harvested.short.iter().any(|value| value == "cd"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -222,6 +223,10 @@ pub struct RenderOutcome {
     pub final_url: Url,
     /// Whether top-level navigation was blocked before leaving scope.
     pub top_level_blocked: bool,
+    /// Top-level navigation response status, when observed.
+    pub http_status: Option<u16>,
+    /// Non-secret challenge/mitigation header name observed on the top-level response.
+    pub mitigation_header: Option<String>,
 }
 
 /// Typed browser render failure.
@@ -281,6 +286,12 @@ pub trait BrowserGateway: Send + Sync {
     /// Close any browser process owned by this gateway.
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Share the run cancellation flag so long profile/session lock waits can
+    /// abort promptly when the run is cancelled.
+    fn set_cancellation_flag(&self, flag: Arc<AtomicBool>) {
+        let _ = flag;
     }
 
     /// Open the one visible browser window for a pending verification origin.

@@ -40,6 +40,7 @@ struct StoreInner {
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     export_lock: tokio::sync::Mutex<()>,
     redaction_values: RwLock<Vec<String>>,
+    short_redaction_values: RwLock<Vec<String>>,
 }
 
 impl Drop for StoreInner {
@@ -127,6 +128,7 @@ impl Store {
                 writer_thread: Mutex::new(Some(thread)),
                 export_lock: tokio::sync::Mutex::new(()),
                 redaction_values: RwLock::new(Vec::new()),
+                short_redaction_values: RwLock::new(Vec::new()),
             }),
         })
     }
@@ -202,6 +204,9 @@ impl Store {
                     .filter(|value| !value.is_empty()),
             );
         }
+        if let Ok(mut short) = self.inner.short_redaction_values.write() {
+            short.clear();
+        }
     }
 
     /// Add more secret values (for example harvested cookie values) to the
@@ -217,6 +222,24 @@ impl Store {
         }
     }
 
+    /// Add short secret values scrubbed only in secret/header/cookie contexts.
+    pub fn add_short_redaction_values(&self, values: Vec<String>) {
+        if let Ok(mut current) = self.inner.short_redaction_values.write() {
+            for value in values {
+                let trimmed = value.trim().to_owned();
+                if !trimmed.is_empty() && !current.contains(&trimmed) {
+                    current.push(trimmed);
+                }
+            }
+        }
+    }
+
+    /// Add grouped cookie redaction rules from imported or harvested cookies.
+    pub(crate) fn add_cookie_redaction(&self, redaction: crate::cookies::CookieRedaction) {
+        self.add_redaction_values(redaction.global);
+        self.add_short_redaction_values(redaction.short);
+    }
+
     /// Redact any known secret values and sensitive header lines from text.
     #[must_use]
     pub fn redact_text(&self, message: &str) -> String {
@@ -226,12 +249,19 @@ impl Store {
             .read()
             .map(|values| values.clone())
             .unwrap_or_default();
-        crate::cookies::redact_sensitive_text(message, &values)
+        let short = self
+            .inner
+            .short_redaction_values
+            .read()
+            .map(|values| values.clone())
+            .unwrap_or_default();
+        crate::cookies::redact_sensitive_text_with_short(message, &values, &short)
     }
 
     /// Convenience helper deriving redaction values from in-memory run secrets.
     pub fn set_redaction_secrets(&self, secrets: &RunSecrets) {
-        self.set_redaction_values(crate::cookies::secret_values(secrets));
+        self.set_redaction_values(Vec::new());
+        self.add_cookie_redaction(crate::cookies::secret_redaction(secrets));
     }
 
     /// Initialize the run row and queue the seed URL.
@@ -553,15 +583,7 @@ impl Store {
         level: LogLevel,
         message: &str,
     ) -> Result<crate::events::LogEntry, CrawlError> {
-        let redacted = crate::cookies::redact_sensitive_text(
-            message,
-            &self
-                .inner
-                .redaction_values
-                .read()
-                .map(|values| values.clone())
-                .unwrap_or_default(),
-        );
+        let redacted = self.redact_text(message);
         let at = now_timestamp();
         self.write(move |connection| queries::append_log(connection, level, &redacted, &at))
             .await
