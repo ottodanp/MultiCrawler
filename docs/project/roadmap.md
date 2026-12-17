@@ -21,7 +21,7 @@ This is the persistent source of truth for project status, active work, blockers
 | 1 — Single-page run | Completed (automated + engine live smoke) | Run store, HTTP single-page crawl, app DB, RunManager, event channel, site editor, run launcher, overview, logs; merged to `main`. Full clicked-UI E2E remains a recorded gap (KI-2); Stage 0–1 integration defects fixed in Stage 2 hotfix. |
 | 2 — Recursive crawl, subdomain exclusion, links, robots | Completed (gate passed with recorded gaps) | All three branches merged; 97 crawler / 30 client / 104 frontend tests at gate (now grown by Stage 3), Tauri debug build + isolated bootstrap launch smoke, bounded GeeksforGeeks robots off/on smoke passed. Gaps recorded in KI-2..6/8/9/14–18. |
 | 3 — Flags, raw saving, mirroring, JS rendering | Completed (gate passed with recorded gaps) | Crawler `a34068e`/`935d681` merged at `14f7e5c`, frontend `36fe9f0` merged at `9070fc5`, client `940d5a5` merged at `940d5a5`. 168 crawler tests + 2 real Chrome opt-in tests, 42 client, 151 frontend; Tauri debug build + launch smoke; bounded GeeksforGeeks flags/raw/mirror smoke passed. Gaps: KI-2/3 clicked-UI/live UI, Edge not separately launched, KI-19/20. |
-| 4 — Sessions, concurrency, batches, resume | Planned | Follows Stage 3 gate. Crawler U10–U11 (session bridge/verification/browser-only, pause/resume/crash/storage recovery, concurrency); client U6–U7 (batch/gate, DPAPI secrets, reconciliation, pause/resume, history, verification commands); frontend U7–U8 (sessions/cookie import/verification UI, batch/history). Carry KI-6/9/14/15/18 and Stage 3 residual lows. |
+| 4 — Sessions, concurrency, batches, resume | In progress | Stage 4 agents implementing crawler U10 (session bridge/challenge/browser-only), client U6 (batch/gate, pause/resume, reconciliation, shutdown, history, DPAPI secrets), frontend U7 (session settings/cookie import/verification UI) in parallel. Follow-ups: crawler U11 (pause/resume/crash/storage recovery, concurrency), client U7 (verification commands), frontend U8 (batch composer/overview/history/controls). Carry KI-6/9/14/15/18 and Stage 3 residual lows. |
 | 5 — Hardening, installer, release | Planned | NSIS `offlineInstaller`, CSP/console/accessibility/security regressions, final docs, interactive clicked-UI validation (KI-2), carry KI-16 optimization. |
 
 ## Completed Work
@@ -41,7 +41,12 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-**No active subagents.** Stage 3 gate is complete; Stage 4 is next after syncing worktrees with `main` and reviewing the Stage 4 plans/contracts.
+**Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
+- crawler U10 returned at `88a00e7` (session bridge/challenge/browser-only/schema v5, 194 passed + 3 ignored real-browser passed); independent review found 1 HIGH (close-failure desync), 5 MEDIUM (retry-exhaustion stuck awaiting, untagged commands/hangs, global harvested-name suppression, browser-only false challenge blocks, missing cross-process profile lock), 5 LOW; fix agent running; U11 next.
+- client U6 returned at `c96d007` (batch/gate/pause-resume/cancel/reconciliation/shutdown/history/DPAPI + tests; 59/62 pass, 3 blocked only by crawler pause/resume stubs until crawler Stage 4 sync); independent review found 2 HIGH (lifecycle serialization/untracked handle; event seq fencing/pause_reason), 3 MEDIUM (shutdown concurrency, paused reconciliation missing store, inactive cancel secrets/no-run.db), 5 LOW; contract schema_version bumped to 3 (runs.last_event_seq); fix agent running; frontend fixture bump pending sync; U7 next.
+- frontend U7 returned at `eacb260` (21 files/183 tests); review findings fixed in `8c2255e` (205 tests), syncing schema_version 3 fixture; delta review then U8 next.
+
+Stage 3 gate is complete. Independent read-only review required for each branch before merge; update persistent docs after every return/fix/merge/gate.
 
 ## Blocked Work
 
