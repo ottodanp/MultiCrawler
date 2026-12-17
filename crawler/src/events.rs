@@ -31,6 +31,19 @@ pub enum RunState {
     Failed,
 }
 
+impl RunProgress {
+    /// Total number of tracked URLs across queue and terminal buckets.
+    #[must_use]
+    pub const fn total_urls(&self) -> u64 {
+        self.queued
+            .saturating_add(self.in_flight)
+            .saturating_add(self.done)
+            .saturating_add(self.failed)
+            .saturating_add(self.skipped)
+            .saturating_add(self.excluded)
+    }
+}
+
 impl RunState {
     /// Snake-case state name matching the contract wire format.
     #[must_use]
@@ -56,6 +69,23 @@ impl RunState {
             Self::Cancelled | Self::Completed | Self::CompletedWithErrors | Self::Failed
         )
     }
+
+    /// Parse a snake-case state name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "awaiting_verification" => Some(Self::AwaitingVerification),
+            "paused" => Some(Self::Paused),
+            "interrupted" => Some(Self::Interrupted),
+            "cancelled" => Some(Self::Cancelled),
+            "completed" => Some(Self::Completed),
+            "completed_with_errors" => Some(Self::CompletedWithErrors),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 
 /// Reason a run is paused.
@@ -68,6 +98,29 @@ pub enum PauseReason {
     StorageError,
     /// Paused because the app closed cleanly.
     AppClose,
+}
+
+impl PauseReason {
+    /// Snake-case pause reason matching the contract wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::StorageError => "storage_error",
+            Self::AppClose => "app_close",
+        }
+    }
+
+    /// Parse a snake-case pause reason.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::User),
+            "storage_error" => Some(Self::StorageError),
+            "app_close" => Some(Self::AppClose),
+            _ => None,
+        }
+    }
 }
 
 /// Queue state of a single URL row.
@@ -97,6 +150,19 @@ impl UrlState {
             self,
             Self::Done | Self::Failed | Self::Skipped | Self::Excluded
         )
+    }
+
+    /// Snake-case URL state name matching the persisted store values.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::InFlight => "in_flight",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Excluded => "excluded",
+        }
     }
 }
 
@@ -153,6 +219,31 @@ pub enum LogLevel {
     Warn,
     /// Errors.
     Error,
+}
+
+impl LogLevel {
+    /// Snake-case level name matching the contract wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    /// Parse a snake-case level name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
 }
 
 /// Persisted pending verification record for a challenged origin.
@@ -307,4 +398,34 @@ pub enum RunEvent {
         /// Resolution outcome.
         outcome: VerificationOutcome,
     },
+}
+
+impl RunEvent {
+    /// Per-run monotonic sequence number carried by every run-scoped event.
+    #[must_use]
+    pub const fn seq(&self) -> u64 {
+        match self {
+            Self::RunStateChanged { seq, .. }
+            | Self::RunProgress { seq, .. }
+            | Self::RunLog { seq, .. }
+            | Self::RunDataChanged { seq, .. }
+            | Self::RunFinished { seq, .. }
+            | Self::VerificationRequired { seq, .. }
+            | Self::VerificationResolved { seq, .. } => *seq,
+        }
+    }
+
+    /// Contract stream-event type name.
+    #[must_use]
+    pub const fn event_type(&self) -> &'static str {
+        match self {
+            Self::RunStateChanged { .. } => "run_state_changed",
+            Self::RunProgress { .. } => "run_progress",
+            Self::RunLog { .. } => "run_log",
+            Self::RunDataChanged { .. } => "run_data_changed",
+            Self::RunFinished { .. } => "run_finished",
+            Self::VerificationRequired { .. } => "verification_required",
+            Self::VerificationResolved { .. } => "verification_resolved",
+        }
+    }
 }

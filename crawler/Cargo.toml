@@ -25,4 +25,9 @@ url = "=2.5.9"
 uuid = { version = "=1.29.3", features = ["v7", "serde"] }
 
 [dev-dependencies]
-tokio = { version = "=1.54.2", features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+brotli = "=9.1.6"
+flate2 = "=1.1.11"
+futures-util = "=0.3.34"
+tokio = { version = "=1.54.2", features = ["macros", "net", "io-util", "rt", "rt-multi-thread", "time", "test-util"] }
+zstd = "=0.14.5"
