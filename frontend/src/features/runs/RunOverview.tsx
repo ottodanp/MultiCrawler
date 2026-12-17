@@ -17,12 +17,18 @@ import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type {
   OpenRunFolderSubpath,
   RunConfigSnapshot,
+  RunSummary,
 } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
-import { describeError, useAppStore } from "@/lib/store/app-store";
+import {
+  describeError,
+  nextRunSnapshotRequestId,
+  useAppStore,
+} from "@/lib/store/app-store";
 import { combineLogEntries } from "@/lib/store/event-reducer";
 import { OverviewWarnings } from "./OverviewWarnings";
 import { pauseReasonLabel, RUN_STATE_META, scopeLabel } from "./run-state";
+import { VerificationBanner } from "./VerificationBanner";
 
 function defaultNavigate(route: Route) {
   if (typeof window !== "undefined") {
@@ -188,29 +194,62 @@ export function RunOverview({
 
   useEffect(() => {
     let cancelled = false;
-    // Embedded RunOverview lives inside RunDetail, which owns event
-    // resubscription for run routes. Resubscribing here too would replace the
-    // store's event channel twice on mount.
-    if (!embedded) {
-      void resubscribeEvents();
-    }
+    let activeSnapshotRequestId: number | null = null;
 
     async function load() {
-      const [runResult, configResult, logResult] = await Promise.allSettled([
+      // Embedded RunOverview lives inside RunDetail, which owns event
+      // resubscription for run routes. Resubscribing here too would replace the
+      // store's event channel twice on mount.
+      if (!embedded) {
+        await resubscribeEvents();
+        if (cancelled) {
+          return;
+        }
+      }
+      let runPromise: Promise<RunSummary | null>;
+      if (embedded) {
         // RunDetail owns the run snapshot fetch when embedded; re-fetching it
         // here would duplicate get_run on every overview mount.
-        embedded ? Promise.resolve(null) : api.getRun(runId),
+        runPromise = Promise.resolve(null);
+      } else {
+        const requestId = nextRunSnapshotRequestId();
+        activeSnapshotRequestId = requestId;
+        dispatch({ type: "run_snapshot_query_started", requestId, runId });
+        runPromise = api.getRun(runId);
+      }
+      const [runResult, configResult, logResult] = await Promise.allSettled([
+        runPromise,
         api.getRunConfig(runId),
         api.listRunLogs(runId),
       ]);
       if (cancelled) {
+        if (activeSnapshotRequestId !== null) {
+          dispatch({
+            type: "run_snapshot_query_failed",
+            requestId: activeSnapshotRequestId,
+          });
+          activeSnapshotRequestId = null;
+        }
         return;
       }
       if (runResult.status === "fulfilled") {
         if (runResult.value !== null) {
-          dispatch({ type: "run_snapshot_loaded", run: runResult.value });
+          const requestId = activeSnapshotRequestId;
+          activeSnapshotRequestId = null;
+          dispatch({
+            type: "run_snapshot_loaded",
+            run: runResult.value,
+            ...(requestId !== null ? { requestId } : {}),
+          });
         }
       } else {
+        if (activeSnapshotRequestId !== null) {
+          dispatch({
+            type: "run_snapshot_query_failed",
+            requestId: activeSnapshotRequestId,
+          });
+          activeSnapshotRequestId = null;
+        }
         setLoadError(describeError(runResult.reason));
       }
       if (configResult.status === "fulfilled") {
@@ -238,6 +277,13 @@ export function RunOverview({
     void load();
     return () => {
       cancelled = true;
+      if (activeSnapshotRequestId !== null) {
+        dispatch({
+          type: "run_snapshot_query_failed",
+          requestId: activeSnapshotRequestId,
+        });
+        activeSnapshotRequestId = null;
+      }
     };
   }, [api, dispatch, embedded, resubscribeEvents, runId, reloadToken]);
 
@@ -357,6 +403,9 @@ export function RunOverview({
               {run.site_name}
             </Heading>
             <Tag dot label={stateMeta.label} tone={stateMeta.tone} />
+            {run.pending_verification ? (
+              <Tag size="s" label="Verification pending" tone="warning" />
+            ) : null}
             <Tag size="s" label={run.registrable_domain} tone="brand" />
           </Row>
           <Text textVariant="body-default-s" onBackground="neutral-weak">
@@ -387,6 +436,10 @@ export function RunOverview({
           title="Run error"
           description={run.error_summary}
         />
+      ) : null}
+
+      {!embedded ? (
+        <VerificationBanner runId={runId} config={config} />
       ) : null}
 
       <OverviewWarnings run={run} config={config} />

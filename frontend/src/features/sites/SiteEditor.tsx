@@ -8,6 +8,7 @@ import { CrawlSettingsSection } from "./CrawlSettingsSection";
 import { OutputSettingsSection } from "./OutputSettingsSection";
 import { PatternSetSelector } from "./PatternSetSelector";
 import { RenderingSettingsSection } from "./RenderingSettingsSection";
+import { SessionSettingsSection } from "@/features/sessions/SessionSettingsSection";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { JsMode, SiteSummary, StartRunResult } from "@/lib/ipc/types";
 import {
@@ -134,6 +135,10 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
     checked: boolean,
   ) {
     updateValue(field, checked);
+  }
+
+  function updateBrowserFallback(checked: boolean) {
+    updateValue("browser_fallback_enabled", checked);
   }
 
   function updatePatternSetIds(ids: string[]) {
@@ -282,6 +287,14 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
         errors={errors}
         disabled={saving}
         onToggle={updateOutputToggle}
+      />
+
+      <SessionSettingsSection
+        values={values}
+        errors={errors}
+        savedSite={baseSite}
+        disabled={saving}
+        onBrowserFallbackChange={updateBrowserFallback}
       />
 
       <PatternSetSelector
