@@ -9,6 +9,7 @@ import {
   Text,
 } from "@once-ui-system/core";
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -78,6 +79,7 @@ export function LinksTab({ runId }: LinksTabProps) {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const requestIdRef = useRef(0);
 
@@ -95,6 +97,7 @@ export function LinksTab({ runId }: LinksTabProps) {
       setRows([]);
       setNextCursor(null);
       setError(null);
+      setRefreshError(null);
       setLoading(true);
       setLoadingMore(false);
       setDebouncedSearch(next);
@@ -136,6 +139,39 @@ export function LinksTab({ runId }: LinksTabProps) {
     };
   }, [api, classification, debouncedSearch, reloadToken, runId]);
 
+  const refreshLinksInBackground = useCallback(() => {
+    // Live updates keep the current table rendered (no clear/loading
+    // collapse) and silently replace the first page when the fetch resolves.
+    const requestId = ++requestIdRef.current;
+    setRefreshError(null);
+    void (async () => {
+      try {
+        const query: LinkQuery = { classification };
+        if (debouncedSearch) {
+          query.search = debouncedSearch;
+        }
+        const page = await api.listRunLinks(runId, query);
+        if (requestId !== requestIdRef.current) {
+          return;
+        }
+        setRows(page.items);
+        setNextCursor(page.next_cursor);
+        setError(null);
+        setRefreshError(null);
+        setLoading(false);
+        setLoadingMore(false);
+      } catch (caught: unknown) {
+        if (requestId !== requestIdRef.current) {
+          return;
+        }
+        // Keep existing rows visible; surface a non-blocking refresh error.
+        setLoading(false);
+        setLoadingMore(false);
+        setRefreshError(describeError(caught));
+      }
+    })();
+  }, [api, classification, debouncedSearch, runId]);
+
   useEffect(() => {
     if (linksSeq <= lastHandledSeqRef.current) {
       return;
@@ -143,40 +179,10 @@ export function LinksTab({ runId }: LinksTabProps) {
     const targetSeq = linksSeq;
     const timer = setTimeout(() => {
       lastHandledSeqRef.current = targetSeq;
-      setRows([]);
-      setNextCursor(null);
-      setError(null);
-      setLoading(true);
-      setLoadingMore(false);
-      const requestId = ++requestIdRef.current;
-      void (async () => {
-        try {
-          const query: LinkQuery = { classification };
-          if (debouncedSearch) {
-            query.search = debouncedSearch;
-          }
-          const page = await api.listRunLinks(runId, query);
-          if (requestId !== requestIdRef.current) {
-            return;
-          }
-          setRows(page.items);
-          setNextCursor(page.next_cursor);
-          setError(null);
-        } catch (caught: unknown) {
-          if (requestId !== requestIdRef.current) {
-            return;
-          }
-          setError(describeError(caught));
-        } finally {
-          if (requestId === requestIdRef.current) {
-            setLoading(false);
-            setLoadingMore(false);
-          }
-        }
-      })();
+      refreshLinksInBackground();
     }, REFETCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [api, classification, debouncedSearch, linksSeq, runId]);
+  }, [linksSeq, refreshLinksInBackground]);
 
   async function loadMore() {
     if (!nextCursor || loading || loadingMore) {
@@ -214,6 +220,7 @@ export function LinksTab({ runId }: LinksTabProps) {
     setRows([]);
     setNextCursor(null);
     setError(null);
+    setRefreshError(null);
     setLoading(true);
     setReloadToken((current) => current + 1);
   }
@@ -225,6 +232,7 @@ export function LinksTab({ runId }: LinksTabProps) {
     setRows([]);
     setNextCursor(null);
     setError(null);
+    setRefreshError(null);
     setLoading(true);
     setLoadingMore(false);
     setClassification(next);
@@ -272,6 +280,23 @@ export function LinksTab({ runId }: LinksTabProps) {
           />
           <Row>
             <Button variant="secondary" label="Retry" onClick={retry} />
+          </Row>
+        </Column>
+      ) : null}
+
+      {refreshError ? (
+        <Column gap="8" fillWidth>
+          <Feedback
+            tone="danger"
+            title="Could not refresh links"
+            description={refreshError}
+          />
+          <Row>
+            <Button
+              variant="secondary"
+              label="Retry refresh"
+              onClick={refreshLinksInBackground}
+            />
           </Row>
         </Column>
       ) : null}
