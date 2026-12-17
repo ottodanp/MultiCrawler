@@ -835,6 +835,7 @@ pub(crate) fn page_challenge_signal(text: &str) -> Option<(VerificationReason, &
 const STRONG_VISIBLE_CHALLENGE_MARKERS: &[&str] = &[
     "just a moment",
     "checking your browser",
+    "checking if the site connection is secure",
     "cf-chl",
     "challenge-platform",
     "verify you are human",
@@ -939,6 +940,47 @@ mod tests {
             Some("just a moment")
         );
         assert_eq!(challenge_body_evidence(b"<html>normal</html>"), None);
+    }
+
+    fn rendered_outcome(dom: &str, status: Option<u16>) -> crate::browser::RenderOutcome {
+        crate::browser::RenderOutcome {
+            dom: dom.to_owned(),
+            final_url: Url::parse("https://challenge.example.test/").expect("url"),
+            top_level_blocked: false,
+            http_status: status,
+            mitigation_header: None,
+        }
+    }
+
+    #[test]
+    fn rendered_200_cloudflare_markers_are_detected_without_script_or_form_false_positives() {
+        for dom in [
+            "<html><head><title>Just a moment...</title></head><body></body></html>",
+            "<html><head><title>Attention Required! | Cloudflare</title></head><body></body></html>",
+            "<html><body><p>Verify you are human</p></body></html>",
+            "<html><body><p>Checking if the site connection is secure</p></body></html>",
+            "<html><body><p>__cf_chl_tk</p></body></html>",
+            "<html><body><span>cf-chl</span></body></html>",
+        ] {
+            let outcome = rendered_outcome(dom, Some(200));
+            let detected = detect_rendered_challenge(&outcome)
+                .unwrap_or_else(|| panic!("expected rendered challenge for {dom}"));
+            assert_eq!(detected.0, VerificationReason::Challenge, "{dom}");
+            assert!(detected.1.contains("marker"), "{dom}: {}", detected.1);
+        }
+
+        for dom in [
+            "<html><head><title>Welcome</title></head><body><p>Loaded normal content</p></body></html>",
+            "<html><head><title>Sign in</title></head><body><form><input type=\"password\" name=\"password\"><button>Sign in to continue</button></form></body></html>",
+            "<html><body><p>Normal page with inline login modal</p><div class=\"login-modal\"><form><input type=\"password\"></form></div><script>window.__cf_chl_tk = 'token'; grecaptcha.execute(); captchaChallenge();</script></body></html>",
+        ] {
+            let outcome = rendered_outcome(dom, Some(200));
+            assert_eq!(
+                detect_rendered_challenge(&outcome),
+                None,
+                "normal 200 page must not be treated as challenge: {dom}"
+            );
+        }
     }
 
     #[test]
