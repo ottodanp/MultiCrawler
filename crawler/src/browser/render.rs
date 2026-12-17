@@ -1,0 +1,289 @@
+//! Run-scoped browser request interception policy shared by real and fake
+//! gateways: scope, exclusion, URL patterns, robots, and per-origin pacing.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use url::Url;
+
+use crate::api::{LinkKind, LinkRow};
+use crate::events::LogLevel;
+use crate::frontier::FrontierPolicy;
+use crate::gate::RequestGate;
+use crate::robots::{RobotsLoader, origin_key};
+use crate::run::{EventEmitter, OriginPacer, RunControl, emit_log};
+use crate::store::Store;
+use crate::url_scope::{ScopeInfo, is_in_scope, scope_host_key};
+
+use super::{BlockReason, BoxFuture, BrowserRequest, BrowserRequestPolicy, InterceptDecision};
+
+struct PolicyState {
+    current_doc_url: Option<Url>,
+    redirect_links: Vec<LinkRow>,
+    blocked_count: u64,
+}
+
+pub(crate) struct RunRenderPolicy<'a> {
+    store: &'a Store,
+    emitter: &'a EventEmitter,
+    control: &'a RunControl,
+    gate: &'a RequestGate,
+    pacer: &'a OriginPacer,
+    robots: Option<&'a RobotsLoader>,
+    scope_info: &'a ScopeInfo,
+    filters: &'a FrontierPolicy,
+    request_delay_ms: u64,
+    claim_depth: u32,
+    state: Mutex<PolicyState>,
+    pacing_wait_ms: AtomicU64,
+}
+
+impl<'a> RunRenderPolicy<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        store: &'a Store,
+        emitter: &'a EventEmitter,
+        control: &'a RunControl,
+        gate: &'a RequestGate,
+        pacer: &'a OriginPacer,
+        robots: Option<&'a RobotsLoader>,
+        scope_info: &'a ScopeInfo,
+        filters: &'a FrontierPolicy,
+        request_delay_ms: u64,
+        claim_depth: u32,
+    ) -> Self {
+        Self {
+            store,
+            emitter,
+            control,
+            gate,
+            pacer,
+            robots,
+            scope_info,
+            filters,
+            request_delay_ms,
+            claim_depth,
+            state: Mutex::new(PolicyState {
+                current_doc_url: None,
+                redirect_links: Vec::new(),
+                blocked_count: 0,
+            }),
+            pacing_wait_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn take_redirect_links(&self) -> Vec<LinkRow> {
+        self.state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.redirect_links))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn blocked_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.blocked_count)
+            .unwrap_or(0)
+    }
+
+    async fn decide_inner(&self, request: BrowserRequest) -> InterceptDecision {
+        if self.control.is_cancelled() {
+            return InterceptDecision::Block {
+                reason: BlockReason::RunStopped,
+            };
+        }
+        let url = request.url;
+        if !matches!(url.scheme(), "http" | "https") {
+            return if matches!(url.scheme(), "data" | "blob" | "about") {
+                InterceptDecision::Allow
+            } else {
+                InterceptDecision::Block {
+                    reason: BlockReason::UnsupportedScheme,
+                }
+            };
+        }
+        let host = url.host_str().map(scope_host_key).unwrap_or_default();
+        if self.control.is_host_excluded(&host)
+            || self.store.is_host_excluded(&host).unwrap_or(false)
+        {
+            if request.is_navigation && request.is_redirect {
+                self.record_redirect(&url, &host);
+            }
+            return self.block_and_log(&url, BlockReason::ExcludedHost).await;
+        }
+        if !is_in_scope(self.scope_info, &url) {
+            if request.is_navigation && request.is_redirect {
+                self.record_redirect(&url, &host);
+            }
+            return self.block_and_log(&url, BlockReason::OutOfScope).await;
+        }
+        let pattern_url = crate::url_scope::canonicalize_url(url.as_str())
+            .map(|canonical| canonical.to_string())
+            .unwrap_or_else(|_| url.to_string());
+        if !self.filters.url_pattern_allows(&pattern_url) {
+            return self.block_and_log(&url, BlockReason::UrlPattern).await;
+        }
+        let mut delay = Duration::from_millis(self.request_delay_ms);
+        if let Some(robots) = self.robots {
+            let started = Instant::now();
+            let rules = match robots
+                .rules_for_paced(
+                    &url,
+                    self.store,
+                    self.gate,
+                    self.pacer,
+                    self.request_delay_ms,
+                )
+                .await
+            {
+                Ok(rules) => rules,
+                Err(_) => {
+                    self.record_pacing_wait(started.elapsed());
+                    return self
+                        .block_and_log(&url, BlockReason::RobotsDisallowed)
+                        .await;
+                }
+            };
+            self.record_pacing_wait(started.elapsed());
+            if self.control.is_cancelled() {
+                return InterceptDecision::Block {
+                    reason: BlockReason::RunStopped,
+                };
+            }
+            if !rules.is_allowed(&url) {
+                return self
+                    .block_and_log(&url, BlockReason::RobotsDisallowed)
+                    .await;
+            }
+            if let Some(crawl_delay) = rules.crawl_delay() {
+                delay = delay.max(crawl_delay);
+            }
+        }
+        if self.control.is_cancelled() {
+            return InterceptDecision::Block {
+                reason: BlockReason::RunStopped,
+            };
+        }
+        if request.is_navigation
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.current_doc_url = Some(url.clone());
+        }
+        let origin = origin_key(&url);
+        let remaining = self.pacer.remaining(&origin, delay);
+        if !remaining.is_zero() {
+            let wait_started = Instant::now();
+            let ready = self.wait_with_control(remaining, &host).await;
+            self.record_pacing_wait(wait_started.elapsed());
+            if !ready {
+                return InterceptDecision::Block {
+                    reason: BlockReason::RunStopped,
+                };
+            }
+        }
+        if self.control.is_cancelled() {
+            return InterceptDecision::Block {
+                reason: BlockReason::RunStopped,
+            };
+        }
+        if self.control.is_host_excluded(&host)
+            || self.store.is_host_excluded(&host).unwrap_or(false)
+        {
+            if request.is_navigation && request.is_redirect {
+                self.record_redirect(&url, &host);
+            }
+            return self.block_and_log(&url, BlockReason::ExcludedHost).await;
+        }
+        self.pacer.mark(&origin);
+        InterceptDecision::Allow
+    }
+
+    fn record_pacing_wait(&self, elapsed: Duration) {
+        let millis = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        self.pacing_wait_ms.fetch_add(millis, Ordering::Relaxed);
+    }
+
+    async fn wait_with_control(&self, duration: Duration, host: &str) -> bool {
+        let mut receiver = self.control.subscribe();
+        let sleep = tokio::time::sleep(duration);
+        tokio::pin!(sleep);
+        loop {
+            if self.stop_requested(host) {
+                return false;
+            }
+            tokio::select! {
+                () = &mut sleep => {
+                    return !self.stop_requested(host);
+                }
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return !self.stop_requested(host);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stop_requested(&self, host: &str) -> bool {
+        self.control.is_cancelled()
+            || self.control.is_host_excluded(host)
+            || self.store.is_host_excluded(host).unwrap_or(false)
+    }
+
+    async fn block_and_log(&self, url: &Url, reason: BlockReason) -> InterceptDecision {
+        if let Ok(mut state) = self.state.lock() {
+            state.blocked_count += 1;
+        }
+        let _ = emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Warn,
+            format!("Blocked browser request {url}: {}", reason.as_str()),
+        )
+        .await;
+        InterceptDecision::Block { reason }
+    }
+
+    fn record_redirect(&self, target: &Url, target_host: &str) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(source) = state.current_doc_url.clone() else {
+            return;
+        };
+        let target_url = target.to_string();
+        let source_url = source.to_string();
+        if source_url == target_url {
+            return;
+        }
+        if state
+            .redirect_links
+            .iter()
+            .any(|row| row.source_url == source_url && row.target_url == target_url)
+        {
+            return;
+        }
+        let source_host = source.host_str().map(scope_host_key).unwrap_or_default();
+        state.redirect_links.push(LinkRow {
+            source_url,
+            target_url,
+            anchor_text: String::new(),
+            kind: LinkKind::Redirect,
+            source_host,
+            target_host: target_host.to_owned(),
+            source_depth: self.claim_depth,
+            exclusion_reason: None,
+        });
+    }
+}
+
+impl BrowserRequestPolicy for RunRenderPolicy<'_> {
+    fn decide<'a>(&'a self, request: BrowserRequest) -> BoxFuture<'a, InterceptDecision> {
+        Box::pin(self.decide_inner(request))
+    }
+
+    fn settle_extension_ms(&self) -> u64 {
+        self.pacing_wait_ms.load(Ordering::Relaxed)
+    }
+}

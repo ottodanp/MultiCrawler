@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod browser;
 mod clock;
 pub mod config;
 mod cookies;

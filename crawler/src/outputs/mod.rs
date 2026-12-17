@@ -189,6 +189,7 @@ impl Store {
             error_summary: export_data.run.error_summary,
             export_generation: generation,
             config_snapshot: export_data.run.config,
+            browser_version: export_data.run.browser_version,
             counts,
             outputs,
             files,

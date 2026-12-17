@@ -1565,6 +1565,22 @@ pub fn set_run_state(
     Ok(())
 }
 
+/// Record the detected browser version label in the singleton run row.
+pub fn set_browser_version(conn: &Connection, version: Option<&str>) -> Result<(), CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE run SET browser_version = ?1 WHERE id = 1",
+            params![version],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        return Err(CrawlError::NotFound {
+            message: "run row is missing from run.db".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Update the manifest export generation counter.
 pub fn set_export_generation(conn: &Connection, generation: u64) -> Result<(), CrawlError> {
     conn.execute(

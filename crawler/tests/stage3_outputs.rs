@@ -549,6 +549,63 @@ async fn mirror_run_mirrors_pages_and_in_scope_assets_without_rewriting_links() 
 }
 
 #[tokio::test]
+async fn case_collisions_and_foo_variants_get_distinct_mirror_files_via_ledger() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-collision.test";
+    let root = base_url(&fixture, host, "/");
+    let paths = [
+        ("/Foo", "upper foo body"),
+        ("/foo", "lower foo body"),
+        ("/foo.html", "foo html body"),
+        ("/foo/", "foo dir body"),
+    ];
+    let mut html = String::from("<html><body>");
+    for (path, _) in paths {
+        html.push_str(&format!(r#"<a href="{path}">link</a>"#));
+    }
+    html.push_str("</body></html>");
+    fixture.set_page(host, "/", &html);
+    for (path, body) in paths {
+        fixture.set_page(host, path, &format!("<html><body>{body}</body></html>"));
+    }
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    let temp = TempDir::new("stage3-output-collision");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let files = list_relative_files(&run_dir.join("mirror"));
+    assert_eq!(files.len(), 5, "root + four page URLs: {files:?}");
+    let mut bodies = BTreeSet::new();
+    for file in &files {
+        let text = fs::read_to_string(run_dir.join("mirror").join(file)).expect("read mirror");
+        bodies.insert(text);
+    }
+    for expected in [
+        "upper foo body",
+        "lower foo body",
+        "foo html body",
+        "foo dir body",
+    ] {
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.contains(&format!("<body>{expected}</body>"))),
+            "missing distinct body {expected} in {bodies:?}"
+        );
+    }
+    assert!(
+        files.iter().any(|file| file.contains("~c")),
+        "collision suffix expected in {files:?}"
+    );
+    let manifest = read_manifest(&run_dir);
+    assert_eq!(manifest.counts.mirrored_files, 5);
+    let distinct: BTreeSet<&String> = files.iter().collect();
+    assert_eq!(distinct.len(), 5);
+}
+
+#[tokio::test]
 async fn both_toggles_write_both_trees_independently() {
     let fixture = FixtureServer::start().await;
     let host = "out-both.test";

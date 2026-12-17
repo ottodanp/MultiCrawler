@@ -602,6 +602,12 @@ impl Store {
             .await
     }
 
+    /// Record the detected browser version label.
+    pub async fn set_browser_version(&self, version: Option<String>) -> Result<(), CrawlError> {
+        self.write(move |connection| queries::set_browser_version(connection, version.as_deref()))
+            .await
+    }
+
     pub(crate) fn export_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.inner.export_lock
     }

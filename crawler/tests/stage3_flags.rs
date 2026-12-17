@@ -588,6 +588,15 @@ fn scanner_handles_non_text_and_partial_prefix_without_running_engine() {
         Some(multicrawler_crawler::flags::ScanOutcome::Partial)
     );
     assert_eq!(partial.matches.len(), 1);
+
+    let decoded = decode_body(Some("text/plain; charset=utf-8"), &[b'a', 0xFF, b'b']);
+    assert!(decoded.replacement_chars);
+    assert!(decoded.text.contains('\u{FFFD}'));
+    let french = "Les cafés français sont ouverts été comme hiver. ".repeat(6);
+    let (windows_1252, _, _) = encoding_rs::WINDOWS_1252.encode(&french);
+    let detected = decode_body(Some("text/plain"), &windows_1252);
+    assert_eq!(detected.text, french);
+    assert!(detected.encoding.eq_ignore_ascii_case("windows-1252"));
 }
 
 #[tokio::test]

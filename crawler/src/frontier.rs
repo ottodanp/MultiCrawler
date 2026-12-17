@@ -58,6 +58,23 @@ impl FrontierPolicy {
         self.max_pages
     }
 
+    /// Whether URL include/exclude patterns allow this URL.
+    #[must_use]
+    pub fn url_pattern_allows(&self, canonical_url: &str) -> bool {
+        if self
+            .exclude
+            .iter()
+            .any(|regex| regex.is_match(canonical_url))
+        {
+            return false;
+        }
+        self.include.is_empty()
+            || self
+                .include
+                .iter()
+                .any(|regex| regex.is_match(canonical_url))
+    }
+
     /// Apply depth and pattern filters to a discovered page URL.
     #[must_use]
     pub fn precheck_page(&self, canonical_url: &str, depth: u32) -> Precheck {
