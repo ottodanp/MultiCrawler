@@ -586,7 +586,18 @@ async fn begin_complete_attempt_two_and_resumed_flow_with_no_secret_leak() {
     assert_eq!(gateway.close_calls(), 2);
     assert!(!gateway.is_open());
 
-    let events = capture.snapshot();
+    let events = collect_until(
+        &capture,
+        |events| {
+            events.iter().any(|event| {
+                event["type"] == "run_finished"
+                    && event["run_id"] == run_id
+                    && event["state"] == "completed"
+            })
+        },
+        "run_finished event for completed verification run",
+    )
+    .await;
     let event_text = serde_json::to_string(&events).expect("events JSON");
     assert!(!event_text.contains(&cookie_canary));
     assert!(!event_text.contains("HARVEST-CANARY"));
