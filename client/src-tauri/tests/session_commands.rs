@@ -22,7 +22,7 @@ use multicrawler_crawler::{
     CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunReader, RunState,
     VerificationOutcome, VerificationReason,
 };
-use support::{EventCapture, TempDir, TestServer, site_input};
+use support::{EventCapture, TempDir, TestServer, read_file_retrying_transient_locks, site_input};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -413,7 +413,7 @@ fn assert_tree_lacks(path: &Path, needle: &[u8], label: &str) {
     }
     let metadata = fs::symlink_metadata(path).expect("metadata");
     if metadata.is_file() {
-        let bytes = fs::read(path).expect("read file");
+        let bytes = read_file_retrying_transient_locks(path, "read file for canary scan");
         assert!(
             !bytes.windows(needle.len()).any(|window| window == needle),
             "canary leaked into {label}: {}",

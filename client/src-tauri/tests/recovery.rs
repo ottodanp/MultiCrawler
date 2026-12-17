@@ -72,6 +72,21 @@ async fn wait_for_terminal(manager: &RunManager, run_id: &str) -> RunSummary {
     }
 }
 
+async fn wait_for_run_artifacts(run_dir: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(missing) = ["run.json", "run.db", "links/internal.csv", "logs/run.log"]
+            .into_iter()
+            .find(|relative| !run_dir.join(relative).is_file())
+        {
+            assert!(tokio::time::Instant::now() < deadline, "missing {missing}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        } else {
+            return;
+        }
+    }
+}
+
 fn update_app_row(
     db_path: &Path,
     run_id: &str,
@@ -352,9 +367,7 @@ async fn run_directory_without_run_db_reconciles_resumable_with_fresh_store() {
     let finished = wait_for_terminal(&manager, &ids[0]).await;
     assert_eq!(finished.state, RunState::Completed);
     assert_eq!(finished.progress.done, 1);
-    for relative in ["run.json", "run.db", "links/internal.csv", "logs/run.log"] {
-        assert!(dirs[0].join(relative).is_file(), "missing {relative}");
-    }
+    wait_for_run_artifacts(&dirs[0]).await;
     assert!(!server.requests_for_host(host).is_empty());
     // Early resumed events pass the seq fence after the direct running mark.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

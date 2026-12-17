@@ -17,7 +17,7 @@ use multicrawler_client_lib::secrets::{
 use multicrawler_crawler::http::register_test_host_override;
 use multicrawler_crawler::{CrawlRunSpec, JsMode, RequestGate, RunState};
 use rusqlite::{Connection, params};
-use support::{EventCapture, TempDir, TestServer, site_input};
+use support::{EventCapture, TempDir, TestServer, read_file_retrying_transient_locks, site_input};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -124,7 +124,7 @@ fn assert_tree_lacks(path: &Path, needle: &[u8], label: &str) {
     }
     let metadata = fs::symlink_metadata(path).expect("metadata");
     if metadata.is_file() {
-        let bytes = fs::read(path).expect("read file");
+        let bytes = read_file_retrying_transient_locks(path, "read file for canary scan");
         assert!(
             !contains_bytes(&bytes, needle),
             "canary leaked into {label}: {}",
@@ -144,7 +144,8 @@ fn assert_app_db_lacks(db_path: &Path, needle: &[u8]) {
     for entry in fs::read_dir(parent).expect("read app data dir") {
         let path = entry.expect("entry").path();
         if path.is_file() {
-            let bytes = fs::read(&path).expect("read app data file");
+            let bytes =
+                read_file_retrying_transient_locks(&path, "read app data file for canary scan");
             assert!(
                 !contains_bytes(&bytes, needle),
                 "canary leaked into app data file {}",
@@ -152,6 +153,44 @@ fn assert_app_db_lacks(db_path: &Path, needle: &[u8]) {
             );
         }
     }
+}
+
+#[test]
+fn raw_canary_reader_retries_windows_share_lock_and_releases_handles() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Barrier;
+    use std::thread;
+
+    let temp = TempDir::new("retry-lock-read");
+    let path = temp.join("locked.sqlite-wal");
+    fs::write(&path, b"CANARY-RETRY-PAYLOAD").expect("write lock fixture");
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("open exclusive-share lock fixture");
+    let direct_error = fs::read(&path).expect_err("exclusive share lock must block direct reads");
+    assert!(
+        direct_error.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(direct_error.raw_os_error(), Some(32) | Some(33)),
+        "expected transient Windows lock error, got {direct_error:?}"
+    );
+    let barrier = Arc::new(Barrier::new(2));
+    let reader_path = path.clone();
+    let reader_barrier = Arc::clone(&barrier);
+    let reader = thread::spawn(move || {
+        reader_barrier.wait();
+        support::read_file_retrying_transient_locks(&reader_path, "read locked canary fixture")
+    });
+    barrier.wait();
+    thread::sleep(Duration::from_millis(60));
+    drop(locked);
+    let bytes = reader
+        .join()
+        .expect("locked reader must succeed after lock release");
+    assert_eq!(bytes, b"CANARY-RETRY-PAYLOAD");
+    fs::remove_file(&path).expect("helper must not retain file handles");
 }
 
 #[tokio::test]

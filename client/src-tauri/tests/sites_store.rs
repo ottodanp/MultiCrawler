@@ -1,7 +1,6 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use multicrawler_client_lib::db::schema::SCHEMA_VERSION;
@@ -10,7 +9,7 @@ use multicrawler_client_lib::db::{
 };
 use multicrawler_crawler::{CrawlRunSpec, JsMode, RunSnapshot, RunState};
 use rusqlite::Connection;
-use support::{TempDir, site_input};
+use support::{TempDir, read_file_retrying_transient_locks, site_input};
 use uuid::Uuid;
 
 fn now_iso() -> String {
@@ -586,10 +585,14 @@ async fn app_database_schema_and_file_never_store_secret_canary() {
     }
     drop(connection);
 
-    let mut bytes = fs::read(&db_path).expect("read app db bytes");
+    let mut bytes =
+        read_file_retrying_transient_locks(&db_path, "read app db bytes for canary scan");
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
     if wal_path.is_file() {
-        bytes.extend(fs::read(&wal_path).expect("read app db wal"));
+        bytes.extend(read_file_retrying_transient_locks(
+            &wal_path,
+            "read app db wal for canary scan",
+        ));
     }
     assert!(
         !bytes
