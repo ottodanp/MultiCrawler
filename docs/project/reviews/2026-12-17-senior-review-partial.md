@@ -44,3 +44,22 @@
 
 - **Do not rerun the expensive Gemini review.** Gather cheap verification for these leads through targeted tests/reviews on cost-effective models.
 - Update `known-issues.md`/`roadmap.md` as each lead is confirmed or dismissed with evidence.
+
+## Cheap Triage Addendum (2026-12-17, verified against code/tests)
+
+| Lead | Disposition | Evidence |
+|---|---|---|
+| 1. C1 bootstrap unregistered commands | **Confirmed, fixed** | Frontend hotfix `6707a5a`/`4b8a4e1` merged to `main`: optional `listPatternSets`/`listRuns` use `Promise.allSettled` with regression tests; required app info/settings/sites still load. |
+| 2. `verification_resolved(failed)` clears pending verification | **Confirmed, fixed** | `event-reducer.ts` retains `pending_verification` on `failed` and keeps seq advancement; regression test in `event-reducer.test.ts`. |
+| 3. Duplicate `getRun` / hidden tab mounting | **Confirmed duplicate fetch, fixed; hidden mounts dismissed** | Embedded `RunOverview` no longer calls `get_run`; `run-detail.test.tsx` asserts one fetch. Once UI 3.7.0 `TabPanel` renders `null` when unselected (`keepMounted=false`), verified in installed source and test asserts hidden tabs do not query. |
+| 4. Production CSP/hydration uncertainty | **Partially verified; Stage 5 remainder** | Real debug-build launch rendered Dashboard with backend data and no error banner under the production CSP (`docs/test-results/stage-2.md`); clicked navigation and WebView console violation capture were not automated—visual/console hardening remains Stage 5. |
+| 5. Client event-pump vs monitor terminal DB write race | **Confirmed, fixed for Stage 2** | `db/runs.rs` terminal guards on state/progress/finish/failed/sync; `db_event_guards.rs` tests stale writes after terminal are ignored. Persisted seq fencing remains Stage 4 (`KI-18`). |
+| 6. `delete_site` vs `start_run` TOCTOU | **Confirmed, fixed** | `RunManager::delete_site` uses the same `start_lock` as `start_run`; command routed through manager; concurrent/active-delete tests in `subdomain_commands.rs`. |
+| 7. Stale mirror writes overwrite paused state | **Confirmed, fixed for Stage 2** | Paused/interrupted guards reject stale running/queued/awaiting and progress writes; tests in `db_event_guards.rs`. Stage 4 resume needs seq fencing (`KI-18`). |
+| 8. Normal skips classified as errors | **Dismissed** | Terminal logic uses `failed > 0 || blocked_challenges > 0` only; depth/page and robots skip tests assert `Completed`. |
+| 9. `try_send` drops critical events | **Confirmed, fixed** | State/terminal/verification events use bounded reliable `send` (5 s) before `try_send` fallback; saturation test asserts terminal events arrive. |
+| 10. Unbatched per-event DB writes / log duplication | **Confirmed risk, deferred** | Recorded as `KI-16`; correctness unaffected, optimization deferred to Stage 4/5 after measurement. |
+| 11. Streamed/decompressed body memory bounds | **Partially confirmed, bounded** | Decoded chunks are capped at 10 MiB per response before buffering; aggregate memory scales with in-flight requests under the gate (documented in `KI-16`). Robots bodies use a 512 KiB truncating fetch. |
+| 12. Redirect scheme/fragment/credential normalization | **Verified + hardened** | URL canonicalization tests reject credentials/non-HTTP schemes and drop fragments; cross-host in-scope redirects split into target-host claims with shared 10-hop budget and loop detection (schema v3); tests on `main`. |
+| 13. Cookie / `Set-Cookie` redaction | **Verified; test coverage extended** | Secret canary and `Cookie:` redaction tests existed; added `Set-Cookie:` redaction assertion. Harvested-cookie redaction remains Stage 4 U10 work. |
+| 14. CSV formula neutralization with leading whitespace/control | **Confirmed, fixed** | `neutralize_formula_cell` checks first significant char plus control prefixes; unit/integration tests cover spaces, newline, CR, tab, vertical tab while SQLite stays raw. |

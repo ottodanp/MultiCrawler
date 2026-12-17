@@ -8,7 +8,7 @@ This directory records verification evidence for every stage. It is part of the 
 |---|---|
 | [stage-0.md](stage-0.md) | Completed — gate passed |
 | [stage-1.md](stage-1.md) | Completed — automated + engine live smoke passed; full clicked-UI E2E gap recorded |
-| [stage-2.md](stage-2.md) | In progress — frontend Stage 2 merged; crawler/client/gate pending |
+| [stage-2.md](stage-2.md) | Completed — gate passed with recorded gaps (clicked-UI E2E/live UI smoke, Stage 4 follow-ups) |
 | [stage-3.md](stage-3.md) | Not started |
 | [stage-4.md](stage-4.md) | Not started |
 | [stage-5.md](stage-5.md) | Not started |

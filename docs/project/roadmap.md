@@ -18,42 +18,37 @@ This is the persistent source of truth for project status, active work, blockers
 | Stage | Status | Notes |
 |---|---|---|
 | 0 — Foundation | Completed | Crawler crate + API skeleton, Tauri shell, Next.js/Once UI shell, contracts; merged to `main`. Checks pass; debug app launches. |
-| 1 — Single-page run | Completed (automated + engine live smoke) | Run store, HTTP single-page crawl, app DB, RunManager, event channel, site editor, run launcher, overview, logs; merged to `main`. Crawler live smoke against GeeksforGeeks passed. Full automated clicked-UI E2E is still a gap. |
-| 2 — Recursive crawl, subdomain exclusion, links, robots | In progress | `crawler` agent implementing U4–U6; `frontend` agent implementing U3–U4. `client` Stage 2 is blocked until crawler Stage 2 APIs land. Gate pending. |
-| 3 — Flags, raw saving, mirroring, JS rendering | Planned | Follows Stage 2 gate. Needs browser preflight already completed (Chrome 159, Edge 159 present). |
-| 4 — Sessions, concurrency, batches, resume | Planned | Follows Stage 3. Browser-assisted challenge/session tests are the highest-risk area. |
-| 5 — Hardening, installer, release | Planned | NSIS `offlineInstaller`, CSP validation, accessibility and security regressions, final docs. |
+| 1 — Single-page run | Completed (automated + engine live smoke) | Run store, HTTP single-page crawl, app DB, RunManager, event channel, site editor, run launcher, overview, logs; merged to `main`. Full clicked-UI E2E remains a recorded gap (KI-2); Stage 0–1 integration defects fixed in Stage 2 hotfix. |
+| 2 — Recursive crawl, subdomain exclusion, links, robots | Completed (gate passed with recorded gaps) | Crawler `c043195`, frontend `4b8a4e1` (+ earlier `74b0cb1`), client `d4fd6a7` all merged; main suites 97 crawler / 30 client / 104 frontend tests, Tauri debug build + isolated bootstrap launch smoke, bounded GeeksforGeeks robots off/on smoke passed. Gaps recorded in KI-2/3/5/6/8/9/10/14–18. |
+| 3 — Flags, raw saving, mirroring, JS rendering | Planned | Follows Stage 2 gate. Needs crawler U7–U9, client U5, frontend U5–U6; browser preflight already completed (Chrome 159, Edge 159 present). |
+| 4 — Sessions, concurrency, batches, resume | Planned | Follows Stage 3. Browser-assisted challenge/session tests and startup reconciliation/hop-parking/export recovery are the highest-risk work; carry KI-6/9/10/14/15/18. |
+| 5 — Hardening, installer, release | Planned | NSIS `offlineInstaller`, CSP validation/accessibility/security regressions, final docs. Carry KI-16 optimization. |
 
 ## Completed Work
 
 - Architecture and branch plans written, reviewed with independent document reviews, and merged.
 - Stage 0: `crawler/` crate skeleton and frozen `Crawler Crate API (v1)`, `client/` Tauri shell with `get_app_info` and capability manifest, `frontend/` Next.js 16.5.2 + Once UI 3.7.0 static shell with typed API adapter and MockApi.
 - Stage 1: per-run SQLite store, atomic exports, reqwest HTTP single-page pipeline and fixture server; app DB with site CRUD/settings, `RunManager`, event pump, directory allocation and folder commands; site editor/run launcher/live overview/log panel/event reducer.
-- Stage 0–1 checks on `main`: crawler 49 tests, client 22 tests, frontend 49 tests, typecheck, lint, static build, `check:export`, Tauri debug build and 5-second launch smoke.
-- Live engine smoke (Stage 1, orchestrator-run): `https://www.geeksforgeeks.org/` returned HTTP 200 (122,598 bytes), run completed with 1 done, 0 failed; manifest and outputs validated.
-- Stage 2 preparation: installed Chrome `159.0.8154.59` and Edge `159.0.4402.55`; GeeksforGeeks homepage captured with 90 HTTPS anchors (82 `www.geeksforgeeks.org`, 1 `practice.geeksforgeeks.org`, 7 external).
+- Stage 0–1 checks and later fixes: crawler suite grew to 97 tests; client 30 tests; frontend 104 tests across 15 files; typecheck/lint/build/check:export; Tauri debug build/launch.
+- Stage 2 recovery and delivery:
+  - Recovered crawler Stage 2 worktree (`f52d8c6`) and fixed review findings (`5c1866b`, `c043195`): cross-host redirect splits with persisted hop budget/loop limit (schema v3), robots cancellation/pacing/408/oversized-prefix/scope, asset→page upgrade, cleanup retry/order, snapshot/batched link queries, srcset parsing, critical event delivery, formula hardening, Set-Cookie tests.
+  - Frontend Stage 0–1 integration hotfix (`6707a5a`, `2050593`, `4b8a4e1`): C1 bootstrap tolerance, numeric AppInfo versions, buffered seq replay, awaitable resubscription with failure visibility/no-gap handoff, log retention/paging, MockApi scope enum/friendly labels/first-8 run-dir suffix, plain-string errors, pending verification retention, duplicate `get_run` removal.
+  - Client Stage 2 (`9fb0e67`, `d4fd6a7`): U4 commands/registration/permissions via real crawler APIs + RunReader fallback, typed missing-run/inactive errors, cancel persistence, delete/start serialization, app-DB terminal/paused event guards, stderr visibility for mirror/sync failures, tests.
+  - Independent cheap-model reviews accepted all three branches after fix rounds; senior-review partial leads triaged in `docs/project/reviews/2026-12-17-senior-review-partial.md`.
+- Live GeeksforGeeks Stage 2 smoke (engine-level, bounded, temp test removed): robots off and on both `completed`, 20 done/0 failed, 4 subdomains (www/assets/media/practice), external links recorded only, robots-on cached rules and skipped `/connect/home` (`robots_disallowed`), no disallowed/external host fetched. Outputs under `%TEMP%\opencode\gfg-smoke-stage2-off\run` and `...-on\run`.
+- Validated real build smoke: fresh debug exe built on `main`; isolated-env launch rendered Dashboard with backend contract v1 / counts / version and no error banner (window capture; no clicked UI automation).
 
 ## Active Work
 
-**No active subagents.** All OpenCode Go agents stopped on 2026-12-17 due the 5-hour provider usage limit (HTTP 429). See [current-state.md](current-state.md) for the live recovery queue.
-
-- **Stopped — Crawler Stage 2 + Stage 0–1 review fixes:** extensive uncommitted work remains in the crawler worktree; recovery scan confirms fmt/clippy/tests pass (79) with `robotxt 0.7.0` + `scraper 0.29.0`, but review fixes for `wait` completion, fenced attempts, redirect source hop, and non-empty anchor merge are still missing (retry parking may defer to U11). Not committed; must be finished, reviewed, merged; do not reset/discard.
-- **Stopped — Frontend hotfix:** no commits; worktree clean. Critical C1 (real-Tauri bootstrap calling unregistered Stage 3/4 commands), numeric `contract_version`, event/snapshot race, resubscription await/errors, log older-page loss, MockApi scope/run-dir suffix, and plain-string error handling are still open.
-- **Stopped — Senior cross-branch reviewer (`gemini-4-argon#high`):** ended at 429 before a final report; cost `$2.2389`. Partial intermediate leads are saved in [reviews/2026-12-17-senior-review-partial.md](reviews/2026-12-17-senior-review-partial.md). Do not rerun that expensive agent.
-- **Completed earlier:** frontend Stage 2 (`452ff1e` + fixes `74b0cb1`) merged at `e7ea24d`, 13 files / 82 tests passing on `main`; Stage 0–1 integration review findings recorded in KI-1, KI-6..KI-13; contract DTO clarifications at `db7c5bc`.
+**No active subagents.**
 
 ## Blocked Work
 
-- **Crawler Stage 2:** stalled by quota; uncommitted work must be recovered/verified first.
-- **Frontend hotfix:** stalled by quota; critical C1 remains unfixed on `main`.
-- **Client Stage 2 (U4):** blocked on crawler Stage 2 APIs.
-- **Stage 2 gate and stages 3–5:** blocked until recovery completes.
+None for Stage 2. Stage 3 agents may start after syncing worktrees with `main`; Stage 4 carries paused/interrupted cancel/exclude and reconciliation gaps until crawler resume/path controls land.
 
 ## Next Steps
 
-1. Recover/verify crawler worktree partial Stage 2 work (compile/tests/diff review) and finish it with cost-effective/free agents or directly; do not discard.
-2. Re-run/replace the frontend integration hotfix; verify C1 and other Stage 0–1 fixes on `main`.
-3. Merge crawler Stage 2, sync client worktree, delegate client Stage 2 (U4) within quota/cost limits.
-4. Run Stage 2 gate + fresh Tauri bootstrap smoke + bounded GeeksforGeeks recursive smoke (robots off/on).
-5. Verify senior-review partial leads with targeted tests and fix confirmed defects (event-pump/monitor DB race, skip-as-error, `try_send` loss, reducer pending clearing, cookie/CSV redaction, duplicate fetch/tab mounting).
-6. At each boundary, prefer safe parallel work using cost-effective models; keep docs/current-state updated.
+1. Start Stage 3 from `main`: crawler U7–U9 (flags/matches/coverage, raw save + mirror path safety, shell detection + browser rendering), client U5 (pattern-set persistence/validation, matches/files queries, resolved snapshots — remove KI-10 placeholder), frontend U5–U6 (Pattern Sets, Findings + coverage, output toggles, JS mode, Files).
+2. Use DeepSeek V4.1 Flash for implementation/review (free fallback allowed); never rerun the expensive Gemini reviewer; one writer per worktree and independent review before merge.
+3. Stage 3 gate: fixture flags/SPA/assets, real Chrome/Edge opt-in render test, full suites, Tauri debug build/launch, bounded GeeksforGeeks smoke per Handbook §8, docs updates.
+4. Resolve/retire known issues at their planned stages: KI-6/9/14/15/18 in Stage 4/U11–U12; KI-8 with DPAPI U6; KI-16 optimization after measurement; KI-2/3/5/11/17 remain recorded gaps unless scope changes.
