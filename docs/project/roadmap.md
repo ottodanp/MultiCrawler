@@ -1,0 +1,52 @@
+# MultiCrawler Roadmap and Status
+
+This is the persistent source of truth for project status, active work, blockers, and next steps. Update it after every stage gate, review cycle, or scope decision.
+
+## Operating Rules
+
+- All development follows the [AI Software Development Constitution](ai-software-development-constitution.md).
+- `main` is the integration branch. Branch ownership: `crawler/` on `crawler`, `client/` on `client`, `frontend/` on `frontend`.
+- Each stage ships one PR from each branch to `main`. A stage is complete only when all three stage changes are merged, the checks pass on `main`, and the stage gate is verified jointly.
+- Implementer agents work in isolated git worktrees. The orchestrator reviews the actual changes, runs checks, and resolves findings before merging; implementation and independent review stay separate.
+- Automated tests never depend on the public internet. Live-site smoke tests (such as GeeksforGeeks) are run explicitly by the orchestrator against a bounded scope and recorded here.
+- Decisions and unresolved issues are recorded in [decisions.md](decisions.md) and [known-issues.md](known-issues.md).
+
+## Current Stage Summary
+
+| Stage | Status | Notes |
+|---|---|---|
+| 0 — Foundation | Completed | Crawler crate + API skeleton, Tauri shell, Next.js/Once UI shell, contracts; merged to `main`. Checks pass; debug app launches. |
+| 1 — Single-page run | Completed (automated + engine live smoke) | Run store, HTTP single-page crawl, app DB, RunManager, event channel, site editor, run launcher, overview, logs; merged to `main`. Crawler live smoke against GeeksforGeeks passed. Full automated clicked-UI E2E is still a gap. |
+| 2 — Recursive crawl, subdomain exclusion, links, robots | In progress | `crawler` agent implementing U4–U6; `frontend` agent implementing U3–U4. `client` Stage 2 is blocked until crawler Stage 2 APIs land. Gate pending. |
+| 3 — Flags, raw saving, mirroring, JS rendering | Planned | Follows Stage 2 gate. Needs browser preflight already completed (Chrome 159, Edge 159 present). |
+| 4 — Sessions, concurrency, batches, resume | Planned | Follows Stage 3. Browser-assisted challenge/session tests are the highest-risk area. |
+| 5 — Hardening, installer, release | Planned | NSIS `offlineInstaller`, CSP validation, accessibility and security regressions, final docs. |
+
+## Completed Work
+
+- Architecture and branch plans written, reviewed with independent document reviews, and merged.
+- Stage 0: `crawler/` crate skeleton and frozen `Crawler Crate API (v1)`, `client/` Tauri shell with `get_app_info` and capability manifest, `frontend/` Next.js 16.5.2 + Once UI 3.7.0 static shell with typed API adapter and MockApi.
+- Stage 1: per-run SQLite store, atomic exports, reqwest HTTP single-page pipeline and fixture server; app DB with site CRUD/settings, `RunManager`, event pump, directory allocation and folder commands; site editor/run launcher/live overview/log panel/event reducer.
+- Stage 0–1 checks on `main`: crawler 49 tests, client 22 tests, frontend 49 tests, typecheck, lint, static build, `check:export`, Tauri debug build and 5-second launch smoke.
+- Live engine smoke (Stage 1, orchestrator-run): `https://www.geeksforgeeks.org/` returned HTTP 200 (122,598 bytes), run completed with 1 done, 0 failed; manifest and outputs validated.
+- Stage 2 preparation: installed Chrome `159.0.8154.59` and Edge `159.0.4402.55`; GeeksforGeeks homepage captured with 90 HTTPS anchors (82 `www.geeksforgeeks.org`, 1 `practice.geeksforgeeks.org`, 7 external).
+
+## Active Work
+
+- **Crawler Stage 2 agent:** U4–U6 — canonicalization edge rules, RFC 9309 robots parser/cache, recursive frontier and link extraction/CSV exports, subdomain stats and exclusion, tests.
+- **Frontend Stage 2 agent:** U3–U4 — Run Details tabs, Subdomain table and Exclude confirmation flow, cancel-run control, Links explorer, scope/robots settings, tests.
+- **Stage 0–1 integration and code-quality reviewer:** read-only audit of merged Stage 0–1 code and cross-branch contracts; findings to be resolved before Stage 2 acceptance.
+
+## Blocked Work
+
+- **Client Stage 2 (U4):** depends on crawler Stage 2 `CrawlHandle`/`RunReader` subdomain, link, exclusion, and cancel APIs.
+- **Stage 2 integration gate:** pending both active Stage 2 agents and independent review.
+- **Stages 3–5:** depend on earlier stage gates.
+
+## Next Steps
+
+1. Review and integrate crawler Stage 2 and frontend Stage 2 after their agents finish; run independent review before merging.
+2. Launch client Stage 2 once crawler Stage 2 is merged; run the full Stage 2 gate on `main`.
+3. Run a bounded recursive live smoke against GeeksforGeeks (robots off and robots on) and record results.
+4. Resolve Stage 0–1 review findings and the `AppInfo.contract_version` type mismatch.
+5. At each stage boundary, reassess whether independent safe work (review, QA tooling, docs) can be delegated in parallel without file conflicts.
