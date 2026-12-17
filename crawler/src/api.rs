@@ -320,9 +320,7 @@ impl CrawlRun {
         gate: Arc<RequestGate>,
         events: mpsc::Sender<RunEvent>,
     ) -> Result<CrawlHandle, CrawlError> {
-        spec.validate()?;
-        let _ = (run_dir, secrets, gate, events);
-        Err(stub("CrawlRun::resume"))
+        crate::run::resume_run(run_dir, spec, secrets, gate, events).await
     }
 }
 
@@ -353,7 +351,22 @@ impl fmt::Debug for CrawlHandle {
 impl CrawlHandle {
     /// Pause the run and return its updated snapshot.
     pub async fn pause(&self) -> Result<RunSnapshot, CrawlError> {
-        Err(stub("CrawlHandle::pause"))
+        let snapshot = self.inner.store.snapshot()?;
+        if snapshot.state.is_terminal() {
+            return Err(CrawlError::InvalidStateTransition {
+                state: snapshot.state,
+                action: "pause a terminal run".to_owned(),
+            });
+        }
+        if matches!(
+            snapshot.state,
+            crate::RunState::Paused | crate::RunState::Interrupted
+        ) {
+            return Ok(snapshot);
+        }
+        self.inner.control.request_pause();
+        self.await_completion().await?;
+        self.inner.store.snapshot()
     }
 
     /// Cancel the run, finalize partial outputs as cancelled, and return the snapshot.
@@ -365,9 +378,22 @@ impl CrawlHandle {
                 action: "cancel a terminal run".to_owned(),
             });
         }
+        if matches!(
+            snapshot.state,
+            crate::RunState::Paused | crate::RunState::Interrupted
+        ) {
+            return crate::run::cancel_inactive_run(&self.inner).await;
+        }
         self.inner.control.request_cancel();
         self.await_completion().await?;
-        self.inner.store.snapshot()
+        let snapshot = self.inner.store.snapshot()?;
+        if matches!(
+            snapshot.state,
+            crate::RunState::Paused | crate::RunState::Interrupted
+        ) {
+            return crate::run::cancel_inactive_run(&self.inner).await;
+        }
+        Ok(snapshot)
     }
 
     /// Exclude one exact non-root host from the run.
@@ -670,8 +696,4 @@ impl RunReader {
         let connection = open_read_connection(&self.db_path)?;
         queries::list_logs(&connection, cursor, limit)
     }
-}
-
-fn stub(method: &'static str) -> CrawlError {
-    CrawlError::NotImplemented { method }
 }

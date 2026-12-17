@@ -97,6 +97,8 @@ pub struct ClaimedUrl {
     pub lease_expires_at: Timestamp,
     /// Redirect hops already followed before this claim's URL was reached.
     pub redirect_hops: u32,
+    /// Consecutive parked retry outcomes since the last non-retry attempt.
+    pub retry_count: u32,
 }
 
 /// Result fields committed with a successful page fetch.
@@ -676,6 +678,25 @@ fn insert_url_in_transaction(
     Ok(url_key)
 }
 
+fn consecutive_retry_count(conn: &Connection, url_key: &str) -> Result<u32, CrawlError> {
+    let last_non_retry: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(id) FROM attempts WHERE url_key = ?1 AND outcome != 'retry'",
+            params![url_key],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    let retries: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM attempts
+             WHERE url_key = ?1 AND outcome = 'retry' AND id > ?2",
+            params![url_key, last_non_retry.unwrap_or(0)],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(retries.max(0) as u32)
+}
+
 /// Claim the next eligible queued or expired-lease URL under a new lease.
 pub fn claim_next_url(
     conn: &mut Connection,
@@ -749,6 +770,7 @@ pub fn claim_next_url(
         transaction.commit().map_err(storage_error)?;
         return Ok(None);
     }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
     transaction.commit().map_err(storage_error)?;
     Ok(Some(claimed_url_from_fields(
         url_key,
@@ -758,6 +780,7 @@ pub fn claim_next_url(
         depth,
         attempt_count,
         redirect_hops,
+        retry_count,
         &kind,
         css_depth,
         lease_token,
@@ -838,6 +861,7 @@ pub fn claim_next_asset(
         transaction.commit().map_err(storage_error)?;
         return Ok(None);
     }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
     transaction.commit().map_err(storage_error)?;
     Ok(Some(claimed_url_from_fields(
         url_key,
@@ -847,6 +871,7 @@ pub fn claim_next_asset(
         depth,
         attempt_count,
         redirect_hops,
+        retry_count,
         &kind,
         css_depth,
         lease_token,
@@ -863,6 +888,7 @@ fn claimed_url_from_fields(
     depth: i64,
     attempt_count: i64,
     redirect_hops: i64,
+    retry_count: u32,
     kind: &str,
     css_depth: i64,
     lease_token: &str,
@@ -884,7 +910,110 @@ fn claimed_url_from_fields(
         lease_token: lease_token.to_owned(),
         lease_expires_at: lease_expires_at.to_owned(),
         redirect_hops: redirect_hops.max(0) as u32,
+        retry_count,
     }
+}
+
+/// Claim the next page URL with BFS depth ordering and host rotation within a
+/// depth. `after_host` is the previously claimed host (empty to start).
+pub fn claim_next_url_fair(
+    conn: &mut Connection,
+    lease_token: &str,
+    now: &str,
+    lease_expires_at: &str,
+    after_host: &str,
+    after_depth: u32,
+) -> Result<Option<ClaimedUrl>, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let row = transaction
+        .query_row(
+            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops,
+                    kind, css_depth
+             FROM urls
+             WHERE kind = 'page'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1)
+               )
+             ORDER BY depth ASC,
+                      CASE WHEN depth = ?3 AND ?2 != ''
+                           THEN CASE WHEN host > ?2 THEN 0 ELSE 1 END
+                           ELSE 0 END ASC,
+                      CASE WHEN depth = ?3 AND ?2 != '' AND host > ?2
+                           THEN host END ASC,
+                      CASE WHEN depth = ?3 AND ?2 != '' AND host <= ?2
+                           THEN host END ASC,
+                      rowid ASC
+             LIMIT 1",
+            params![now, after_host, i64::from(after_depth)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some((
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        kind,
+        css_depth,
+    )) = row
+    else {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    };
+    let changed = transaction
+        .execute(
+            "UPDATE urls
+             SET state = 'in_flight', lease_token = ?1, lease_expires_at = ?2, updated_at = ?3
+             WHERE url_key = ?4
+               AND kind = 'page'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?3))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?3)
+               )",
+            params![lease_token, lease_expires_at, now, url_key],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(Some(claimed_url_from_fields(
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        retry_count,
+        &kind,
+        css_depth,
+        lease_token,
+        lease_expires_at,
+    )))
 }
 
 /// Commit a completed URL only when the lease token still matches.
@@ -970,12 +1099,149 @@ pub fn release_url_fenced(
         .execute(
             "UPDATE urls
              SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
-                 next_attempt_at = NULL, updated_at = ?1
+                 updated_at = ?1
              WHERE url_key = ?2 AND state = 'in_flight' AND lease_token = ?3",
             params![now, url_key, lease_token],
         )
         .map_err(storage_error)?;
     Ok(changed == 1)
+}
+
+/// Park a claimed URL back to the queue with a durable next-attempt timestamp.
+pub fn park_url_fenced(
+    conn: &Connection,
+    url_key: &str,
+    lease_token: &str,
+    next_attempt_at: &str,
+    now: &str,
+) -> Result<bool, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE urls
+             SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
+                 next_attempt_at = ?1, updated_at = ?2
+             WHERE url_key = ?3 AND state = 'in_flight' AND lease_token = ?4",
+            params![next_attempt_at, now, url_key, lease_token],
+        )
+        .map_err(storage_error)?;
+    Ok(changed == 1)
+}
+
+/// Requeue every orphaned in-flight URL after pause/crash recovery.
+pub fn requeue_in_flight(conn: &Connection, now: &str) -> Result<u64, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE urls
+             SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
+                 updated_at = ?1
+             WHERE state = 'in_flight'",
+            params![now],
+        )
+        .map_err(storage_error)?;
+    Ok(changed as u64)
+}
+
+/// Earliest future parked retry timestamp among queued URLs, if any.
+pub fn next_parked_at(
+    conn: &Connection,
+    include_assets: bool,
+) -> Result<Option<Timestamp>, CrawlError> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT MIN(next_attempt_at) FROM urls
+             WHERE state = 'queued' AND next_attempt_at IS NOT NULL
+               AND (kind = 'page' OR (?1 != 0 AND kind = 'asset'))
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)",
+            params![if include_assets { 1_i64 } else { 0_i64 }],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(value)
+}
+
+/// Pending artifact paths that must be deleted during crash recovery.
+pub fn load_pending_artifact_paths(conn: &Connection) -> Result<Vec<ArtifactPath>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT relative_path, temp_path FROM artifacts
+             WHERE state = 'pending' ORDER BY id ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(ArtifactPath {
+                relative_path: row.get(0)?,
+                temp_path: row.get(1)?,
+            })
+        })
+        .map_err(storage_error)?;
+    let mut paths = Vec::new();
+    for row in rows {
+        paths.push(row.map_err(storage_error)?);
+    }
+    Ok(paths)
+}
+
+/// Mark all pending artifact rows removed during crash recovery.
+pub fn mark_pending_artifacts_removed(conn: &Connection) -> Result<u64, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE artifacts SET state = 'removed' WHERE state = 'pending'",
+            [],
+        )
+        .map_err(storage_error)?;
+    Ok(changed as u64)
+}
+
+/// Load distinct HTTP origins present in the URL frontier.
+pub fn load_distinct_origins(conn: &Connection) -> Result<Vec<String>, CrawlError> {
+    let mut statement = conn
+        .prepare("SELECT DISTINCT canonical_url FROM urls ORDER BY canonical_url ASC")
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut origins = HashSet::new();
+    for row in rows {
+        let url = row.map_err(storage_error)?;
+        if let Ok(parsed) = url::Url::parse(&url) {
+            origins.insert(crate::robots::origin_key(&parsed));
+        }
+    }
+    let mut origins: Vec<String> = origins.into_iter().collect();
+    origins.sort();
+    Ok(origins)
+}
+
+/// Load all persisted per-origin verification states.
+pub fn load_origin_verifications(
+    conn: &Connection,
+) -> Result<Vec<OriginVerificationState>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT origin, host, consecutive_attempts, browser_only, blocked_challenge
+             FROM origin_verification ORDER BY origin ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            let attempts: i64 = row.get(2)?;
+            let browser_only: i64 = row.get(3)?;
+            let blocked: i64 = row.get(4)?;
+            Ok(OriginVerificationState {
+                origin: row.get(0)?,
+                host: row.get(1)?,
+                consecutive_attempts: attempts.clamp(0, i64::from(u8::MAX)) as u8,
+                browser_only: browser_only != 0,
+                blocked_challenge: blocked != 0,
+            })
+        })
+        .map_err(storage_error)?;
+    let mut states = Vec::new();
+    for row in rows {
+        states.push(row.map_err(storage_error)?);
+    }
+    Ok(states)
 }
 
 /// Atomically commit a fenced page completion, its link edges, and discovered URLs.

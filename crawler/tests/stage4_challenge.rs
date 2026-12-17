@@ -912,7 +912,9 @@ async fn browser_only_challenge_blocks_origin_skips_queued_and_other_host_comple
     register_gateway("stage4block.test", &gateway);
     let temp = TempDir::new("stage4-block-origin");
     let run_dir = temp.run_dir("run");
-    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut spec = spec_for(&root_url);
+    spec.per_site_concurrency = 1;
+    let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
     let mut events = Vec::new();
     wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
     handle.begin_verification().await.expect("begin 1");
@@ -1143,7 +1145,9 @@ async fn skip_verification_closes_browser_blocks_origin_and_resumes_other_hosts(
     register_gateway("stage4skip.test", &gateway);
     let temp = TempDir::new("stage4-skip");
     let run_dir = temp.run_dir("run");
-    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut spec = spec_for(&root_url);
+    spec.per_site_concurrency = 1;
+    let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
     let mut events = Vec::new();
     wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
     handle.begin_verification().await.expect("begin");
@@ -2557,7 +2561,9 @@ async fn browser_only_cross_host_redirect_challenge_blocks_final_origin_and_host
     register_gateway("stage4l3.test", &gateway);
     let temp = TempDir::new("stage4-l3-final-origin");
     let run_dir = temp.run_dir("run");
-    let (handle, mut rx) = start_run(&run_dir, spec_for(&root_url), RunSecrets::default()).await;
+    let mut spec = spec_for(&root_url);
+    spec.per_site_concurrency = 1;
+    let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
     let mut events = Vec::new();
     wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
     handle.begin_verification().await.expect("begin 1");

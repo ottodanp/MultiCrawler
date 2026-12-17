@@ -281,6 +281,17 @@ impl RunCookieJar {
         self.profile.read().ok().and_then(|p| p.user_agent.clone())
     }
 
+    /// Restore a secret-free persisted browser user agent after resume when a
+    /// profile re-harvest is unavailable.
+    pub(crate) fn restore_user_agent(&self, user_agent: Option<&str>) {
+        let Some(user_agent) = user_agent.map(str::trim).filter(|value| !value.is_empty()) else {
+            return;
+        };
+        if let Ok(mut profile) = self.profile.write() {
+            profile.user_agent = Some(user_agent.to_owned());
+        }
+    }
+
     pub(crate) fn client_hints(&self) -> Vec<(String, String)> {
         self.profile
             .read()

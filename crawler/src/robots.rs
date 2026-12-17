@@ -264,22 +264,12 @@ impl RobotsLoader {
             attempts += 1;
             let origin = origin_key(url);
             if let Some((pacer, delay)) = pacing {
-                let remaining = pacer.remaining(&origin, delay);
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
+                pacer.acquire_uncontrolled(&origin, delay).await;
             }
             let permit = match gate {
                 Some(gate) => Some(gate.acquire().await),
                 None => None,
             };
-            if let Some((pacer, delay)) = pacing {
-                let remaining = pacer.remaining(&origin, delay);
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
-                pacer.mark(&origin);
-            }
             let outcome = self
                 .session
                 .fetch_once_truncated(url, ROBOTS_BODY_LIMIT)

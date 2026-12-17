@@ -182,7 +182,7 @@ async fn frozen_api_signature_check(
 }
 
 #[tokio::test]
-async fn start_validates_and_requires_run_dir_while_resume_remains_a_stub() {
+async fn start_and_resume_validate_and_require_an_existing_run_dir() {
     let (events_tx, _events_rx) = mpsc::channel(4);
     let gate = RequestGate::new(2);
     let spec = valid_spec();
@@ -221,13 +221,8 @@ async fn start_validates_and_requires_run_dir_while_resume_remains_a_stub() {
         events_tx,
     )
     .await
-    .expect_err("resume arrives in a later stage");
-    assert!(matches!(
-        error,
-        CrawlError::NotImplemented {
-            method: "CrawlRun::resume"
-        }
-    ));
+    .expect_err("resume requires an existing run directory");
+    assert!(matches!(error, CrawlError::NotFound { .. }));
 }
 
 #[test]

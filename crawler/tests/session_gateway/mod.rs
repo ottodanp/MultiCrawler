@@ -44,6 +44,8 @@ pub struct SessionGateway {
     launch_calls: Mutex<Vec<VerificationBrowserRequest>>,
     harvest_verification_calls: AtomicUsize,
     close_verification_calls: AtomicUsize,
+    active_renders: AtomicUsize,
+    max_active_renders: AtomicUsize,
     profile_harvest_calls: AtomicUsize,
     shutdown_calls: AtomicUsize,
     launch_failures: AtomicUsize,
@@ -63,6 +65,8 @@ impl SessionGateway {
             launch_calls: Mutex::new(Vec::new()),
             harvest_verification_calls: AtomicUsize::new(0),
             close_verification_calls: AtomicUsize::new(0),
+            active_renders: AtomicUsize::new(0),
+            max_active_renders: AtomicUsize::new(0),
             profile_harvest_calls: AtomicUsize::new(0),
             shutdown_calls: AtomicUsize::new(0),
             launch_failures: AtomicUsize::new(0),
@@ -144,6 +148,10 @@ impl SessionGateway {
         self.close_verification_calls.load(Ordering::SeqCst)
     }
 
+    pub fn max_active_renders(&self) -> usize {
+        self.max_active_renders.load(Ordering::SeqCst)
+    }
+
     pub fn profile_harvest_calls(&self) -> usize {
         self.profile_harvest_calls.load(Ordering::SeqCst)
     }
@@ -176,7 +184,13 @@ impl BrowserGateway for SessionGateway {
     ) -> BoxFuture<'a, Result<RenderOutcome, BrowserRenderError>> {
         let url = request.url.to_string();
         self.record(format!("render:{url}"));
-        self.inner.render(request)
+        let active = self.active_renders.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active_renders.fetch_max(active, Ordering::SeqCst);
+        Box::pin(async move {
+            let result = self.inner.render(request).await;
+            self.active_renders.fetch_sub(1, Ordering::SeqCst);
+            result
+        })
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {

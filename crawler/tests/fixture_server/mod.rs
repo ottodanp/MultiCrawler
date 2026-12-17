@@ -124,6 +124,8 @@ type SequenceState = (Vec<RouteSpec>, usize);
 
 struct FixtureState {
     requests: Mutex<Vec<RecordedRequest>>,
+    active_requests: AtomicUsize,
+    max_active_requests: AtomicUsize,
     retry_500_count: AtomicUsize,
     retry_429_count: AtomicUsize,
     retry_503_count: AtomicUsize,
@@ -169,6 +171,8 @@ impl FixtureServer {
         let addr = listener.local_addr().expect("fixture local addr");
         let state = Arc::new(FixtureState {
             requests: Mutex::new(Vec::new()),
+            active_requests: AtomicUsize::new(0),
+            max_active_requests: AtomicUsize::new(0),
             retry_500_count: AtomicUsize::new(0),
             retry_429_count: AtomicUsize::new(0),
             retry_503_count: AtomicUsize::new(0),
@@ -231,6 +235,12 @@ impl FixtureServer {
         self.state.retry_500_count.store(0, Ordering::SeqCst);
         self.state.retry_429_count.store(0, Ordering::SeqCst);
         self.state.retry_503_count.store(0, Ordering::SeqCst);
+        self.state.max_active_requests.store(0, Ordering::SeqCst);
+    }
+
+    /// Maximum number of fixture requests active at the same time.
+    pub fn max_active(&self) -> usize {
+        self.state.max_active_requests.load(Ordering::SeqCst)
     }
 
     /// Register a programmable route for a virtual host and path.
@@ -337,7 +347,13 @@ async fn handle_request(State(state): State<Arc<FixtureState>>, request: Request
             at: Instant::now(),
         });
     }
-    route(&state, &host, &path, query.as_deref()).await
+    let active = state.active_requests.fetch_add(1, Ordering::SeqCst) + 1;
+    state
+        .max_active_requests
+        .fetch_max(active, Ordering::SeqCst);
+    let response = route(&state, &host, &path, query.as_deref()).await;
+    state.active_requests.fetch_sub(1, Ordering::SeqCst);
+    response
 }
 
 fn normalize_host(host: &str) -> String {

@@ -762,6 +762,9 @@ async fn robots_and_excluded_hosts_prevent_asset_fetches() {
     let mut spec = spec_for(&root);
     spec.mirror_site = true;
     spec.respect_robots_txt = true;
+    // Serialize requests so the excluded host's queued script is not already
+    // in flight when exclusion runs.
+    spec.per_site_concurrency = 1;
     let temp = TempDir::new("stage3-output-guard");
     let run_dir = temp.run_dir("run");
     let (handle, _events) = start_run(&run_dir, spec).await;

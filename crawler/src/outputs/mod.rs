@@ -34,6 +34,9 @@ impl Store {
         let _guard = self.export_lock().lock().await;
         let run_dir = self.run_dir().to_path_buf();
         crate::run_dir::create_run_layout(&run_dir)?;
+        let hook_context = run_dir.display().to_string();
+        crate::test_hooks::point("export", &hook_context)?;
+        crate::test_hooks::point("before_export", &hook_context)?;
 
         let export_data = self.read(|connection| {
             connection

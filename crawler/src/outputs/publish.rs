@@ -142,6 +142,13 @@ pub(crate) async fn stage_artifact(
 ) -> Result<StageOutcome, CrawlError> {
     let run_dir = store.run_dir();
     let (temp_relative, sha256, size_bytes) = write_temp_bytes(run_dir, final_relative, bytes)?;
+    let hook_context = run_dir.display().to_string();
+    if let Err(error) = crate::test_hooks::point("artifact_write", &hook_context)
+        .and_then(|()| crate::test_hooks::point("artifact_temp_written", &hook_context))
+    {
+        let _ = safe_fs::remove_relative_file(run_dir, &temp_relative);
+        return Err(error);
+    }
     let created_at = crate::clock::now_timestamp();
     let pending = PendingArtifact {
         artifact_id: artifact_id.to_owned(),
@@ -165,6 +172,12 @@ pub(crate) async fn stage_artifact(
     };
     match outcome {
         PendingArtifactOutcome::Inserted => {
+            if let Err(error) = crate::test_hooks::point("artifact_pending_inserted", &hook_context)
+            {
+                let _ = safe_fs::remove_relative_file(run_dir, &temp_relative);
+                let _ = store.mark_artifact_removed(artifact_id).await;
+                return Err(error);
+            }
             if let Some(hook) = test_after_pending_artifact_hook() {
                 hook(final_relative.to_owned(), host.to_owned()).await;
             }
