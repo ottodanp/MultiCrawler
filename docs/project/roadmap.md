@@ -38,7 +38,7 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 5 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler U12 returned `292e055`/`60e3392` (property/redaction/1000-page/multi-subdomain hardening tests, README, removed unused tracing + stale NotImplemented variant; 265 passed + 4 ignored real-browser passed); independent review running (one transient stage2_exclusion timing failure under load to inspect).
+- crawler U12 returned `292e055`/`60e3392` (property/redaction/1000-page/multi-subdomain hardening tests, README, removed unused tracing + stale NotImplemented variant; 265 passed + 4 ignored real-browser passed); review found no critical/high, MEDIUM flaky stage2_exclusion ordering under concurrency + timeout/README lows; fix agent running, then delta review + merge.
 - client U8 returned `645567f` (`save_app_settings`/`pick_output_root`, final CSP/capabilities, removeUnusedCommands, NSIS offlineInstaller, README; 107 tests, debug build+isolated capture passed, release NSIS `MultiCrawler_0.1.0_x64-setup.exe` 307,396,200 bytes built); review found HIGH CSP style-nonce/unsafe-inline interaction blocking inline style attrs; fix agent running, final CSP revalidation/rebuild after frontend merge + installed smoke at gate.
 - frontend U9 returned `0decff6`/`0708794`, review fix `a3a78b2` (304 tests) delta clean; merged to `main` `1298f6a`. Frontend Stage 5 complete.
 
