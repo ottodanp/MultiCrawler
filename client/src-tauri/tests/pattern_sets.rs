@@ -124,10 +124,11 @@ async fn setup_manager(temp: &TempDir) -> RunManager {
     })
     .await
     .expect("set settings");
-    RunManager::new(
+    RunManager::new_with_local_data(
         db,
         RequestGate::new(8),
         Arc::new(SystemFolderOpener) as Arc<dyn FolderOpener>,
+        temp.join("local-app-data"),
     )
 }
 
@@ -257,6 +258,7 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
     assert_eq!(stored_run.state, RunState::Completed);
     assert_eq!(stored_run.progress.done, 3);
     assert_eq!(stored_run.root_url, "https://preserved.example/");
+    assert_eq!(stored_run.last_event_seq, 0);
     let settings = db.get_app_settings().await.expect("settings");
     assert_eq!(settings.global_concurrency, 12);
     assert_eq!(
@@ -273,10 +275,11 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
     assert_eq!(unresolved.field.as_deref(), Some("pattern_set_ids"));
     assert!(unresolved.message.contains(legacy_pattern_set_id));
 
-    let manager = RunManager::new(
+    let manager = RunManager::new_with_local_data(
         db,
         RequestGate::new(8),
         Arc::new(SystemFolderOpener) as Arc<dyn FolderOpener>,
+        temp.join("local-app-data"),
     );
     let start_error = manager
         .start_run(StartRunRequest {
@@ -321,7 +324,7 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let mut statement = connection
         .prepare("PRAGMA table_info(pattern_sets)")
         .expect("prepare table_info");

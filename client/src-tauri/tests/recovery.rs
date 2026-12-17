@@ -11,8 +11,8 @@ use multicrawler_client_lib::manager::run_handle::{RunSummary, StartRunRequest};
 use multicrawler_client_lib::manager::{FolderOpener, RunManager};
 use multicrawler_crawler::http::register_test_host_override;
 use multicrawler_crawler::{
-    CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunState,
-    VerificationReason,
+    CrawlRunSpec, JsMode, PauseReason, PendingVerification, RequestGate, RunProgress, RunSnapshot,
+    RunState, VerificationReason,
 };
 use rusqlite::{Connection, params};
 use support::{TempDir, TestServer, site_input};
@@ -356,6 +356,24 @@ async fn run_directory_without_run_db_reconciles_resumable_with_fresh_store() {
         assert!(dirs[0].join(relative).is_file(), "missing {relative}");
     }
     assert!(!server.requests_for_host(host).is_empty());
+    // Early resumed events pass the seq fence after the direct running mark.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let stored = manager
+            .db()
+            .get_run(&ids[0])
+            .await
+            .expect("stored resumed run")
+            .expect("row");
+        if stored.last_event_seq > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "resumed crawler events must update last_event_seq"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let resumed_paused = manager
         .resume_run(&ids[1])
@@ -516,4 +534,343 @@ async fn cancel_interrupted_run_without_active_handle_finalizes_cancelled() {
             .code,
         "invalid_state_transition"
     );
+}
+
+#[tokio::test]
+async fn paused_rows_survive_missing_and_corrupt_stores_while_queued_rows_interrupt() {
+    let temp = TempDir::new("recovery-paused-matrix");
+    let (db, db_path, local_data_root) = setup_db(&temp).await;
+    let site = db
+        .save_site(site_input("Matrix Site", "https://matrix.example.test/"))
+        .await
+        .expect("save site");
+    let config = CrawlRunSpec {
+        root_url: "https://matrix.example.test/".to_owned(),
+        js_mode: JsMode::Never,
+        ..CrawlRunSpec::default()
+    }
+    .snapshot()
+    .expect("config");
+
+    let insert = async |run_id: &str, dir: &Path| {
+        db.insert_run_with_batch(NewRunRecord {
+            run_id: run_id.to_owned(),
+            batch_id: Uuid::now_v7().to_string(),
+            site_id: site.site_id.clone(),
+            site_name: site.name.clone(),
+            root_url: config.root_url.clone(),
+            registrable_domain: config.registrable_domain.clone(),
+            output_dir: dir.to_string_lossy().into_owned(),
+            config: config.clone(),
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            batch_global_concurrency: 8,
+            update_global_concurrency: None,
+        })
+        .await
+        .expect("insert matrix run");
+    };
+
+    let pending_missing = PendingVerification {
+        host: "matrix.example.test".to_owned(),
+        origin: "https://matrix.example.test".to_owned(),
+        attempt: 1,
+        reason: VerificationReason::Challenge,
+    };
+    let paused_missing_id = Uuid::now_v7().to_string();
+    let missing_dir = temp.join("paused-missing-dir");
+    insert(&paused_missing_id, &missing_dir).await;
+    let paused_progress = RunProgress {
+        queued: 1,
+        in_flight: 0,
+        done: 4,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: None,
+        active_hosts: 1,
+    };
+    db.sync_run_snapshot(
+        &paused_missing_id,
+        RunSnapshot {
+            state: RunState::Paused,
+            pause_reason: Some(PauseReason::StorageError),
+            error_summary: Some("original storage error".to_owned()),
+            progress: paused_progress.clone(),
+            pending_verification: Some(pending_missing.clone()),
+        },
+        "2026-12-17T00:00:02.000Z",
+    )
+    .await
+    .expect("seed paused missing snapshot");
+
+    let pending_corrupt = PendingVerification {
+        host: "matrix.example.test".to_owned(),
+        origin: "https://matrix.example.test".to_owned(),
+        attempt: 2,
+        reason: VerificationReason::Login,
+    };
+    let paused_corrupt_id = Uuid::now_v7().to_string();
+    let corrupt_dir = temp.join("paused-corrupt-dir");
+    fs::create_dir_all(&corrupt_dir).expect("corrupt dir");
+    fs::write(corrupt_dir.join("run.db"), b"not sqlite").expect("corrupt run store");
+    insert(&paused_corrupt_id, &corrupt_dir).await;
+    let corrupt_progress = RunProgress {
+        queued: 0,
+        in_flight: 0,
+        done: 5,
+        failed: 1,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: Some(1.25),
+        active_hosts: 1,
+    };
+    db.sync_run_snapshot(
+        &paused_corrupt_id,
+        RunSnapshot {
+            state: RunState::Paused,
+            pause_reason: Some(PauseReason::User),
+            error_summary: None,
+            progress: corrupt_progress.clone(),
+            pending_verification: Some(pending_corrupt.clone()),
+        },
+        "2026-12-17T00:00:02.000Z",
+    )
+    .await
+    .expect("seed paused corrupt snapshot");
+
+    let queued_missing_id = Uuid::now_v7().to_string();
+    insert(&queued_missing_id, &temp.join("queued-missing-dir")).await;
+    let queued_no_store_id = Uuid::now_v7().to_string();
+    let queued_no_store_dir = temp.join("queued-no-store-dir");
+    fs::create_dir_all(&queued_no_store_dir).expect("empty queued dir");
+    insert(&queued_no_store_id, &queued_no_store_dir).await;
+    drop(db);
+
+    let db = AppDb::open(&db_path).expect("reopen app db");
+    let manager = manager_for(db, local_data_root);
+    let paused_missing = manager
+        .get_run(&paused_missing_id)
+        .await
+        .expect("paused missing row");
+    assert_eq!(paused_missing.state, RunState::Paused);
+    assert_eq!(paused_missing.pause_reason, Some(PauseReason::StorageError));
+    assert_eq!(paused_missing.pending_verification, Some(pending_missing));
+    assert_eq!(paused_missing.progress, paused_progress);
+    let diagnostic = paused_missing
+        .error_summary
+        .expect("paused missing diagnostic");
+    assert!(
+        diagnostic.contains("missing or was moved"),
+        "unexpected diagnostic: {diagnostic}"
+    );
+    let resume_error = manager
+        .resume_run(&paused_missing_id)
+        .await
+        .expect_err("missing dir resume still typed error");
+    assert_eq!(resume_error.code, "not_found");
+    assert_eq!(resume_error.field.as_deref(), Some("run_id"));
+
+    let paused_corrupt = manager
+        .get_run(&paused_corrupt_id)
+        .await
+        .expect("paused corrupt row");
+    assert_eq!(paused_corrupt.state, RunState::Paused);
+    assert_eq!(paused_corrupt.pause_reason, Some(PauseReason::User));
+    assert_eq!(paused_corrupt.pending_verification, Some(pending_corrupt));
+    assert_eq!(paused_corrupt.progress, corrupt_progress);
+    let diagnostic = paused_corrupt
+        .error_summary
+        .expect("paused corrupt diagnostic");
+    assert!(
+        diagnostic.contains("Run store could not be read"),
+        "unexpected diagnostic: {diagnostic}"
+    );
+
+    let queued_missing = manager
+        .get_run(&queued_missing_id)
+        .await
+        .expect("queued missing row");
+    assert_eq!(queued_missing.state, RunState::Interrupted);
+    assert_eq!(queued_missing.pause_reason, None);
+    assert!(
+        queued_missing
+            .error_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("missing or was moved"))
+    );
+
+    let queued_no_store = manager
+        .get_run(&queued_no_store_id)
+        .await
+        .expect("queued no store row");
+    assert_eq!(queued_no_store.state, RunState::Interrupted);
+    assert_eq!(queued_no_store.pause_reason, None);
+}
+
+#[tokio::test]
+async fn cancel_unblocks_missing_directory_no_store_and_corrupt_secret_rows() {
+    let temp = TempDir::new("recovery-cancel-direct");
+    let fixture_temp = TempDir::new("recovery-cancel-direct-db");
+    let (db, db_path, local_data_root) = setup_db(&fixture_temp).await;
+    let site = db
+        .save_site(site_input(
+            "Direct Cancel Site",
+            "https://cancel-direct.example.test/",
+        ))
+        .await
+        .expect("save site");
+    let config = CrawlRunSpec {
+        root_url: "https://cancel-direct.example.test/".to_owned(),
+        js_mode: JsMode::Never,
+        ..CrawlRunSpec::default()
+    }
+    .snapshot()
+    .expect("config");
+    let insert = async |run_id: &str, dir: &Path| {
+        db.insert_run_with_batch(NewRunRecord {
+            run_id: run_id.to_owned(),
+            batch_id: Uuid::now_v7().to_string(),
+            site_id: site.site_id.clone(),
+            site_name: site.name.clone(),
+            root_url: config.root_url.clone(),
+            registrable_domain: config.registrable_domain.clone(),
+            output_dir: dir.to_string_lossy().into_owned(),
+            config: config.clone(),
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            batch_global_concurrency: 8,
+            update_global_concurrency: None,
+        })
+        .await
+        .expect("insert direct cancel row");
+    };
+    let pending = PendingVerification {
+        host: "cancel-direct.example.test".to_owned(),
+        origin: "https://cancel-direct.example.test".to_owned(),
+        attempt: 1,
+        reason: VerificationReason::Challenge,
+    };
+    let no_store_id = Uuid::now_v7().to_string();
+    let no_store_dir = temp.join("no-store-dir");
+    fs::create_dir_all(&no_store_dir).expect("no-store dir");
+    insert(&no_store_id, &no_store_dir).await;
+    db.sync_run_snapshot(
+        &no_store_id,
+        RunSnapshot {
+            state: RunState::Paused,
+            pause_reason: Some(PauseReason::User),
+            error_summary: None,
+            progress: RunProgress {
+                done: 2,
+                active_hosts: 1,
+                ..RunProgress::default()
+            },
+            pending_verification: Some(pending.clone()),
+        },
+        "2026-12-17T00:00:02.000Z",
+    )
+    .await
+    .expect("seed no-store paused");
+
+    let missing_dir_id = Uuid::now_v7().to_string();
+    let missing_dir = temp.join("missing-dir");
+    insert(&missing_dir_id, &missing_dir).await;
+    db.sync_run_snapshot(
+        &missing_dir_id,
+        RunSnapshot {
+            state: RunState::Interrupted,
+            pause_reason: None,
+            error_summary: None,
+            progress: RunProgress {
+                done: 1,
+                active_hosts: 1,
+                ..RunProgress::default()
+            },
+            pending_verification: None,
+        },
+        "2026-12-17T00:00:02.000Z",
+    )
+    .await
+    .expect("seed missing interrupted");
+
+    drop(db);
+    let db = AppDb::open(&db_path).expect("reopen app db");
+    let manager = manager_for(db, local_data_root);
+    manager
+        .set_cookie_header(&site.site_id, "sid=CANARY-DIRECT-CANCEL")
+        .await
+        .expect("set cookie header");
+    let blob_path = manager
+        .secrets()
+        .cookies_dir()
+        .join(format!("{}.dpapi", site.site_id));
+    fs::write(&blob_path, b"corrupt secret blob").expect("corrupt secret blob");
+    assert_eq!(
+        manager
+            .get_session_status(&site.site_id)
+            .await
+            .expect_err("corrupt blob status")
+            .code,
+        "missing_secret"
+    );
+
+    let no_store_cancel = manager
+        .cancel_run(&no_store_id)
+        .await
+        .expect("no-store cancel succeeds directly");
+    assert_eq!(no_store_cancel.state, RunState::Cancelled);
+    assert_eq!(no_store_cancel.pending_verification, None);
+    assert_eq!(no_store_cancel.pause_reason, None);
+    assert!(no_store_cancel.finished_at.is_some());
+    assert!(
+        no_store_cancel
+            .error_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("crawler store was created")),
+        "{no_store_cancel:?}"
+    );
+    assert_eq!(
+        no_store_cancel.progress.done, 2,
+        "direct cancel keeps partial app-DB progress"
+    );
+
+    let missing_cancel = manager
+        .cancel_run(&missing_dir_id)
+        .await
+        .expect("missing-dir cancel succeeds directly");
+    assert_eq!(missing_cancel.state, RunState::Cancelled);
+    assert_eq!(missing_cancel.pending_verification, None);
+    assert!(missing_cancel.finished_at.is_some());
+    assert!(
+        missing_cancel
+            .error_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("missing or was moved")),
+        "{missing_cancel:?}"
+    );
+    let stored_history = manager
+        .db()
+        .get_run(&missing_dir_id)
+        .await
+        .expect("history read")
+        .expect("history row kept");
+    assert_eq!(stored_history.state, RunState::Cancelled);
+    assert_eq!(stored_history.output_dir, missing_dir.to_string_lossy());
+    assert_eq!(
+        manager
+            .get_session_status(&site.site_id)
+            .await
+            .expect_err("corrupt blob remains typed")
+            .code,
+        "missing_secret",
+        "cancel must not decrypt or rewrite the stored secret"
+    );
+    assert_eq!(
+        manager
+            .resume_run(&missing_dir_id)
+            .await
+            .expect_err("cancelled cannot resume")
+            .code,
+        "invalid_state_transition"
+    );
+    let _ = db_path;
 }

@@ -6,7 +6,7 @@ use crate::db::settings::{DEFAULT_GLOBAL_CONCURRENCY, default_output_root};
 use crate::error::CmdError;
 
 /// Current app database schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE saved_sites (
@@ -81,6 +81,10 @@ CREATE TABLE pattern_sets (
 ) STRICT;
 "#;
 
+const SCHEMA_V3: &str = r#"
+ALTER TABLE runs ADD COLUMN last_event_seq INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// Configure every writer connection with the contract pragmas.
 pub(crate) fn configure_writer(conn: &Connection, db_path: &Path) -> Result<(), CmdError> {
     let journal_mode: String = conn
@@ -137,6 +141,11 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), CmdEr
     if version < 2 {
         transaction
             .execute_batch(SCHEMA_V2)
+            .map_err(|error| CmdError::storage(Some(db_path), error.to_string()))?;
+    }
+    if version < 3 {
+        transaction
+            .execute_batch(SCHEMA_V3)
             .map_err(|error| CmdError::storage(Some(db_path), error.to_string()))?;
     }
     transaction

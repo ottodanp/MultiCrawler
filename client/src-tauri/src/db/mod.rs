@@ -375,10 +375,16 @@ impl AppDb {
     }
 
     /// Explicitly transition a paused or interrupted run to running on resume.
-    pub async fn mark_run_resumed(&self, run_id: &str, at: &str) -> Result<(), CmdError> {
+    pub async fn mark_run_resumed(&self, run_id: &str, at: &str) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
         let at = at.to_owned();
         self.call(move |connection| runs::mark_run_resumed(connection, &run_id, &at))
+            .await
+    }
+
+    /// Restore a paused/interrupted app-DB row after a failed resume attempt.
+    pub async fn restore_run_after_failed_resume(&self, stored: StoredRun) -> Result<(), CmdError> {
+        self.call(move |connection| runs::restore_run_after_failed_resume(connection, &stored))
             .await
     }
 
@@ -412,15 +418,16 @@ impl AppDb {
             .await
     }
 
-    /// Mirror a run state transition into the app database.
+    /// Mirror a run state transition into the app database using `seq` fencing.
     pub async fn update_run_state_from_event(
         &self,
         run_id: &str,
+        seq: u64,
         state: RunState,
         pause_reason: Option<PauseReason>,
         error_summary: Option<&str>,
         at: &str,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
         let error_summary = error_summary.map(str::to_owned);
         let at = at.to_owned();
@@ -428,6 +435,7 @@ impl AppDb {
             runs::update_run_state_from_event(
                 connection,
                 &run_id,
+                seq,
                 state,
                 pause_reason,
                 error_summary.as_deref(),
@@ -437,29 +445,31 @@ impl AppDb {
         .await
     }
 
-    /// Mirror coalesced run progress into the app database.
+    /// Mirror coalesced run progress into the app database using `seq` fencing.
     pub async fn update_run_progress(
         &self,
         run_id: &str,
+        seq: u64,
         progress: RunProgress,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
-        self.call(move |connection| runs::update_run_progress(connection, &run_id, &progress))
+        self.call(move |connection| runs::update_run_progress(connection, &run_id, seq, &progress))
             .await
     }
 
-    /// Mirror a terminal run-finished event into the app database.
+    /// Mirror a terminal run-finished event into the app database using `seq` fencing.
     pub async fn finish_run_from_event(
         &self,
         run_id: &str,
+        seq: u64,
         state: RunState,
         progress: RunProgress,
         at: &str,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
         let at = at.to_owned();
         self.call(move |connection| {
-            runs::finish_run_from_event(connection, &run_id, state, &progress, &at)
+            runs::finish_run_from_event(connection, &run_id, seq, state, &progress, &at)
         })
         .await
     }

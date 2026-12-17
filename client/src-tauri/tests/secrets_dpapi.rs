@@ -440,6 +440,12 @@ async fn imported_header_reaches_server_in_memory_and_canary_never_leaks() {
         .set_cookie_header(&site.site_id, &canary)
         .await
         .expect("set cookie header");
+    let profile_dir = manager
+        .secrets()
+        .profile_dir_for_domain(&site.registrable_domain);
+    fs::create_dir_all(&profile_dir).expect("profile dir");
+    let profile_placeholder = profile_dir.join("Cookies");
+    fs::write(&profile_placeholder, b"placeholder-profile-content").expect("profile placeholder");
     let (capture, channel) = EventCapture::new();
     manager.subscribe_events(channel);
     let started = manager
@@ -476,6 +482,16 @@ async fn imported_header_reaches_server_in_memory_and_canary_never_leaks() {
         Path::new(&finished.output_dir),
         b"CANARY_START",
         "run output",
+    );
+    assert_tree_lacks(
+        &fixture.local_data_root,
+        b"CANARY_START",
+        "local data root and browser profile",
+    );
+    assert_eq!(
+        fs::read(&profile_placeholder).expect("profile placeholder readable"),
+        b"placeholder-profile-content",
+        "imported Cookie header must never be written to the browser profile"
     );
 
     let status_text = serde_json::to_string(
@@ -795,5 +811,70 @@ async fn profile_cleanup_does_not_follow_junction_outside_local_data() {
             .cookies_dir()
             .join(format!("{}.dpapi", site.site_id))
             .exists()
+    );
+}
+
+#[tokio::test]
+async fn secret_storage_rejects_junctioned_cookies_directory_for_read_write_and_clear() {
+    let temp = TempDir::new("dpapi-secret-junction");
+    let fixture = setup_secret_manager(&temp).await;
+    let manager = &fixture.manager;
+    let site = manager
+        .db()
+        .save_site(site_input(
+            "Secret Junction Site",
+            "https://secretjunction.example.test/",
+        ))
+        .await
+        .expect("save site");
+    manager
+        .set_cookie_header(&site.site_id, "sid=CANARY-JUNCTION-STORAGE")
+        .await
+        .expect("seed valid blob");
+    let cookies_dir = manager.secrets().cookies_dir();
+    let blob_name = format!("{}.dpapi", site.site_id);
+    let valid_blob = fs::read(cookies_dir.join(&blob_name)).expect("read valid blob");
+    fs::remove_dir_all(&cookies_dir).expect("remove cookies dir");
+    let outside = temp.join("outside-cookies");
+    fs::create_dir_all(&outside).expect("outside cookies dir");
+    fs::write(outside.join(&blob_name), &valid_blob).expect("copy blob outside");
+    let secrets_dir = fixture.local_data_root.join("secrets");
+    fs::create_dir_all(&secrets_dir).expect("secrets dir");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&cookies_dir)
+        .arg(&outside)
+        .status()
+        .expect("run mklink");
+    if !status.success() {
+        return;
+    }
+    let status_error = manager
+        .get_session_status(&site.site_id)
+        .await
+        .expect_err("read must reject junctioned cookies dir");
+    assert_eq!(status_error.code, "storage_error", "{status_error:?}");
+    let read_error = manager
+        .secrets()
+        .read_cookie_header(&site.site_id)
+        .expect_err("decrypt must reject junctioned cookies dir");
+    assert_eq!(read_error.code, "storage_error", "{read_error:?}");
+    let clear_error = manager
+        .clear_cookie_header(&site.site_id)
+        .await
+        .expect_err("clear must reject junctioned cookies dir");
+    assert_eq!(clear_error.code, "storage_error", "{clear_error:?}");
+    assert_eq!(
+        fs::read(outside.join(&blob_name)).expect("outside blob still present"),
+        valid_blob
+    );
+    let write_error = manager
+        .set_cookie_header(&site.site_id, "sid=REPLACEMENT")
+        .await
+        .expect_err("write must reject junctioned cookies dir");
+    assert_eq!(write_error.code, "storage_error", "{write_error:?}");
+    assert_eq!(
+        fs::read(outside.join(&blob_name)).expect("outside blob unchanged"),
+        valid_blob
     );
 }

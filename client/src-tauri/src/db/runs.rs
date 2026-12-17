@@ -82,17 +82,19 @@ pub struct StoredRun {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    pub last_event_seq: u64,
 }
 
 const RUN_COLUMNS: &str = "run_id, batch_id, site_id, site_name, root_url, registrable_domain, \
     output_dir, state, pause_reason, error_summary, queued, in_flight, done, failed, skipped, \
     excluded, pages_per_second, active_hosts, pending_verification_json, config_json, created_at, \
-    started_at, finished_at";
+    started_at, finished_at, last_event_seq";
 
 const RUN_COLUMNS_ALIASED: &str = "r.run_id, r.batch_id, r.site_id, r.site_name, r.root_url, \
     r.registrable_domain, r.output_dir, r.state, r.pause_reason, r.error_summary, r.queued, \
     r.in_flight, r.done, r.failed, r.skipped, r.excluded, r.pages_per_second, r.active_hosts, \
-    r.pending_verification_json, r.config_json, r.created_at, r.started_at, r.finished_at";
+    r.pending_verification_json, r.config_json, r.created_at, r.started_at, r.finished_at, \
+    r.last_event_seq";
 
 fn storage_count(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -140,6 +142,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredRun> {
     let created_at: String = row.get(20)?;
     let started_at: Option<String> = row.get(21)?;
     let finished_at: Option<String> = row.get(22)?;
+    let last_event_seq: i64 = row.get(23)?;
 
     let state = RunState::parse(&state_raw)
         .ok_or_else(|| invalid_text_data(7, format!("invalid stored run state: {state_raw}")))?;
@@ -183,6 +186,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredRun> {
         created_at,
         started_at,
         finished_at,
+        last_event_seq: u64::try_from(last_event_seq.max(0)).unwrap_or(0),
     })
 }
 
@@ -429,17 +433,71 @@ pub(crate) fn reconcile_run(
     Ok(())
 }
 
-pub(crate) fn mark_run_resumed(conn: &Connection, run_id: &str, at: &str) -> Result<(), CmdError> {
+pub(crate) fn mark_run_resumed(
+    conn: &Connection,
+    run_id: &str,
+    at: &str,
+) -> Result<bool, CmdError> {
+    let changed = conn
+        .execute(
+            "UPDATE runs SET
+                 state = 'running',
+                 pause_reason = NULL,
+                 error_summary = NULL,
+                 started_at = COALESCE(started_at, ?2),
+                 finished_at = NULL
+             WHERE run_id = ?1
+               AND state IN ('paused', 'interrupted')",
+            params![run_id, at],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
+}
+
+/// Restore a paused/interrupted app-DB row after a failed resume attempt.
+///
+/// `last_event_seq` is intentionally left monotonic; only the direct state
+/// snapshot fields are restored.
+pub(crate) fn restore_run_after_failed_resume(
+    conn: &Connection,
+    stored: &StoredRun,
+) -> Result<(), CmdError> {
+    let pending_json = match &stored.pending_verification {
+        Some(pending) => Some(serde_json::to_string(pending).map_err(|error| {
+            storage_error(format!("failed to serialize pending verification: {error}"))
+        })?),
+        None => None,
+    };
+    let progress = &stored.progress;
     conn.execute(
         "UPDATE runs SET
-             state = 'running',
-             pause_reason = NULL,
-             error_summary = NULL,
-             started_at = COALESCE(started_at, ?2),
-             finished_at = NULL
+             state = ?2,
+             pause_reason = ?3,
+             error_summary = ?4,
+             queued = ?5, in_flight = ?6, done = ?7, failed = ?8, skipped = ?9,
+             excluded = ?10, pages_per_second = ?11, active_hosts = ?12,
+             pending_verification_json = ?13,
+             started_at = ?14,
+             finished_at = ?15
          WHERE run_id = ?1
-           AND state IN ('paused', 'interrupted')",
-        params![run_id, at],
+           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
+        params![
+            stored.run_id,
+            stored.state.as_str(),
+            stored.pause_reason.map(PauseReason::as_str),
+            stored.error_summary.as_deref(),
+            storage_count(progress.queued),
+            storage_count(progress.in_flight),
+            storage_count(progress.done),
+            storage_count(progress.failed),
+            storage_count(progress.skipped),
+            storage_count(progress.excluded),
+            progress.pages_per_second,
+            storage_count(progress.active_hosts),
+            pending_json,
+            stored.started_at.as_deref(),
+            stored.finished_at.as_deref(),
+        ],
     )
     .map_err(storage_error)?;
     Ok(())
@@ -582,99 +640,170 @@ pub(crate) fn has_non_terminal_run_for_site(
     .map_err(storage_error)
 }
 
+fn current_event_fence(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<(RunState, Option<PauseReason>, u64)>, CmdError> {
+    let row: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT state, pause_reason, last_event_seq FROM runs WHERE run_id = ?1",
+            params![run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some((state_raw, pause_raw, last_seq)) = row else {
+        return Ok(None);
+    };
+    let state = RunState::parse(&state_raw).ok_or_else(|| {
+        storage_error(format!(
+            "invalid stored run state for {run_id}: {state_raw}"
+        ))
+    })?;
+    let pause_reason = match pause_raw {
+        Some(raw) => Some(PauseReason::parse(&raw).ok_or_else(|| {
+            storage_error(format!("invalid stored pause reason for {run_id}: {raw}"))
+        })?),
+        None => None,
+    };
+    Ok(Some((
+        state,
+        pause_reason,
+        u64::try_from(last_seq.max(0)).unwrap_or(0),
+    )))
+}
+
 pub(crate) fn update_run_state_from_event(
     conn: &Connection,
     run_id: &str,
+    seq: u64,
     state: RunState,
     pause_reason: Option<PauseReason>,
     error_summary: Option<&str>,
     at: &str,
-) -> Result<(), CmdError> {
-    conn.execute(
-        "UPDATE runs SET
-             state = ?2,
-             pause_reason = ?3,
-             error_summary = ?4,
-             started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?5 ELSE started_at END,
-             finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
-                                THEN COALESCE(finished_at, ?5) ELSE finished_at END
-         WHERE run_id = ?1
-           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
-           AND NOT (state IN ('paused', 'interrupted')
-                    AND ?2 IN ('running', 'queued', 'awaiting_verification'))",
-        params![
-            run_id,
-            state.as_str(),
-            pause_reason.map(PauseReason::as_str),
-            error_summary,
-            at
-        ],
-    )
-    .map_err(storage_error)?;
-    Ok(())
+) -> Result<bool, CmdError> {
+    let Some((current_state, current_pause_reason, last_seq)) = current_event_fence(conn, run_id)?
+    else {
+        return Ok(false);
+    };
+    if current_state.is_terminal() || seq <= last_seq {
+        return Ok(false);
+    }
+    let effective_pause_reason = if state == RunState::Paused {
+        match pause_reason {
+            Some(PauseReason::StorageError) => Some(PauseReason::StorageError),
+            Some(_) | None => {
+                if current_state == RunState::Paused && current_pause_reason.is_some() {
+                    current_pause_reason
+                } else {
+                    pause_reason
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let changed = conn
+        .execute(
+            "UPDATE runs SET
+                 state = ?2,
+                 pause_reason = ?3,
+                 error_summary = ?4,
+                 last_event_seq = ?5,
+                 started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?6 ELSE started_at END,
+                 finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                                    THEN COALESCE(finished_at, ?6) ELSE finished_at END
+             WHERE run_id = ?1
+               AND ?5 > last_event_seq
+               AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
+            params![
+                run_id,
+                state.as_str(),
+                effective_pause_reason.map(PauseReason::as_str),
+                error_summary,
+                seq,
+                at
+            ],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
 }
 
 pub(crate) fn update_run_progress(
     conn: &Connection,
     run_id: &str,
+    seq: u64,
     progress: &RunProgress,
-) -> Result<(), CmdError> {
-    conn.execute(
-        "UPDATE runs SET
-             queued = ?2, in_flight = ?3, done = ?4, failed = ?5, skipped = ?6,
-             excluded = ?7, pages_per_second = ?8, active_hosts = ?9
-         WHERE run_id = ?1
-           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
-           AND state NOT IN ('paused', 'interrupted')",
-        params![
-            run_id,
-            storage_count(progress.queued),
-            storage_count(progress.in_flight),
-            storage_count(progress.done),
-            storage_count(progress.failed),
-            storage_count(progress.skipped),
-            storage_count(progress.excluded),
-            progress.pages_per_second,
-            storage_count(progress.active_hosts)
-        ],
-    )
-    .map_err(storage_error)?;
-    Ok(())
+) -> Result<bool, CmdError> {
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let changed = conn
+        .execute(
+            "UPDATE runs SET
+                 queued = ?2, in_flight = ?3, done = ?4, failed = ?5, skipped = ?6,
+                 excluded = ?7, pages_per_second = ?8, active_hosts = ?9,
+                 last_event_seq = ?10
+             WHERE run_id = ?1
+               AND ?10 > last_event_seq
+               AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+               AND state NOT IN ('paused', 'interrupted')",
+            params![
+                run_id,
+                storage_count(progress.queued),
+                storage_count(progress.in_flight),
+                storage_count(progress.done),
+                storage_count(progress.failed),
+                storage_count(progress.skipped),
+                storage_count(progress.excluded),
+                progress.pages_per_second,
+                storage_count(progress.active_hosts),
+                seq,
+            ],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
 }
 
 pub(crate) fn finish_run_from_event(
     conn: &Connection,
     run_id: &str,
+    seq: u64,
     state: RunState,
     progress: &RunProgress,
     at: &str,
-) -> Result<(), CmdError> {
-    conn.execute(
-        "UPDATE runs SET
-             state = ?2,
-             pause_reason = NULL,
-             queued = ?3, in_flight = ?4, done = ?5, failed = ?6, skipped = ?7,
-             excluded = ?8, pages_per_second = ?9, active_hosts = ?10,
-             pending_verification_json = NULL,
-             finished_at = COALESCE(finished_at, ?11)
-         WHERE run_id = ?1
-           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
-        params![
-            run_id,
-            state.as_str(),
-            storage_count(progress.queued),
-            storage_count(progress.in_flight),
-            storage_count(progress.done),
-            storage_count(progress.failed),
-            storage_count(progress.skipped),
-            storage_count(progress.excluded),
-            progress.pages_per_second,
-            storage_count(progress.active_hosts),
-            at,
-        ],
-    )
-    .map_err(storage_error)?;
-    Ok(())
+) -> Result<bool, CmdError> {
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let changed = conn
+        .execute(
+            "UPDATE runs SET
+                 state = ?2,
+                 pause_reason = NULL,
+                 queued = ?3, in_flight = ?4, done = ?5, failed = ?6, skipped = ?7,
+                 excluded = ?8, pages_per_second = ?9, active_hosts = ?10,
+                 pending_verification_json = NULL,
+                 last_event_seq = ?11,
+                 finished_at = COALESCE(finished_at, ?12)
+             WHERE run_id = ?1
+               AND ?11 > last_event_seq
+               AND (state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                    OR state = ?2)",
+            params![
+                run_id,
+                state.as_str(),
+                storage_count(progress.queued),
+                storage_count(progress.in_flight),
+                storage_count(progress.done),
+                storage_count(progress.failed),
+                storage_count(progress.skipped),
+                storage_count(progress.excluded),
+                progress.pages_per_second,
+                storage_count(progress.active_hosts),
+                seq,
+                at,
+            ],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
 }
 
 pub(crate) fn sync_run_snapshot(

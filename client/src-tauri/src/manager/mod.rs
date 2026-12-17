@@ -195,6 +195,10 @@ impl RunManager {
         active.remove(run_id);
     }
 
+    pub(super) fn notify_batch_progress(&self, run_id: &str) {
+        let _ = self.inner.batch_progress_tx.send(vec![run_id.to_owned()]);
+    }
+
     pub(super) async fn stored_run_or_not_found(
         &self,
         run_id: &str,
@@ -537,14 +541,15 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
     match event {
         AppEvent::RunStateChanged {
             run_id,
+            seq,
             state,
             pause_reason,
             error_summary,
             at,
-            ..
         } => {
             db.update_run_state_from_event(
                 run_id,
+                *seq,
                 *state,
                 *pause_reason,
                 error_summary.as_deref(),
@@ -554,6 +559,7 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
         }
         AppEvent::RunProgress {
             run_id,
+            seq,
             queued,
             in_flight,
             done,
@@ -566,6 +572,7 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
         } => {
             db.update_run_progress(
                 run_id,
+                *seq,
                 RunProgress {
                     queued: *queued,
                     in_flight: *in_flight,
@@ -581,12 +588,13 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
         }
         AppEvent::RunFinished {
             run_id,
+            seq,
             state,
             progress,
             ..
         } => {
             let at = now_timestamp();
-            db.finish_run_from_event(run_id, *state, progress.clone(), &at)
+            db.finish_run_from_event(run_id, *seq, *state, progress.clone(), &at)
                 .await?;
         }
         AppEvent::RunLog { .. }

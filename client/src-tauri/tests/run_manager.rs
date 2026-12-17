@@ -52,10 +52,11 @@ async fn setup_manager(temp: &TempDir) -> (RunManager, Arc<RecordingOpener>, Pat
     .await
     .expect("set test settings");
     let opener = Arc::new(RecordingOpener::default());
-    let manager = RunManager::new(
+    let manager = RunManager::new_with_local_data(
         db,
         RequestGate::new(8),
         opener.clone() as Arc<dyn FolderOpener>,
+        temp.join("local-app-data"),
     );
     (manager, opener, output_root, db_path)
 }

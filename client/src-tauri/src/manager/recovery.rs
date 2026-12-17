@@ -31,15 +31,22 @@ fn reconcile_row(db: &AppDb, row: StoredRun) {
         .unwrap_or(false);
     if !directory_ok {
         let message = format!("Run directory is missing or was moved: {}", row.output_dir);
+        let paused = row.state == RunState::Paused;
+        let state = if paused {
+            RunState::Paused
+        } else {
+            RunState::Interrupted
+        };
+        let pause_reason = if paused { row.pause_reason } else { None };
         if let Err(error) = db.reconcile_run_blocking(
             &row.run_id,
-            RunState::Interrupted,
-            None,
+            state,
+            pause_reason,
             Some(&message),
             &row.progress,
             row.pending_verification.as_ref(),
             &at,
-            true,
+            !paused,
             false,
         ) {
             eprintln!(
@@ -81,15 +88,22 @@ fn reconcile_row(db: &AppDb, row: StoredRun) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             let message = format!("Run store could not be read: {error}");
+            let paused = row.state == RunState::Paused;
+            let state = if paused {
+                RunState::Paused
+            } else {
+                RunState::Interrupted
+            };
+            let pause_reason = if paused { row.pause_reason } else { None };
             if let Err(sync_error) = db.reconcile_run_blocking(
                 &row.run_id,
-                RunState::Interrupted,
-                None,
+                state,
+                pause_reason,
                 Some(&message),
                 &row.progress,
                 row.pending_verification.as_ref(),
                 &at,
-                true,
+                !paused,
                 false,
             ) {
                 eprintln!(

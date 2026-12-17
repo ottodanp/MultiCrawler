@@ -381,6 +381,26 @@ async fn start_batch_validates_atomically_and_runs_two_sites_under_one_batch() {
         assert!(PathBuf::from(&run.output_dir).join("run.json").is_file());
         assert!(PathBuf::from(&run.output_dir).join("run.db").is_file());
     }
+    // The event pump mirrors crawler seq values into the durable fence.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    for run_id in [&started.runs[0].run_id, &started.runs[1].run_id] {
+        loop {
+            let stored = manager
+                .db()
+                .get_run(run_id)
+                .await
+                .expect("stored fence read")
+                .expect("stored run");
+            if stored.last_event_seq > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "event pump did not advance last_event_seq for {run_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     // Shared gate reflects the batch launch limit.
     let gate = manager.gate();
@@ -534,7 +554,7 @@ async fn batch_output_root_override_requires_approval_and_does_not_change_settin
         .await
         .expect("retained root accepted");
     for run in &started.runs {
-        assert!(PathBuf::from(&run.output_dir).starts_with(&retained_root));
+        assert!(PathBuf::from(&run.output_dir).starts_with(&canonical_retained));
     }
     let after = manager.db().get_app_settings().await.expect("settings");
     assert_eq!(after.output_root, saved_settings.output_root);
@@ -559,6 +579,43 @@ async fn batch_output_root_override_requires_approval_and_does_not_change_settin
     let final_run = wait_for_terminal(manager, &saved_root_batch.runs[0].run_id).await;
     assert_eq!(final_run.state, RunState::Completed);
     assert!(PathBuf::from(&final_run.output_dir).starts_with(&fixture.output_root));
+    assert_eq!(
+        manager
+            .db()
+            .get_app_settings()
+            .await
+            .expect("settings")
+            .output_root,
+        saved_settings.output_root
+    );
+
+    // A retained-equivalent spelling containing `..` is canonicalized before
+    // storage, so the run summary does not retain the raw non-canonical path.
+    let nested = retained_root.join("nested");
+    fs::create_dir_all(&nested).expect("nested retained dir");
+    let equivalent_spelling = retained_root.join("nested").join("..");
+    let retained_equivalent = manager
+        .start_batch(StartBatchRequest {
+            site_ids: vec![site_b.site_id.clone()],
+            global_concurrency: None,
+            output_root: Some(equivalent_spelling.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("retained-equivalent output root accepted");
+    let run = &retained_equivalent.runs[0];
+    let output_dir = PathBuf::from(&run.output_dir);
+    assert!(
+        output_dir.starts_with(&canonical_retained),
+        "canonical retained root expected: {}",
+        output_dir.display()
+    );
+    assert!(
+        !run.output_dir.contains(".."),
+        "stored output_dir must be canonical: {}",
+        run.output_dir
+    );
+    let final_run = wait_for_terminal(manager, &run.run_id).await;
+    assert_eq!(final_run.state, RunState::Completed);
     assert_eq!(
         manager
             .db()
@@ -1534,4 +1591,556 @@ async fn clean_shutdown_pauses_active_runs_with_app_close_without_auto_resume() 
         requests_after_restart,
         "nothing resumes automatically on startup"
     );
+}
+
+async fn seed_fresh_store_run(
+    fixture: &ManagerFixture,
+    name: &str,
+    host: &str,
+    port: u16,
+    created_at: &str,
+) -> (String, String, PathBuf) {
+    let manager = &fixture.manager;
+    let mut input = http_site(name, host, port, "/");
+    input.js_mode = JsMode::Never;
+    let site = manager.db().save_site(input).await.expect("save site");
+    let run_id = Uuid::now_v7().to_string();
+    let batch_id = Uuid::now_v7().to_string();
+    let run_dir = fixture.output_root.join(format!("seed-{run_id}"));
+    fs::create_dir_all(&run_dir).expect("seed run dir");
+    let config = CrawlRunSpec {
+        root_url: format!("http://{host}:{port}/"),
+        js_mode: JsMode::Never,
+        ..CrawlRunSpec::default()
+    }
+    .snapshot()
+    .expect("seed config");
+    manager
+        .db()
+        .insert_run_with_batch(NewRunRecord {
+            run_id: run_id.clone(),
+            batch_id,
+            site_id: site.site_id.clone(),
+            site_name: site.name.clone(),
+            root_url: config.root_url.clone(),
+            registrable_domain: config.registrable_domain.clone(),
+            output_dir: run_dir.to_string_lossy().into_owned(),
+            config,
+            created_at: created_at.to_owned(),
+            batch_global_concurrency: 8,
+            update_global_concurrency: None,
+        })
+        .await
+        .expect("insert seed run");
+    manager
+        .db()
+        .update_run_state_from_event(
+            &run_id,
+            1,
+            RunState::Interrupted,
+            None,
+            Some("simulated crash before crawler store"),
+            "2026-12-17T00:00:01.000Z",
+        )
+        .await
+        .expect("mark seed interrupted");
+    (site.site_id, run_id, run_dir)
+}
+
+#[tokio::test]
+async fn queued_cancel_emits_batch_progress_for_direct_db_transition() {
+    let temp = TempDir::new("queued-cancel-progress");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let batch_id = Uuid::now_v7().to_string();
+    let run_id = Uuid::now_v7().to_string();
+    let site_id = Uuid::now_v7().to_string();
+    let created_at = "2026-12-17T00:00:00.000Z".to_owned();
+    let dir = temp.join("queued-run");
+    manager
+        .db()
+        .insert_batch(NewBatchRecord {
+            batch_id: batch_id.clone(),
+            created_at: created_at.clone(),
+            global_concurrency: 8,
+            update_global_concurrency: None,
+            runs: vec![seeded_record(
+                &run_id,
+                &batch_id,
+                &site_id,
+                "queued.cancelprogress.test",
+                &dir,
+                &created_at,
+            )],
+        })
+        .await
+        .expect("insert queued batch");
+    let (capture, channel) = EventCapture::new();
+    manager.subscribe_events(channel);
+    let cancelled = manager
+        .cancel_run(&run_id)
+        .await
+        .expect("cancel queued run directly");
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.pending_verification, None);
+    assert!(cancelled.finished_at.is_some());
+    let events = collect_until(
+        &capture,
+        |events| {
+            events.iter().any(|event| {
+                event["type"] == "batch_progress"
+                    && event["batch_id"] == batch_id
+                    && event["total_runs"] == 1
+                    && event["queued_runs"] == 0
+                    && event["failed_runs"] == 1
+            })
+        },
+        "queued cancel batch_progress",
+    )
+    .await;
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "batch_progress" && event["batch_id"] == batch_id)
+        .expect("batch_progress event");
+    assert_eq!(
+        key_set(event),
+        strs(&[
+            "type",
+            "batch_id",
+            "total_runs",
+            "active_runs",
+            "queued_runs",
+            "completed_runs",
+            "failed_runs",
+        ])
+    );
+    let batch = manager.get_batch(&batch_id).await.expect("get_batch");
+    assert_eq!(batch.total_runs, 1);
+    assert_eq!(batch.active_runs, 0);
+    assert_eq!(batch.queued_runs, 0);
+    assert_eq!(batch.completed_runs, 0);
+    assert_eq!(batch.failed_runs, 1);
+    assert_eq!(event["active_runs"], batch.active_runs);
+    assert_eq!(event["queued_runs"], batch.queued_runs);
+    assert_eq!(event["completed_runs"], batch.completed_runs);
+    assert_eq!(event["failed_runs"], batch.failed_runs);
+    assert_eq!(event["total_runs"], batch.total_runs);
+}
+
+#[tokio::test]
+async fn concurrent_resume_starts_only_one_supervisor() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.concurrentresume.test";
+    override_hosts(&server, &[host]);
+    server.set_page_with_delay(
+        host,
+        "/",
+        "<html>resume once</html>",
+        Duration::from_millis(250),
+    );
+    let temp = TempDir::new("resume-concurrent");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let (_site_id, run_id, run_dir) = seed_fresh_store_run(
+        &fixture,
+        "Concurrent Resume",
+        host,
+        port,
+        "2026-12-17T00:00:00.000Z",
+    )
+    .await;
+    let (first, second) = tokio::join!(manager.resume_run(&run_id), manager.resume_run(&run_id));
+    let successes = [&first, &second]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent resume must start: {first:?} {second:?}"
+    );
+    for result in [&first, &second] {
+        if let Err(error) = result {
+            assert_eq!(error.code, "invalid_state_transition", "{error:?}");
+        }
+    }
+    let final_run = wait_for_terminal(manager, &run_id).await;
+    assert_eq!(final_run.state, RunState::Completed);
+    assert_eq!(final_run.progress.done, 1);
+    assert_eq!(
+        server
+            .requests_for_host(host)
+            .iter()
+            .filter(|path| path.as_str() == "/")
+            .count(),
+        1,
+        "only one supervisor must crawl the run"
+    );
+    assert!(run_dir.join("run.db").is_file());
+    assert_eq!(
+        manager
+            .resume_run(&run_id)
+            .await
+            .expect_err("completed run rejected")
+            .code,
+        "invalid_state_transition"
+    );
+}
+
+#[tokio::test]
+async fn resume_serializes_with_cancel_and_ends_cancelled() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.resumecancel.test";
+    override_hosts(&server, &[host]);
+    server.set_page_with_delay(
+        host,
+        "/",
+        "<html>slow cancel</html>",
+        Duration::from_millis(900),
+    );
+    let temp = TempDir::new("resume-cancel-race");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let (_site_id, run_id, _run_dir) = seed_fresh_store_run(
+        &fixture,
+        "Resume Cancel Race",
+        host,
+        port,
+        "2026-12-17T00:00:00.000Z",
+    )
+    .await;
+    let (resume_result, cancel_result) =
+        tokio::join!(manager.resume_run(&run_id), manager.cancel_run(&run_id));
+    let cancelled = cancel_result.expect("cancel wins or cancels the resumed run");
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    match resume_result {
+        Ok(summary) => assert!(matches!(
+            summary.state,
+            RunState::Queued | RunState::Running
+        )),
+        Err(error) => assert_eq!(error.code, "invalid_state_transition", "{error:?}"),
+    }
+    let final_run = manager.get_run(&run_id).await.expect("final run");
+    assert_eq!(final_run.state, RunState::Cancelled);
+    assert!(final_run.finished_at.is_some());
+    assert!(
+        manager.shutdown().await.is_ok(),
+        "no active handle may be left after cancel"
+    );
+    let requests = server.requests_for_host(host).len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        server.requests_for_host(host).len(),
+        requests,
+        "cancelled race must not leave a live supervisor"
+    );
+    assert_eq!(
+        manager
+            .cancel_run(&run_id)
+            .await
+            .expect_err("terminal cancel rejected")
+            .code,
+        "invalid_state_transition"
+    );
+    assert_eq!(
+        manager
+            .resume_run(&run_id)
+            .await
+            .expect_err("cancelled cannot resume")
+            .code,
+        "invalid_state_transition"
+    );
+}
+
+#[tokio::test]
+async fn resume_serializes_with_start_run_and_delete_site() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.resumeserialize.test";
+    override_hosts(&server, &[host]);
+    server.set_page_with_delay(
+        host,
+        "/",
+        "<html>slow resume</html>",
+        Duration::from_millis(700),
+    );
+    let temp = TempDir::new("resume-serialize");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let (site_id, run_id, _run_dir) = seed_fresh_store_run(
+        &fixture,
+        "Resume Serialize",
+        host,
+        port,
+        "2026-12-17T00:00:00.000Z",
+    )
+    .await;
+    let (resume_result, start_result, delete_result) = tokio::join!(
+        manager.resume_run(&run_id),
+        manager.start_run(StartRunRequest {
+            site_id: site_id.clone(),
+            ..StartRunRequest::default()
+        }),
+        manager.delete_site(&site_id),
+    );
+    let resumed = resume_result.expect("resume succeeds under lock");
+    assert!(matches!(
+        resumed.state,
+        RunState::Queued | RunState::Running
+    ));
+    let start_error = start_result.expect_err("active/interrupted row blocks start_run");
+    assert_eq!(start_error.code, "domain_in_use");
+    let delete_error = delete_result.expect_err("non-terminal row blocks delete_site");
+    assert_eq!(delete_error.code, "site_in_use");
+    let final_run = wait_for_terminal(manager, &run_id).await;
+    assert_eq!(final_run.state, RunState::Completed);
+    assert!(
+        manager
+            .db()
+            .get_site(&site_id)
+            .await
+            .expect("site")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn resume_mark_failure_leaves_no_supervisor_and_restores_state() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.resumemarkfailure.test";
+    override_hosts(&server, &[host]);
+    server.set_page(host, "/", "<html>mark failure</html>");
+    let temp = TempDir::new("resume-mark-failure");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let (_site_id, run_id, run_dir) = seed_fresh_store_run(
+        &fixture,
+        "Resume Mark Failure",
+        host,
+        port,
+        "2026-12-17T00:00:00.000Z",
+    )
+    .await;
+    {
+        let connection = Connection::open(&fixture.db_path).expect("open raw app db");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_resume_running
+                 BEFORE UPDATE OF state ON runs
+                 WHEN NEW.state = 'running'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'forced resume failure');
+                 END;",
+            )
+            .expect("create failing trigger");
+    }
+    let error = manager
+        .resume_run(&run_id)
+        .await
+        .expect_err("mark_run_resumed failure must abort resume");
+    assert_eq!(error.code, "storage_error");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        server.requests_for_host(host).is_empty(),
+        "no supervisor may start when resume state cannot be persisted"
+    );
+    assert!(
+        !run_dir.join("run.db").exists(),
+        "crawler store must not be initialized after failed state update"
+    );
+    let stored = manager.get_run(&run_id).await.expect("row");
+    assert_eq!(stored.state, RunState::Interrupted);
+    assert_eq!(
+        stored.error_summary.as_deref(),
+        Some("simulated crash before crawler store")
+    );
+    assert_eq!(
+        manager
+            .db()
+            .get_run(&run_id)
+            .await
+            .expect("stored row read")
+            .expect("stored row")
+            .last_event_seq,
+        1
+    );
+    let pause_error = manager
+        .pause_run(&run_id)
+        .await
+        .expect_err("no handle was registered");
+    assert_eq!(pause_error.code, "invalid_state_transition");
+    assert!(manager.shutdown().await.is_ok());
+}
+
+#[tokio::test]
+async fn resume_failure_restores_paused_state_and_does_not_lower_last_event_seq() {
+    let temp = TempDir::new("resume-restore");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let site = manager
+        .db()
+        .save_site(site_input(
+            "Restore Paused",
+            "https://restore.example.test/",
+        ))
+        .await
+        .expect("save site");
+    let run_id = Uuid::now_v7().to_string();
+    let batch_id = Uuid::now_v7().to_string();
+    let run_dir = temp.join("restore-run");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    // Make `run.db` a directory so fresh-store `CrawlRun::start` fails after
+    // mark_run_resumed succeeds.
+    fs::create_dir_all(run_dir.join("run.db")).expect("blocking run.db directory");
+    let config = CrawlRunSpec {
+        root_url: "https://restore.example.test/".to_owned(),
+        js_mode: JsMode::Never,
+        ..CrawlRunSpec::default()
+    }
+    .snapshot()
+    .expect("config");
+    manager
+        .db()
+        .insert_run_with_batch(NewRunRecord {
+            run_id: run_id.clone(),
+            batch_id,
+            site_id: site.site_id.clone(),
+            site_name: site.name.clone(),
+            root_url: config.root_url.clone(),
+            registrable_domain: config.registrable_domain.clone(),
+            output_dir: run_dir.to_string_lossy().into_owned(),
+            config,
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            batch_global_concurrency: 8,
+            update_global_concurrency: None,
+        })
+        .await
+        .expect("insert run");
+    manager
+        .db()
+        .update_run_state_from_event(
+            &run_id,
+            1,
+            RunState::Running,
+            None,
+            None,
+            "2026-12-17T00:00:01.000Z",
+        )
+        .await
+        .expect("running event");
+    let paused_progress = RunProgress {
+        queued: 2,
+        in_flight: 0,
+        done: 3,
+        failed: 1,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: Some(2.5),
+        active_hosts: 1,
+    };
+    manager
+        .db()
+        .sync_run_snapshot(
+            &run_id,
+            RunSnapshot {
+                state: RunState::Paused,
+                pause_reason: Some(PauseReason::User),
+                error_summary: Some("paused before restore".to_owned()),
+                progress: paused_progress.clone(),
+                pending_verification: None,
+            },
+            "2026-12-17T00:00:02.000Z",
+        )
+        .await
+        .expect("paused snapshot");
+    let error = manager
+        .resume_run(&run_id)
+        .await
+        .expect_err("blocked run.db must fail fresh-store resume");
+    assert_eq!(error.code, "storage_error");
+    let restored = manager.get_run(&run_id).await.expect("restored run");
+    assert_eq!(restored.state, RunState::Paused);
+    assert_eq!(restored.pause_reason, Some(PauseReason::User));
+    assert_eq!(
+        restored.error_summary.as_deref(),
+        Some("paused before restore")
+    );
+    assert_eq!(restored.progress, paused_progress);
+    assert_eq!(
+        manager
+            .db()
+            .get_run(&run_id)
+            .await
+            .expect("stored row read")
+            .expect("stored row")
+            .last_event_seq,
+        1
+    );
+    assert!(manager.shutdown().await.is_ok());
+}
+
+#[tokio::test]
+async fn shutdown_dispatches_pause_to_every_active_run_within_bound() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let hosts = ["one.shutdowntwo.test", "one.shutdownone.test"];
+    for host in hosts {
+        override_hosts(&server, &[host]);
+        server.set_page_with_delay(
+            host,
+            "/",
+            "<html>slow shutdown</html>",
+            Duration::from_millis(1200),
+        );
+    }
+    let temp = TempDir::new("shutdown-multiple");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let mut runs = Vec::new();
+    for (index, host) in hosts.iter().enumerate() {
+        let site = manager
+            .db()
+            .save_site(http_site(&format!("Shutdown {index}"), host, port, "/"))
+            .await
+            .expect("save site");
+        let started = manager
+            .start_run(StartRunRequest {
+                site_id: site.site_id,
+                ..StartRunRequest::default()
+            })
+            .await
+            .expect("start run");
+        runs.push(started.run.run_id);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hosts
+        .iter()
+        .any(|host| server.requests_for_host(host).is_empty())
+    {
+        assert!(tokio::time::Instant::now() < deadline, "active runs idle");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started_at = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        multicrawler_client_lib::manager::lifecycle::SHUTDOWN_GRACE + Duration::from_secs(1),
+        manager.shutdown(),
+    )
+    .await
+    .expect("shutdown must be bounded");
+    result.expect("concurrent shutdown pause succeeds");
+    assert!(
+        started_at.elapsed()
+            < multicrawler_client_lib::manager::lifecycle::SHUTDOWN_GRACE
+                + multicrawler_client_lib::manager::lifecycle::SHUTDOWN_CHECKPOINT_GRACE
+                + Duration::from_secs(1),
+        "shutdown exceeded bounded grace windows"
+    );
+    for run_id in &runs {
+        let summary = manager.get_run(run_id).await.expect("run after shutdown");
+        assert_eq!(summary.state, RunState::Paused);
+        assert_eq!(summary.pause_reason, Some(PauseReason::AppClose));
+    }
 }

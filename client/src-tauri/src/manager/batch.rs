@@ -17,7 +17,8 @@ use super::run_handle::{RunSummary, StartRunRequest, StartRunResult};
 use super::{MAX_GLOBAL_CONCURRENCY, MIN_GLOBAL_CONCURRENCY, RunManager};
 
 /// Request fields for `start_batch`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StartBatchRequest {
     pub site_ids: Vec<String>,
     pub global_concurrency: Option<u32>,
@@ -126,7 +127,7 @@ impl RunManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if retained.contains(&canonical_override) {
-            return Ok(raw_path);
+            return Ok(canonical_override);
         }
         Err(CmdError::validation(
             "output_root",

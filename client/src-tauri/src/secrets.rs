@@ -267,6 +267,14 @@ impl SecretStore {
     fn ensure_secrets_dir(&self) -> Result<PathBuf, CmdError> {
         fs::create_dir_all(&self.root)
             .map_err(|error| CmdError::storage(Some(&self.root), error.to_string()))?;
+        let root_meta = fs::symlink_metadata(&self.root)
+            .map_err(|error| CmdError::storage(Some(&self.root), error.to_string()))?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(CmdError::storage(
+                Some(&self.root),
+                "local data root must be a regular directory",
+            ));
+        }
         let canonical_root = fs::canonicalize(&self.root)
             .map_err(|error| CmdError::storage(Some(&self.root), error.to_string()))?;
         let mut current = self.root.clone();
@@ -317,57 +325,91 @@ impl SecretStore {
         }
     }
 
-    fn remove_secret_file(&self, path: &Path) -> Result<(), CmdError> {
-        let dir = self.cookies_dir();
-        match fs::symlink_metadata(&dir) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+    fn checked_existing_cookies_dir(&self) -> Result<Option<PathBuf>, CmdError> {
+        let root_meta = match fs::symlink_metadata(&self.root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(CmdError::storage(Some(&self.root), error.to_string())),
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(CmdError::storage(
+                Some(&self.root),
+                "local data root must be a regular directory",
+            ));
+        }
+        let canonical_root = fs::canonicalize(&self.root)
+            .map_err(|error| CmdError::storage(Some(&self.root), error.to_string()))?;
+        let mut current = self.root.clone();
+        for component in ["secrets", "cookies"] {
+            current.push(component);
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(CmdError::storage(Some(&current), error.to_string()));
+                }
+            };
+            if metadata.file_type().is_symlink() {
                 return Err(CmdError::storage(
-                    Some(&dir),
-                    "secret storage path must be a regular directory",
+                    Some(&current),
+                    "secret storage path must not be a reparse point",
                 ));
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                return Err(CmdError::storage(Some(&dir), error.to_string()));
+            if !metadata.is_dir() {
+                return Err(CmdError::storage(
+                    Some(&current),
+                    "secret storage path is not a directory",
+                ));
+            }
+            let canonical = fs::canonicalize(&current)
+                .map_err(|error| CmdError::storage(Some(&current), error.to_string()))?;
+            if !canonical.starts_with(&canonical_root) {
+                return Err(CmdError::storage(
+                    Some(&current),
+                    "secret storage directory escapes the local data directory",
+                ));
             }
         }
-        match fs::symlink_metadata(path) {
+        Ok(Some(current))
+    }
+
+    fn remove_secret_file(&self, path: &Path) -> Result<(), CmdError> {
+        let Some(dir) = self.checked_existing_cookies_dir()? else {
+            return Ok(());
+        };
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| CmdError::new("storage_error", "secret path has no file name"))?;
+        let path = dir.join(file_name);
+        match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                fs::remove_file(path)
-                    .map_err(|error| CmdError::storage(Some(path), error.to_string()))?;
+                fs::remove_file(&path)
+                    .map_err(|error| CmdError::storage(Some(&path), error.to_string()))?;
                 Ok(())
             }
             Ok(metadata) if metadata.is_file() => {
-                fs::remove_file(path)
-                    .map_err(|error| CmdError::storage(Some(path), error.to_string()))?;
+                fs::remove_file(&path)
+                    .map_err(|error| CmdError::storage(Some(&path), error.to_string()))?;
                 Ok(())
             }
             Ok(_) => Err(CmdError::storage(
-                Some(path),
+                Some(&path),
                 "secret path is not a regular file",
             )),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(CmdError::storage(Some(path), error.to_string())),
+            Err(error) => Err(CmdError::storage(Some(&path), error.to_string())),
         }
     }
 
     fn read_decrypted_for_site_id(&self, site_id: &str) -> Result<Option<String>, CmdError> {
         let (_, path) = self.validate_and_path(site_id)?;
-        let dir = self.cookies_dir();
-        match fs::symlink_metadata(&dir) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(CmdError::storage(
-                    Some(&dir),
-                    "secret storage path must be a regular directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(CmdError::storage(Some(&dir), error.to_string()));
-            }
-        }
+        let Some(dir) = self.checked_existing_cookies_dir()? else {
+            return Ok(None);
+        };
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| CmdError::new("storage_error", "secret path has no file name"))?;
+        let path = dir.join(file_name);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),

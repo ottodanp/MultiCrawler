@@ -39,7 +39,12 @@ async fn setup_manager(temp: &TempDir) -> (RunManager, PathBuf) {
     .await
     .expect("set settings");
     let opener = Arc::new(RecordingOpener::default());
-    let manager = RunManager::new(db, RequestGate::new(8), opener as Arc<dyn FolderOpener>);
+    let manager = RunManager::new_with_local_data(
+        db,
+        RequestGate::new(8),
+        opener as Arc<dyn FolderOpener>,
+        temp.join("local-app-data"),
+    );
     (manager, db_path)
 }
 
@@ -405,7 +410,7 @@ async fn queries_on_missing_run_directory_return_typed_not_found_without_deletin
 }
 
 #[tokio::test]
-async fn inactive_paused_and_interrupted_runs_are_rejected_with_typed_state_error() {
+async fn inactive_paused_and_interrupted_runs_cancel_and_reject_exclusion() {
     let temp = TempDir::new("inactive-states");
     let (manager, _db_path) = setup_manager(&temp).await;
     let site = manager
@@ -444,6 +449,7 @@ async fn inactive_paused_and_interrupted_runs_are_rejected_with_typed_state_erro
             .db()
             .update_run_state_from_event(
                 &run_id,
+                1,
                 state,
                 if state == RunState::Paused {
                     Some(PauseReason::StorageError)
@@ -455,21 +461,34 @@ async fn inactive_paused_and_interrupted_runs_are_rejected_with_typed_state_erro
             )
             .await
             .expect("set inactive state");
-        let cancel_error = manager
-            .cancel_run(&run_id)
-            .await
-            .expect_err("inactive cancel rejected until Stage 4 recovery");
-        assert_eq!(cancel_error.code, "invalid_state_transition");
-        assert!(
-            cancel_error.message.contains("no active handle"),
-            "{}",
-            cancel_error.message
-        );
         let exclude_error = manager
             .exclude_subdomain(&run_id, "blog.paused.example.test")
             .await
-            .expect_err("inactive exclusion rejected until Stage 4 recovery");
+            .expect_err("inactive exclusion rejected without an active handle");
         assert_eq!(exclude_error.code, "invalid_state_transition");
+
+        // A paused/interrupted row with no run.db can be cancelled directly in
+        // the app DB so it stops blocking its site/domain.
+        let cancelled = manager
+            .cancel_run(&run_id)
+            .await
+            .expect("inactive run cancelled without crawler store");
+        assert_eq!(cancelled.state, RunState::Cancelled);
+        assert!(cancelled.finished_at.is_some());
+        assert_eq!(cancelled.pending_verification, None);
+        let summary = cancelled.error_summary.expect("cancel diagnostic");
+        assert!(
+            summary.contains("crawler store was created"),
+            "unexpected cancel diagnostic: {summary}"
+        );
+        assert_eq!(
+            manager
+                .cancel_run(&run_id)
+                .await
+                .expect_err("terminal cancel rejected")
+                .code,
+            "invalid_state_transition"
+        );
     }
 }
 

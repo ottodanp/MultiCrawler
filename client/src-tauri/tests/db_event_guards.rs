@@ -11,6 +11,19 @@ fn root_spec() -> CrawlRunSpec {
     }
 }
 
+fn progress(done: u64) -> RunProgress {
+    RunProgress {
+        queued: 1,
+        in_flight: 0,
+        done,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: None,
+        active_hosts: 1,
+    }
+}
+
 async fn seeded_run(temp: &TempDir) -> (AppDb, String) {
     let db_path = temp.join("app-data").join("app.db");
     let db = AppDb::open(&db_path).expect("open app db");
@@ -50,31 +63,47 @@ async fn seeded_run(temp: &TempDir) -> (AppDb, String) {
 }
 
 #[tokio::test]
-async fn stale_and_terminal_event_mirror_writes_are_ignored() {
+async fn stale_and_terminal_event_mirror_writes_are_ignored_by_seq_fence() {
     let temp = TempDir::new("db-guards");
     let (db, run_id) = seeded_run(&temp).await;
     let at = "2026-12-17T00:00:01.000Z";
 
-    db.update_run_state_from_event(&run_id, RunState::Running, None, None, at)
+    assert!(
+        db.update_run_state_from_event(&run_id, 1, RunState::Running, None, None, at)
+            .await
+            .expect("running event")
+    );
+    assert!(
+        db.update_run_state_from_event(
+            &run_id,
+            2,
+            RunState::Paused,
+            Some(PauseReason::User),
+            Some("paused by user"),
+            at,
+        )
         .await
-        .expect("running event");
-    db.update_run_state_from_event(
-        &run_id,
-        RunState::Paused,
-        Some(PauseReason::User),
-        Some("paused by user"),
-        at,
-    )
-    .await
-    .expect("paused event");
-    // A late stale running event must not overwrite paused state.
-    db.update_run_state_from_event(&run_id, RunState::Running, None, None, at)
+        .expect("paused event")
+    );
+    // Late stale events at or below the fence must not overwrite paused state.
+    assert!(
+        !db.update_run_state_from_event(&run_id, 2, RunState::Running, None, None, at)
+            .await
+            .expect("stale running event")
+    );
+    assert!(
+        !db.update_run_state_from_event(
+            &run_id,
+            2,
+            RunState::AwaitingVerification,
+            None,
+            None,
+            at,
+        )
         .await
-        .expect("stale running event");
-    // Stale verification and progress writes must not overwrite the paused snapshot.
-    db.update_run_state_from_event(&run_id, RunState::AwaitingVerification, None, None, at)
-        .await
-        .expect("stale awaiting event");
+        .expect("stale awaiting event")
+    );
+    // Progress while paused is not applied even with a newer seq.
     let stale_paused_progress = RunProgress {
         queued: 50,
         in_flight: 5,
@@ -85,15 +114,29 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored() {
         pages_per_second: Some(99.0),
         active_hosts: 9,
     };
-    db.update_run_progress(&run_id, stale_paused_progress)
-        .await
-        .expect("stale progress while paused");
+    assert!(
+        !db.update_run_progress(&run_id, 3, stale_paused_progress)
+            .await
+            .expect("stale progress while paused")
+    );
     let paused = db.get_run(&run_id).await.expect("get").expect("row");
     assert_eq!(paused.state, RunState::Paused);
     assert_eq!(paused.pause_reason, Some(PauseReason::User));
     assert_eq!(paused.progress.done, 0);
+    assert_eq!(paused.last_event_seq, 2);
 
-    // Same paused guard applies to interrupted rows.
+    // A newer event applies and advances the fence.
+    assert!(
+        db.update_run_state_from_event(&run_id, 4, RunState::Running, None, None, at)
+            .await
+            .expect("resumed state event")
+    );
+    let resumed = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(resumed.state, RunState::Running);
+    assert_eq!(resumed.pause_reason, None);
+    assert_eq!(resumed.last_event_seq, 4);
+
+    // Interrupted rows follow the same fencing.
     db.insert_run_with_batch(NewRunRecord {
         run_id: "01900000-0000-7000-8000-000000000779".to_owned(),
         batch_id: "01900000-0000-7000-8000-000000000780".to_owned(),
@@ -110,39 +153,50 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored() {
     .await
     .expect("insert second run");
     let interrupted_id = "01900000-0000-7000-8000-000000000779";
-    db.update_run_state_from_event(interrupted_id, RunState::Interrupted, None, None, at)
-        .await
-        .expect("interrupted");
-    db.update_run_state_from_event(interrupted_id, RunState::Running, None, None, at)
-        .await
-        .expect("stale running after interrupted");
+    assert!(
+        db.update_run_state_from_event(interrupted_id, 1, RunState::Interrupted, None, None, at)
+            .await
+            .expect("interrupted")
+    );
+    assert!(
+        !db.update_run_state_from_event(interrupted_id, 1, RunState::Running, None, None, at)
+            .await
+            .expect("stale running after interrupted")
+    );
     let interrupted = db.get_run(interrupted_id).await.expect("get").expect("row");
     assert_eq!(interrupted.state, RunState::Interrupted);
+    assert_eq!(interrupted.last_event_seq, 1);
 
-    let progress = RunProgress {
-        queued: 1,
-        in_flight: 0,
-        done: 4,
-        failed: 0,
-        skipped: 0,
-        excluded: 0,
-        pages_per_second: None,
-        active_hosts: 1,
-    };
-    db.finish_run_from_event(&run_id, RunState::Completed, progress.clone(), at)
-        .await
-        .expect("finish event");
+    let final_progress = progress(4);
+    assert!(
+        db.finish_run_from_event(&run_id, 5, RunState::Completed, final_progress.clone(), at)
+            .await
+            .expect("finish event")
+    );
     let completed = db.get_run(&run_id).await.expect("get").expect("row");
     assert_eq!(completed.state, RunState::Completed);
     assert!(completed.finished_at.is_some());
+    assert_eq!(completed.progress, final_progress);
+    assert_eq!(completed.last_event_seq, 5);
 
     // Late queue/state/progress/finish/failed events must not overwrite terminal state.
-    db.update_run_state_from_event(&run_id, RunState::Running, None, None, at)
+    assert!(
+        !db.update_run_state_from_event(&run_id, 5, RunState::Running, None, None, at)
+            .await
+            .expect("late running")
+    );
+    assert!(
+        !db.update_run_state_from_event(
+            &run_id,
+            6,
+            RunState::Paused,
+            Some(PauseReason::User),
+            None,
+            at
+        )
         .await
-        .expect("late running");
-    db.update_run_state_from_event(&run_id, RunState::Paused, Some(PauseReason::User), None, at)
-        .await
-        .expect("late paused");
+        .expect("late paused")
+    );
     let stale_progress = RunProgress {
         queued: 99,
         in_flight: 99,
@@ -153,12 +207,16 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored() {
         pages_per_second: Some(123.0),
         active_hosts: 99,
     };
-    db.update_run_progress(&run_id, stale_progress.clone())
-        .await
-        .expect("late progress");
-    db.finish_run_from_event(&run_id, RunState::Failed, stale_progress.clone(), at)
-        .await
-        .expect("late finish");
+    assert!(
+        !db.update_run_progress(&run_id, 6, stale_progress.clone())
+            .await
+            .expect("late progress")
+    );
+    assert!(
+        !db.finish_run_from_event(&run_id, 6, RunState::Failed, stale_progress.clone(), at)
+            .await
+            .expect("late finish")
+    );
     db.mark_run_failed(&run_id, "late failure", at)
         .await
         .expect("late mark failed");
@@ -175,5 +233,188 @@ async fn stale_and_terminal_event_mirror_writes_are_ignored() {
 
     let final_run = db.get_run(&run_id).await.expect("get").expect("row");
     assert_eq!(final_run.state, RunState::Completed);
-    assert_eq!(final_run.progress, progress);
+    assert_eq!(final_run.progress, final_progress);
+}
+
+#[tokio::test]
+async fn pause_reason_authority_and_resume_fencing_follow_contract() {
+    let temp = TempDir::new("db-fence-resume");
+    let (db, run_id) = seeded_run(&temp).await;
+    let at = "2026-12-17T00:00:01.000Z";
+
+    // Direct client pause records app_close; a later crawler paused event
+    // carrying NULL/User must not replace it.
+    let snapshot = RunSnapshot {
+        state: RunState::Paused,
+        pause_reason: Some(PauseReason::AppClose),
+        error_summary: None,
+        progress: progress(1),
+        pending_verification: None,
+    };
+    db.sync_run_snapshot(&run_id, snapshot, at)
+        .await
+        .expect("app_close direct pause");
+    assert!(
+        db.update_run_state_from_event(
+            &run_id,
+            1,
+            RunState::Paused,
+            Some(PauseReason::User),
+            None,
+            at,
+        )
+        .await
+        .expect("late user paused event")
+    );
+    let still_closed = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(still_closed.state, RunState::Paused);
+    assert_eq!(still_closed.pause_reason, Some(PauseReason::AppClose));
+    assert_eq!(still_closed.last_event_seq, 1);
+    assert!(
+        db.update_run_state_from_event(&run_id, 2, RunState::Paused, None, None, at)
+            .await
+            .expect("late null paused event")
+    );
+    let still_closed = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(still_closed.pause_reason, Some(PauseReason::AppClose));
+
+    // Storage errors overwrite a user pause reason with a newer seq.
+    let user_pause = RunSnapshot {
+        state: RunState::Paused,
+        pause_reason: Some(PauseReason::User),
+        error_summary: None,
+        progress: progress(1),
+        pending_verification: None,
+    };
+    db.sync_run_snapshot(&run_id, user_pause.clone(), at)
+        .await
+        .expect("user direct pause");
+    assert!(
+        db.update_run_state_from_event(
+            &run_id,
+            3,
+            RunState::Paused,
+            Some(PauseReason::StorageError),
+            Some("disk full"),
+            at,
+        )
+        .await
+        .expect("storage error event")
+    );
+    let storage_paused = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(storage_paused.state, RunState::Paused);
+    assert_eq!(storage_paused.pause_reason, Some(PauseReason::StorageError));
+    assert_eq!(storage_paused.error_summary.as_deref(), Some("disk full"));
+    assert_eq!(storage_paused.last_event_seq, 3);
+
+    // User pause reason is preserved against a new NULL/User paused event.
+    db.sync_run_snapshot(&run_id, user_pause, at)
+        .await
+        .expect("user pause again");
+    assert!(
+        db.update_run_state_from_event(&run_id, 4, RunState::Paused, None, None, at)
+            .await
+            .expect("null paused event")
+    );
+    let user_paused = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(user_paused.pause_reason, Some(PauseReason::User));
+
+    // Direct resume marks the row running without touching last_event_seq; a
+    // stale pre-resume paused event below the fence and a reason-less/user
+    // paused event above it are both ignored.
+    assert!(
+        db.mark_run_resumed(&run_id, at)
+            .await
+            .expect("direct resume")
+    );
+    let running = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(running.state, RunState::Running);
+    assert_eq!(running.pause_reason, None);
+    assert_eq!(running.last_event_seq, 4);
+    assert!(
+        !db.update_run_state_from_event(
+            &run_id,
+            4,
+            RunState::Paused,
+            Some(PauseReason::User),
+            None,
+            at,
+        )
+        .await
+        .expect("lower-seq paused event")
+    );
+    assert!(
+        !db.update_run_state_from_event(
+            &run_id,
+            3,
+            RunState::Paused,
+            Some(PauseReason::User),
+            None,
+            at,
+        )
+        .await
+        .expect("older paused event after resume")
+    );
+    assert!(
+        !db.update_run_state_from_event(&run_id, 4, RunState::Paused, None, None, at)
+            .await
+            .expect("equal-seq null paused event after resume")
+    );
+    let still_running = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(still_running.state, RunState::Running);
+    assert_eq!(still_running.last_event_seq, 4);
+
+    // Newer resumed state/progress events apply and advance the fence.
+    assert!(
+        db.update_run_state_from_event(&run_id, 5, RunState::Running, None, None, at)
+            .await
+            .expect("newer running event")
+    );
+    assert!(
+        db.update_run_progress(&run_id, 6, progress(5))
+            .await
+            .expect("newer progress event")
+    );
+    let resumed = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(resumed.state, RunState::Running);
+    assert_eq!(resumed.progress.done, 5);
+    assert_eq!(resumed.last_event_seq, 6);
+
+    // A storage-error paused event still pauses a running row.
+    assert!(
+        db.update_run_state_from_event(
+            &run_id,
+            7,
+            RunState::Paused,
+            Some(PauseReason::StorageError),
+            Some("disk full"),
+            at,
+        )
+        .await
+        .expect("storage pause while running")
+    );
+    let paused = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pause_reason, Some(PauseReason::StorageError));
+
+    // Progress and finish fencing.
+    assert!(
+        !db.update_run_progress(&run_id, 7, progress(99))
+            .await
+            .expect("stale progress")
+    );
+    assert!(
+        !db.finish_run_from_event(&run_id, 7, RunState::Completed, progress(99), at)
+            .await
+            .expect("stale terminal finish")
+    );
+    assert!(
+        db.finish_run_from_event(&run_id, 8, RunState::Completed, progress(5), at)
+            .await
+            .expect("newer finish")
+    );
+    let finished = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(finished.state, RunState::Completed);
+    assert_eq!(finished.progress.done, 5);
+    assert_eq!(finished.last_event_seq, 8);
 }

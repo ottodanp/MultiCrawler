@@ -71,7 +71,8 @@ pub struct StartRunResult {
 }
 
 /// Request fields for `start_run`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StartRunRequest {
     pub site_id: String,
     pub per_site_concurrency: Option<u32>,
