@@ -88,10 +88,7 @@ impl RunManager {
         let mut items = Vec::with_capacity(rows.len());
         for stored in rows {
             let mut summary = RunSummary::from(stored);
-            if let Some(handle) = self.active_handle(&summary.run_id) {
-                let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
-                summary.overlay_snapshot(&snapshot);
-            }
+            self.overlay_run_snapshot(&mut summary).await?;
             items.push(summary);
         }
         Ok(RunPage { items, next_cursor })

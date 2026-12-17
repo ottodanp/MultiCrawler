@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use multicrawler_crawler::{PauseReason, PendingVerification, RunProgress, RunSnapshot, RunState};
+use multicrawler_crawler::{
+    PauseReason, PendingVerification, RunProgress, RunSnapshot, RunState, VerificationOutcome,
+};
 use rusqlite::Connection;
 
 use crate::error::CmdError;
@@ -455,6 +457,50 @@ impl AppDb {
         let run_id = run_id.to_owned();
         self.call(move |connection| runs::update_run_progress(connection, &run_id, seq, &progress))
             .await
+    }
+
+    /// Mirror a verification-required event with `seq` fencing.
+    pub async fn update_run_verification_required(
+        &self,
+        run_id: &str,
+        seq: u64,
+        pending: PendingVerification,
+    ) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        self.call(move |connection| {
+            runs::update_run_verification_required(connection, &run_id, seq, &pending)
+        })
+        .await
+    }
+
+    /// Mirror a verification-resolved event with `seq` fencing.
+    pub async fn update_run_verification_resolved(
+        &self,
+        run_id: &str,
+        seq: u64,
+        host: &str,
+        outcome: VerificationOutcome,
+    ) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let host = host.to_owned();
+        self.call(move |connection| {
+            runs::update_run_verification_resolved(connection, &run_id, seq, &host, outcome)
+        })
+        .await
+    }
+
+    /// Directly clear a pending verification record for one excluded host.
+    pub async fn clear_pending_verification_for_host(
+        &self,
+        run_id: &str,
+        host: &str,
+    ) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let host = host.to_owned();
+        self.call(move |connection| {
+            runs::clear_pending_verification_for_host(connection, &run_id, &host)
+        })
+        .await
     }
 
     /// Mirror a terminal run-finished event into the app database using `seq` fencing.

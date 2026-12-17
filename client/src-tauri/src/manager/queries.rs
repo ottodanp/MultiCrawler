@@ -133,6 +133,18 @@ impl RunManager {
                 field: Some("run_id".to_owned()),
             });
         };
-        handle.exclude_subdomain(host).await.map_err(CmdError::from)
+        let record = handle
+            .exclude_subdomain(host)
+            .await
+            .map_err(CmdError::from)?;
+        // The crawler supervisor has already acknowledged closing any visible
+        // verification browser; clear the app-DB pending record for this host
+        // synchronously so the follow-up command sees a closed verification
+        // flow without waiting for event-pump delivery.
+        self.inner
+            .db
+            .clear_pending_verification_for_host(run_id, host)
+            .await?;
+        Ok(record)
     }
 }

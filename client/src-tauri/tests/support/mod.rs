@@ -69,6 +69,7 @@ struct TestRoute {
     content_type: String,
     body: String,
     location: Option<String>,
+    headers: Vec<(String, String)>,
     delay: Option<Duration>,
 }
 
@@ -242,6 +243,9 @@ impl TestServer {
                         if let Some(location) = route.location {
                             headers.push_str(&format!("Location: {location}\r\n"));
                         }
+                        for (name, value) in &route.headers {
+                            headers.push_str(&format!("{name}: {value}\r\n"));
+                        }
                         headers.push_str("Connection: close\r\n\r\n");
                         let response = format!("{headers}{}", route.body);
                         let _ = socket.write_all(response.as_bytes()).await;
@@ -304,6 +308,7 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: body.to_owned(),
                 location: None,
+                headers: Vec::new(),
                 delay: None,
             },
         );
@@ -318,6 +323,7 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: body.to_owned(),
                 location: None,
+                headers: Vec::new(),
                 delay: Some(delay),
             },
         );
@@ -332,6 +338,7 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: String::new(),
                 location: Some(location.to_owned()),
+                headers: Vec::new(),
                 delay: None,
             },
         );
@@ -346,6 +353,32 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: body.to_owned(),
                 location: None,
+                headers: Vec::new(),
+                delay: None,
+            },
+        );
+    }
+
+    pub fn set_response(
+        &self,
+        host: &str,
+        path: &str,
+        status: u16,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) {
+        self.set_route(
+            host,
+            path,
+            TestRoute {
+                status,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                body: body.to_owned(),
+                location: None,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
                 delay: None,
             },
         );

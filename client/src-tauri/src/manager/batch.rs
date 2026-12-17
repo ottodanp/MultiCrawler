@@ -499,10 +499,7 @@ impl RunManager {
         let mut runs = Vec::with_capacity(stored.runs.len());
         for stored_run in stored.runs {
             let mut summary = RunSummary::from(stored_run);
-            if let Some(handle) = self.active_handle(&summary.run_id) {
-                let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
-                summary.overlay_snapshot(&snapshot);
-            }
+            self.overlay_run_snapshot(&mut summary).await?;
             runs.push(summary);
         }
         let counts = counts_from_summaries(&runs);

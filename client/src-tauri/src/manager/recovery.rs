@@ -123,7 +123,7 @@ fn reconcile_row(db: &AppDb, row: StoredRun) {
                 snapshot.error_summary.clone(),
                 true,
                 true,
-                snapshot.pending_verification.clone(),
+                None,
             )
         } else if snapshot.state == RunState::Paused || row.state == RunState::Paused {
             let pause_reason = if row.state == RunState::Paused {

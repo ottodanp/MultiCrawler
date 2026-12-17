@@ -1,5 +1,6 @@
 use multicrawler_crawler::{
     PauseReason, PendingVerification, RunConfigSnapshot, RunProgress, RunSnapshot, RunState,
+    VerificationOutcome,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -711,6 +712,9 @@ pub(crate) fn update_run_state_from_event(
                  pause_reason = ?3,
                  error_summary = ?4,
                  last_event_seq = ?5,
+                 pending_verification_json = CASE
+                     WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                     THEN NULL ELSE pending_verification_json END,
                  started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?6 ELSE started_at END,
                  finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
                                     THEN COALESCE(finished_at, ?6) ELSE finished_at END
@@ -759,6 +763,97 @@ pub(crate) fn update_run_progress(
                 storage_count(progress.active_hosts),
                 seq,
             ],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn update_run_verification_required(
+    conn: &Connection,
+    run_id: &str,
+    seq: u64,
+    pending: &PendingVerification,
+) -> Result<bool, CmdError> {
+    let pending_json = serde_json::to_string(pending).map_err(|error| {
+        storage_error(format!("failed to serialize pending verification: {error}"))
+    })?;
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let changed = conn
+        .execute(
+            "UPDATE runs SET
+                 pending_verification_json = ?2,
+                 last_event_seq = ?3
+             WHERE run_id = ?1
+               AND ?3 > last_event_seq
+               AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
+            params![run_id, pending_json, seq],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn update_run_verification_resolved(
+    conn: &Connection,
+    run_id: &str,
+    seq: u64,
+    _host: &str,
+    outcome: VerificationOutcome,
+) -> Result<bool, CmdError> {
+    let clear_pending = i64::from(outcome != VerificationOutcome::Failed);
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let changed = conn
+        .execute(
+            "UPDATE runs SET
+                 pending_verification_json = CASE
+                     WHEN ?2 = 1 THEN NULL ELSE pending_verification_json END,
+                 last_event_seq = ?3
+             WHERE run_id = ?1
+               AND ?3 > last_event_seq
+               AND (?2 = 1
+                    OR state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed'))",
+            params![run_id, clear_pending, seq],
+        )
+        .map_err(storage_error)?;
+    Ok(changed > 0)
+}
+
+fn normalized_pending_host(host: &str) -> String {
+    let mut normalized = host.trim().to_ascii_lowercase();
+    if let Some(stripped) = normalized.strip_suffix('.') {
+        normalized = stripped.to_owned();
+    }
+    normalized
+}
+
+pub(crate) fn clear_pending_verification_for_host(
+    conn: &Connection,
+    run_id: &str,
+    host: &str,
+) -> Result<bool, CmdError> {
+    let pending_raw: Option<String> = conn
+        .query_row(
+            "SELECT pending_verification_json FROM runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(storage_error)?
+        .flatten();
+    let Some(raw) = pending_raw else {
+        return Ok(false);
+    };
+    let Ok(pending) = serde_json::from_str::<PendingVerification>(&raw) else {
+        return Ok(false);
+    };
+    if normalized_pending_host(&pending.host) != normalized_pending_host(host) {
+        return Ok(false);
+    }
+    let changed = conn
+        .execute(
+            "UPDATE runs SET pending_verification_json = NULL
+             WHERE run_id = ?1
+               AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
+            params![run_id],
         )
         .map_err(storage_error)?;
     Ok(changed > 0)
@@ -826,7 +921,9 @@ pub(crate) fn sync_run_snapshot(
              error_summary = ?4,
              queued = ?5, in_flight = ?6, done = ?7, failed = ?8, skipped = ?9,
              excluded = ?10, pages_per_second = ?11, active_hosts = ?12,
-             pending_verification_json = ?13,
+             pending_verification_json = CASE
+                 WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                 THEN NULL ELSE ?13 END,
              started_at = CASE WHEN ?2 <> 'queued' AND started_at IS NULL THEN ?14 ELSE started_at END,
              finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
                                 THEN COALESCE(finished_at, ?14) ELSE finished_at END

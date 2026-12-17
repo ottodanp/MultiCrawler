@@ -12,6 +12,7 @@ pub mod session;
 pub mod settings;
 pub mod sites;
 pub mod subdomains;
+pub mod verification;
 
 use crate::app_info::{AppInfo, app_info};
 

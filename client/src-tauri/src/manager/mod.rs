@@ -7,6 +7,7 @@ pub mod lifecycle;
 pub mod queries;
 pub mod recovery;
 pub mod run_handle;
+pub mod verification;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use multicrawler_crawler::{
-    CrawlHandle, LogPage, RequestGate, RunConfigSnapshot, RunEvent, RunProgress, RunReader,
-    RunState,
+    CrawlHandle, LogPage, PendingVerification, RequestGate, RunConfigSnapshot, RunEvent,
+    RunProgress, RunReader, RunState,
 };
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
@@ -199,6 +200,33 @@ impl RunManager {
         let _ = self.inner.batch_progress_tx.send(vec![run_id.to_owned()]);
     }
 
+    /// Overlay the authoritative live snapshot (active handle) or best-effort
+    /// crawler store snapshot (RunReader) onto a run summary. Missing/corrupt
+    /// stores leave the app-DB summary untouched so history stays visible.
+    pub(super) async fn overlay_run_snapshot(
+        &self,
+        summary: &mut RunSummary,
+    ) -> Result<(), CmdError> {
+        if let Some(handle) = self.active_handle(&summary.run_id) {
+            let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
+            summary.overlay_snapshot(&snapshot);
+            return Ok(());
+        }
+        if summary.state.is_terminal() {
+            return Ok(());
+        }
+        if let Ok(reader) = RunReader::open(Path::new(&summary.output_dir))
+            && let Ok(snapshot) = reader.snapshot()
+        {
+            // Reconciled app-DB state/pause_reason stays authoritative for
+            // inactive rows (for example interrupted after a crash), while
+            // progress and pending verification are refreshed from run.db.
+            summary.progress = snapshot.progress;
+            summary.pending_verification = snapshot.pending_verification;
+        }
+        Ok(())
+    }
+
     pub(super) async fn stored_run_or_not_found(
         &self,
         run_id: &str,
@@ -291,19 +319,8 @@ impl RunManager {
             .get_run(run_id)
             .await?
             .ok_or_else(|| run_not_found(run_id))?;
-        let handle = {
-            let active = self
-                .inner
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.get(run_id).map(|run| run.handle.clone())
-        };
         let mut summary = RunSummary::from(stored);
-        if let Some(handle) = handle {
-            let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
-            summary.overlay_snapshot(&snapshot);
-        }
+        self.overlay_run_snapshot(&mut summary).await?;
         Ok(summary)
     }
 
@@ -597,10 +614,37 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
             db.finish_run_from_event(run_id, *seq, *state, progress.clone(), &at)
                 .await?;
         }
+        AppEvent::VerificationRequired {
+            run_id,
+            seq,
+            host,
+            origin,
+            attempt,
+            reason,
+        } => {
+            db.update_run_verification_required(
+                run_id,
+                *seq,
+                PendingVerification {
+                    host: host.clone(),
+                    origin: origin.clone(),
+                    attempt: *attempt,
+                    reason: *reason,
+                },
+            )
+            .await?;
+        }
+        AppEvent::VerificationResolved {
+            run_id,
+            seq,
+            host,
+            outcome,
+        } => {
+            db.update_run_verification_resolved(run_id, *seq, host, *outcome)
+                .await?;
+        }
         AppEvent::RunLog { .. }
         | AppEvent::RunDataChanged { .. }
-        | AppEvent::VerificationRequired { .. }
-        | AppEvent::VerificationResolved { .. }
         | AppEvent::BatchProgress { .. } => {}
     }
     Ok(())
