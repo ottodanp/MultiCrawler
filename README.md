@@ -10,6 +10,43 @@ Stages 0–5 are implemented on `main` and gate-verified: the Tauri desktop shel
 
 Project knowledge: [documentation index](docs/README.md), [current project state — read first](docs/project/current-state.md), [orchestration handbook](docs/project/orchestration-handbook.md), [roadmap and status](docs/project/roadmap.md), [decision log](docs/project/decisions.md), [known issues and risks](docs/project/known-issues.md), [test results by stage](docs/test-results/README.md), and the [AI Software Development Constitution](docs/project/ai-software-development-constitution.md).
 
+## Tutorial: Build and Run the Installer
+
+This walkthrough builds the Windows desktop app and its NSIS installer from a clean checkout. It assumes Windows 10/11 x64, Rust 1.92+ with the MSVC toolchain, and Node.js 24 / npm 12. Run every command from the repository root in PowerShell (use `npm.cmd` so PowerShell does not block `npm.ps1`).
+
+```powershell
+# 1. Install frontend dependencies and build the static export that Tauri embeds
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+
+# 2. Install client dependencies
+npm.cmd --prefix client ci
+
+# 3. Build the release app and NSIS installer
+#    (the beforeBuildCommand also refreshes frontend/out)
+npm.cmd --prefix client run build
+
+# 4. Run the installer (double-clicking it also works)
+Start-Process ".\client\src-tauri\target\release\bundle\nsis\MultiCrawler_0.1.0_x64-setup.exe"
+```
+
+The installer is written to `client/src-tauri/target/release/bundle/nsis/` and is per-user (`currentUser`), so it needs no admin rights. It is unsigned at this stage, so Windows SmartScreen may warn; choose **More info → Run anyway** if you trust the local build. Launch MultiCrawler from the shortcut the installer creates after installation.
+
+To update an existing installation, close MultiCrawler and run the newly built installer again; your settings, app data, and crawl outputs are preserved. There is no automatic updater.
+
+Optional development commands:
+
+```powershell
+# Run the app in development mode (Next.js dev server + Tauri)
+npm.cmd --prefix client run dev
+
+# Build only the debug executable, without an installer
+npm.cmd --prefix client run build:debug
+# binary: client/src-tauri/target/debug/multicrawler-client.exe
+```
+
+The first release build may need network access to download Tauri's NSIS and offline WebView2 build tools; the resulting installer embeds the WebView2 offline runtime and is about 293 MiB. The release build itself still needs network/cached tools, but the installed app can run without a separate WebView2 download.
+
 ## Branches
 
 | Branch | Owns | Plan |
