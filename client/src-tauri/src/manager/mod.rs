@@ -7,6 +7,7 @@ pub mod lifecycle;
 pub mod queries;
 pub mod recovery;
 pub mod run_handle;
+pub mod settings;
 pub mod verification;
 
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,7 @@ use crate::secrets::{SecretStore, default_local_data_root};
 pub use batch::{BatchSummary, StartBatchRequest, StartBatchResult};
 pub use history::RunPage;
 pub use run_handle::{RunSummary, StartRunRequest, StartRunResult};
+pub use settings::{NativeOutputRootPicker, OutputRootChoice, OutputRootPicker};
 
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
 const MIN_PER_SITE_CONCURRENCY: u32 = 1;

@@ -98,7 +98,7 @@ pub(crate) fn read_settings(conn: &Connection) -> Result<AppSettings, CmdError> 
     })
 }
 
-/// Persist both app settings rows.
+/// Persist both app settings rows atomically.
 pub(crate) fn write_settings(conn: &Connection, settings: &AppSettings) -> Result<(), CmdError> {
     let output_root = settings.output_root.trim();
     if output_root.is_empty() {
@@ -107,13 +107,16 @@ pub(crate) fn write_settings(conn: &Connection, settings: &AppSettings) -> Resul
             "output_root is required",
         ));
     }
-    write_global_concurrency(conn, settings.global_concurrency)?;
-    conn.execute(
-        "INSERT INTO app_settings (key, value) VALUES ('output_root', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![output_root],
-    )
-    .map_err(storage_error)?;
+    let transaction = conn.unchecked_transaction().map_err(storage_error)?;
+    write_global_concurrency(&transaction, settings.global_concurrency)?;
+    transaction
+        .execute(
+            "INSERT INTO app_settings (key, value) VALUES ('output_root', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![output_root],
+        )
+        .map_err(storage_error)?;
+    transaction.commit().map_err(storage_error)?;
     Ok(())
 }
 

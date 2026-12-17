@@ -136,23 +136,9 @@ impl RunManager {
     }
 
     /// Retain a canonical directory chosen through `pick_output_root` for later
-    /// `start_run`/`start_batch`/settings validation. The picker UI lands in U8.
+    /// `start_run`/`start_batch`/settings validation.
     pub fn retain_output_root(&self, path: &Path) -> Result<PathBuf, CmdError> {
-        if !path.is_absolute() {
-            return Err(CmdError::validation(
-                "output_root",
-                "output_root must be an absolute directory",
-            ));
-        }
-        let canonical = fs::canonicalize(path).map_err(|_| {
-            CmdError::validation("output_root", "output_root must be an existing directory")
-        })?;
-        if !canonical.is_dir() {
-            return Err(CmdError::validation(
-                "output_root",
-                "output_root must be a directory",
-            ));
-        }
+        let canonical = canonical_existing_output_root(path)?;
         let mut retained = self
             .inner
             .retained_output_roots
@@ -557,7 +543,26 @@ fn validate_per_site_concurrency(limit: Option<u32>) -> Result<(), CmdError> {
     Ok(())
 }
 
-fn validate_global_concurrency(limit: Option<u32>) -> Result<(), CmdError> {
+pub(super) fn canonical_existing_output_root(path: &Path) -> Result<PathBuf, CmdError> {
+    if !path.is_absolute() {
+        return Err(CmdError::validation(
+            "output_root",
+            "output_root must be an absolute directory",
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|_| {
+        CmdError::validation("output_root", "output_root must be an existing directory")
+    })?;
+    if !canonical.is_dir() {
+        return Err(CmdError::validation(
+            "output_root",
+            "output_root must be a directory",
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(super) fn validate_global_concurrency(limit: Option<u32>) -> Result<(), CmdError> {
     if let Some(limit) = limit
         && !(MIN_GLOBAL_CONCURRENCY..=MAX_GLOBAL_CONCURRENCY).contains(&limit)
     {
