@@ -48,12 +48,6 @@ impl SecretStore {
         }
     }
 
-    /// Create a store rooted at the default local app data directory.
-    #[must_use]
-    pub fn default_local() -> Self {
-        Self::new(default_local_data_root())
-    }
-
     /// MultiCrawler local data directory (`%LOCALAPPDATA%\MultiCrawler`).
     #[must_use]
     pub fn root(&self) -> &Path {

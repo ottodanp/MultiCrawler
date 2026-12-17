@@ -10,10 +10,7 @@ use std::thread::JoinHandle;
 use rusqlite::{Connection, OpenFlags};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::{
-    FileListing, LinkPage, LinkQuery, LinkRow, MatchPage, MatchQuery, SubdomainList,
-    SubdomainRecord,
-};
+use crate::api::{FileListing, LinkPage, LinkQuery, LinkRow, MatchPage, MatchQuery, SubdomainList};
 use crate::clock::now_timestamp;
 use crate::config::{RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
@@ -388,11 +385,6 @@ impl Store {
         self.read(move |connection| queries::next_parked_at(connection, include_assets))
     }
 
-    /// Pending artifact paths to clean up during crash recovery.
-    pub fn pending_artifact_paths(&self) -> Result<Vec<queries::ArtifactPath>, CrawlError> {
-        self.read(queries::load_pending_artifact_paths)
-    }
-
     /// Pending artifact rows including artifact IDs for retry-safe cleanup.
     pub(crate) fn pending_artifact_cleanup_rows(
         &self,
@@ -458,13 +450,6 @@ impl Store {
     /// Load distinct HTTP origins present in the URL frontier.
     pub fn distinct_origins(&self) -> Result<Vec<String>, CrawlError> {
         self.read(queries::load_distinct_origins)
-    }
-
-    /// Load all persisted per-origin verification states.
-    pub fn origin_verifications(
-        &self,
-    ) -> Result<Vec<queries::OriginVerificationState>, CrawlError> {
-        self.read(queries::load_origin_verifications)
     }
 
     /// Complete a claimed URL if its lease token still matches.
@@ -595,11 +580,6 @@ impl Store {
         self.read(queries::load_links)
     }
 
-    /// Load all link edges classified under current exclusion policy.
-    pub fn links_classified(&self) -> Result<Vec<LinkRow>, CrawlError> {
-        self.read(queries::load_classified_links)
-    }
-
     /// Cursor-page classified links with search.
     pub fn query_links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
         self.read(move |connection| queries::query_links(connection, &query))
@@ -613,17 +593,6 @@ impl Store {
     /// Load active and excluded subdomain records.
     pub fn subdomains(&self) -> Result<SubdomainList, CrawlError> {
         self.read(queries::load_subdomains)
-    }
-
-    /// Load one subdomain record.
-    pub fn subdomain_record(
-        &self,
-        host: &str,
-        root_host: &str,
-    ) -> Result<SubdomainRecord, CrawlError> {
-        let host = host.to_owned();
-        let root_host = root_host.to_owned();
-        self.read(move |connection| queries::load_subdomain_record(connection, &host, &root_host))
     }
 
     /// Exclude one exact host in a single transaction.
@@ -656,11 +625,6 @@ impl Store {
     pub async fn cache_robots(&self, cached: CachedRobots) -> Result<(), CrawlError> {
         self.write(move |connection| queries::upsert_robots_cache(connection, &cached))
             .await
-    }
-
-    /// Load committed artifact metadata for manifest generation.
-    pub fn committed_artifacts(&self) -> Result<Vec<ArtifactFile>, CrawlError> {
-        self.read(queries::load_committed_artifacts)
     }
 
     /// Reserve a collision-free mirror path for a URL and artifact kind.

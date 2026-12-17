@@ -11,9 +11,7 @@ use encoding_rs::{Encoding, UTF_8};
 use regex::{Regex, RegexSet};
 
 use crate::api::MatchRow;
-use crate::config::{
-    MAX_PATTERN_BYTES, MAX_REGEX_COMPILED_BYTES, PatternKind, PatternSet, compile_bounded_regex,
-};
+use crate::config::{MAX_REGEX_COMPILED_BYTES, PatternKind, PatternSet, compile_bounded_regex};
 use crate::error::CrawlError;
 
 /// Maximum matches recorded for one pattern on one page.
@@ -22,17 +20,10 @@ pub const MAX_MATCHES_PER_PATTERN: usize = 50;
 pub const MAX_MATCHES_PER_PAGE: usize = 500;
 /// Maximum decoded text prefix scanned per page (5 MiB).
 pub const MAX_SCAN_TEXT_BYTES: usize = 5 * 1024 * 1024;
-/// Maximum literal patterns allowed in one pattern set.
-pub const MAX_LITERAL_PATTERNS: usize = crate::config::MAX_LITERAL_PATTERNS_PER_SET;
-/// Maximum regex patterns allowed in one pattern set.
-pub const MAX_REGEX_PATTERNS: usize = crate::config::MAX_REGEX_PATTERNS_PER_SET;
 /// Characters of context kept on each side of a match before collapsing.
 pub const CONTEXT_SURROUND_CHARS: usize = 60;
 /// Hard character cap for a context snippet.
 pub const MAX_CONTEXT_CHARS: usize = 300;
-
-/// Maximum pattern length in bytes.
-pub const MAX_PATTERN_LENGTH: usize = MAX_PATTERN_BYTES;
 
 /// Outcome recorded for one page's flag scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -555,29 +546,6 @@ fn scan_html_representation(
         result.outcome = Some(ScanOutcome::Partial);
     }
     result
-}
-
-/// Scan an already-decoded plain-text selected representation.
-#[must_use]
-pub fn scan_text_page(
-    compiled: &CompiledPatternSets,
-    url: &str,
-    host: &str,
-    text: &str,
-) -> PageScanResult {
-    if compiled.is_empty() {
-        return PageScanResult::default();
-    }
-    if looks_binary(text) {
-        return PageScanResult {
-            matches: Vec::new(),
-            outcome: Some(ScanOutcome::NonText),
-            truncated: false,
-            encoding: None,
-            replacement_chars: false,
-        };
-    }
-    scan_text_inner(compiled, url, host, text)
 }
 
 fn scan_text_inner(

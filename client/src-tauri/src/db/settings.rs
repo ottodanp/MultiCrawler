@@ -40,15 +40,6 @@ pub fn default_output_root() -> String {
     }
 }
 
-/// Contract setting defaults for a fresh or missing row.
-#[must_use]
-pub fn contract_default_settings() -> AppSettings {
-    AppSettings {
-        output_root: default_output_root(),
-        global_concurrency: DEFAULT_GLOBAL_CONCURRENCY,
-    }
-}
-
 /// Read settings from `app_settings`, falling back to contract defaults when rows are missing.
 pub(crate) fn read_settings(conn: &Connection) -> Result<AppSettings, CmdError> {
     let output_root: Option<String> = conn

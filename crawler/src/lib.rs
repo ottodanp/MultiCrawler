@@ -52,7 +52,7 @@ pub use events::{
 };
 pub use gate::{RequestGate, RequestPermit};
 #[doc(hidden)]
-pub use test_hooks::{TestHook, TestHookAction, TestHookGuard, clear_test_hook, install_test_hook};
+pub use test_hooks::{TestHook, TestHookAction, TestHookGuard, install_test_hook};
 pub use url_scope::{
     PSL_SNAPSHOT_DATE, PSL_VERSION, Scope, ScopeInfo, host_in_scope, is_in_scope,
     normalize_root_url, normalize_root_url_string, registrable_domain, registrable_domain_for_host,

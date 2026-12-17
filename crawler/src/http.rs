@@ -53,16 +53,6 @@ pub fn register_test_host_override(host: &str, addr: SocketAddr) {
     }
 }
 
-/// Remove all fixture-server host overrides.
-#[doc(hidden)]
-pub fn clear_test_host_overrides() {
-    if let Some(overrides) = TEST_HOST_OVERRIDES.get()
-        && let Ok(mut map) = overrides.write()
-    {
-        map.clear();
-    }
-}
-
 /// Build a no-proxy HTTP client honoring registered loopback fixture overrides.
 #[doc(hidden)]
 pub fn build_test_http_client() -> Result<reqwest::Client, CrawlError> {

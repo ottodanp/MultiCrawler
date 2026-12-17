@@ -56,14 +56,6 @@ pub fn install_test_hook(hook: TestHook) -> TestHookGuard {
     TestHookGuard { id }
 }
 
-/// Clear every installed test point hook.
-#[doc(hidden)]
-pub fn clear_test_hook() {
-    if let Ok(mut hooks) = registry().lock() {
-        hooks.clear();
-    }
-}
-
 pub(crate) fn point(name: &str, context: &str) -> Result<(), CrawlError> {
     let hooks: Vec<TestHook> = registry()
         .lock()

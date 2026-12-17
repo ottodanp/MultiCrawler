@@ -9,9 +9,6 @@ use crate::store::{ClaimedUrl, Store};
 
 use super::publish::{StageOutcome, stage_artifact};
 
-/// Directory holding mirrored representations and assets.
-pub const MIRROR_DIRECTORY: &str = "mirror";
-
 /// Stage the selected page representation through the collision ledger.
 pub async fn stage_mirrored_page(
     store: &Store,

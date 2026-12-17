@@ -1202,29 +1202,6 @@ pub fn next_parked_at(
     Ok(value)
 }
 
-/// Pending artifact paths that must be deleted during crash recovery.
-pub fn load_pending_artifact_paths(conn: &Connection) -> Result<Vec<ArtifactPath>, CrawlError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT relative_path, temp_path FROM artifacts
-             WHERE state = 'pending' ORDER BY id ASC",
-        )
-        .map_err(storage_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(ArtifactPath {
-                relative_path: row.get(0)?,
-                temp_path: row.get(1)?,
-            })
-        })
-        .map_err(storage_error)?;
-    let mut paths = Vec::new();
-    for row in rows {
-        paths.push(row.map_err(storage_error)?);
-    }
-    Ok(paths)
-}
-
 /// Mark all pending artifact rows removed during crash recovery.
 pub fn mark_pending_artifacts_removed(conn: &Connection) -> Result<u64, CrawlError> {
     let changed = conn
@@ -1427,37 +1404,6 @@ pub fn load_distinct_origins(conn: &Connection) -> Result<Vec<String>, CrawlErro
     let mut origins: Vec<String> = origins.into_iter().collect();
     origins.sort();
     Ok(origins)
-}
-
-/// Load all persisted per-origin verification states.
-pub fn load_origin_verifications(
-    conn: &Connection,
-) -> Result<Vec<OriginVerificationState>, CrawlError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT origin, host, consecutive_attempts, browser_only, blocked_challenge
-             FROM origin_verification ORDER BY origin ASC",
-        )
-        .map_err(storage_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            let attempts: i64 = row.get(2)?;
-            let browser_only: i64 = row.get(3)?;
-            let blocked: i64 = row.get(4)?;
-            Ok(OriginVerificationState {
-                origin: row.get(0)?,
-                host: row.get(1)?,
-                consecutive_attempts: attempts.clamp(0, i64::from(u8::MAX)) as u8,
-                browser_only: browser_only != 0,
-                blocked_challenge: blocked != 0,
-            })
-        })
-        .map_err(storage_error)?;
-    let mut states = Vec::new();
-    for row in rows {
-        states.push(row.map_err(storage_error)?);
-    }
-    Ok(states)
 }
 
 /// Atomically commit a fenced page completion, its link edges, and discovered URLs.
@@ -2541,81 +2487,6 @@ fn with_read_snapshot<T>(
             Err(error)
         }
     }
-}
-
-/// Load classified link rows in discovery order.
-pub fn load_classified_links(conn: &Connection) -> Result<Vec<LinkRow>, CrawlError> {
-    with_read_snapshot(conn, |conn| {
-        load_classified_links_with_id(conn)
-            .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
-    })
-}
-
-fn load_classified_links_with_id(conn: &Connection) -> Result<Vec<(i64, LinkRow)>, CrawlError> {
-    let run = load_run(conn)?;
-    let scope_info = ScopeInfo {
-        registrable_domain: run.registrable_domain,
-        scope: run.scope,
-    };
-    let excluded_hosts = load_excluded_hosts(conn)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT id, source_url, target_url, anchor_text, kind, source_host,
-                    target_host, source_depth, exclusion_reason
-             FROM links ORDER BY id ASC",
-        )
-        .map_err(storage_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<String>>(8)?,
-            ))
-        })
-        .map_err(storage_error)?;
-    let mut links = Vec::new();
-    for row in rows {
-        let (
-            id,
-            source_url,
-            target_url,
-            anchor_text,
-            kind,
-            source_host,
-            target_host,
-            source_depth,
-            exclusion_reason,
-        ) = row.map_err(storage_error)?;
-        let kind =
-            LinkKind::parse(&kind).ok_or_else(|| corrupt(format!("unknown link kind {kind}")))?;
-        let exclusion_reason = match exclusion_reason {
-            Some(value) => Some(
-                ExclusionReason::parse(&value)
-                    .ok_or_else(|| corrupt(format!("unknown exclusion reason {value}")))?,
-            ),
-            None => None,
-        };
-        let mut link = LinkRow {
-            source_url,
-            target_url,
-            anchor_text,
-            kind,
-            source_host,
-            target_host,
-            source_depth: source_depth.max(0) as u32,
-            exclusion_reason,
-        };
-        let _ = classify_link_policy(&mut link, &scope_info, &excluded_hosts);
-        links.push((id, link));
-    }
-    Ok(links)
 }
 
 /// Cursor-page classified links with optional search over source, target, and anchor text.
