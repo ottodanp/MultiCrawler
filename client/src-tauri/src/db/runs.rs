@@ -128,6 +128,9 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredRun> {
     let state_raw: String = row.get(7)?;
     let pause_reason_raw: Option<String> = row.get(8)?;
     let error_summary: Option<String> = row.get(9)?;
+    // Live telemetry counters are not persisted in the app-DB schema; inactive
+    // and historical rows report 0 per contract while active overlays use the
+    // crawler snapshot directly.
     let progress = RunProgress {
         queued: count_from_row(row, 10)?,
         in_flight: count_from_row(row, 11)?,
@@ -137,6 +140,9 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredRun> {
         excluded: count_from_row(row, 15)?,
         pages_per_second: row.get(16)?,
         active_hosts: count_from_row(row, 17)?,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     };
     let pending_raw: Option<String> = row.get(18)?;
     let config_json: String = row.get(19)?;

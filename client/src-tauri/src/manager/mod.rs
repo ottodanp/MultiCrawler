@@ -629,6 +629,7 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
         AppEvent::RunProgress {
             run_id,
             seq,
+            state: _,
             queued,
             in_flight,
             done,
@@ -637,8 +638,12 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
             excluded,
             pages_per_second,
             active_hosts,
-            ..
+            in_flight_requests,
+            downloaded_bytes,
+            uploaded_bytes,
         } => {
+            // App-DB progress updates only persist the durable counters below;
+            // live-only telemetry fields are ignored without a schema change.
             db.update_run_progress(
                 run_id,
                 *seq,
@@ -651,6 +656,9 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> 
                     excluded: *excluded,
                     pages_per_second: *pages_per_second,
                     active_hosts: *active_hosts,
+                    in_flight_requests: *in_flight_requests,
+                    downloaded_bytes: *downloaded_bytes,
+                    uploaded_bytes: *uploaded_bytes,
                 },
             )
             .await?;

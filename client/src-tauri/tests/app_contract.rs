@@ -391,3 +391,84 @@ fn command_request_and_response_dtos_serialize_snake_case_optional_fields() {
         })
     );
 }
+
+#[test]
+fn run_progress_and_summary_json_include_live_telemetry_fields() {
+    use multicrawler_client_lib::manager::run_handle::RunSummary;
+    use multicrawler_crawler::{RunProgress, RunState};
+
+    let progress = RunProgress {
+        queued: 2,
+        in_flight: 1,
+        done: 3,
+        failed: 4,
+        skipped: 5,
+        excluded: 6,
+        pages_per_second: Some(1.25),
+        active_hosts: 2,
+        in_flight_requests: 7,
+        downloaded_bytes: 4096,
+        uploaded_bytes: 1024,
+    };
+    assert_eq!(
+        serde_json::to_value(&progress).expect("RunProgress JSON"),
+        json!({
+            "queued": 2,
+            "in_flight": 1,
+            "done": 3,
+            "failed": 4,
+            "skipped": 5,
+            "excluded": 6,
+            "pages_per_second": 1.25,
+            "active_hosts": 2,
+            "in_flight_requests": 7,
+            "downloaded_bytes": 4096,
+            "uploaded_bytes": 1024,
+        })
+    );
+
+    let summary = RunSummary {
+        run_id: "run-contract".to_owned(),
+        batch_id: "batch-contract".to_owned(),
+        site_id: "site-contract".to_owned(),
+        site_name: "Contract Site".to_owned(),
+        root_url: "http://127.0.0.1/".to_owned(),
+        registrable_domain: "127.0.0.1".to_owned(),
+        output_dir: "C:/outputs/run-contract".to_owned(),
+        state: RunState::Completed,
+        pause_reason: None,
+        error_summary: None,
+        created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+        started_at: Some("2026-12-17T00:00:01.000Z".to_owned()),
+        finished_at: Some("2026-12-17T00:00:02.000Z".to_owned()),
+        progress: progress.clone(),
+        pending_verification: None,
+    };
+    let serialized = serde_json::to_value(&summary).expect("RunSummary JSON");
+    assert_eq!(
+        serialized["progress"],
+        serde_json::to_value(&progress).expect("RunProgress JSON")
+    );
+    let progress_keys: BTreeSet<&str> = serialized["progress"]
+        .as_object()
+        .expect("progress object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        progress_keys,
+        BTreeSet::from([
+            "queued",
+            "in_flight",
+            "done",
+            "failed",
+            "skipped",
+            "excluded",
+            "pages_per_second",
+            "active_hosts",
+            "in_flight_requests",
+            "downloaded_bytes",
+            "uploaded_bytes",
+        ])
+    );
+}

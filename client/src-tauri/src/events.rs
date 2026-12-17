@@ -38,6 +38,12 @@ pub enum AppEvent {
         excluded: u64,
         pages_per_second: Option<f64>,
         active_hosts: u64,
+        #[serde(default)]
+        in_flight_requests: u64,
+        #[serde(default)]
+        downloaded_bytes: u64,
+        #[serde(default)]
+        uploaded_bytes: u64,
     },
     RunLog {
         run_id: String,
@@ -116,6 +122,9 @@ pub fn map_run_event(event: RunEvent) -> AppEvent {
             excluded: progress.excluded,
             pages_per_second: progress.pages_per_second,
             active_hosts: progress.active_hosts,
+            in_flight_requests: progress.in_flight_requests,
+            downloaded_bytes: progress.downloaded_bytes,
+            uploaded_bytes: progress.uploaded_bytes,
         },
         RunEvent::RunLog {
             run_id,
@@ -257,6 +266,9 @@ impl EventPump {
                     excluded: progress.excluded,
                     pages_per_second: progress.pages_per_second,
                     active_hosts: progress.active_hosts,
+                    in_flight_requests: progress.in_flight_requests,
+                    downloaded_bytes: progress.downloaded_bytes,
+                    uploaded_bytes: progress.uploaded_bytes,
                 };
                 let pending = self.pending.entry(run_id).or_default();
                 pending.progress = Some((seq, mapped));

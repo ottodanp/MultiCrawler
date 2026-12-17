@@ -11,9 +11,10 @@ use multicrawler_client_lib::error::CmdError;
 use multicrawler_client_lib::events::{AppEvent, EVENT_FLUSH_INTERVAL, EventPump, map_run_event};
 use multicrawler_client_lib::manager::run_handle::{RunSummary, StartRunRequest};
 use multicrawler_client_lib::manager::{FolderOpener, RunManager};
+use multicrawler_crawler::http::register_test_host_override;
 use multicrawler_crawler::{
-    DataKind, JsMode, LogEntry, LogLevel, PSL_SNAPSHOT_DATE, PendingVerification, RequestGate,
-    RunEvent, RunProgress, RunState, Scope, VerificationOutcome, VerificationReason,
+    DataKind, JsMode, LogEntry, LogLevel, PSL_SNAPSHOT_DATE, PauseReason, PendingVerification,
+    RequestGate, RunEvent, RunProgress, RunState, Scope, VerificationOutcome, VerificationReason,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
@@ -150,6 +151,186 @@ fn log_entry(seq: u64) -> LogEntry {
         at: "2026-12-17T00:00:00.000Z".to_owned(),
         level: LogLevel::Info,
         message: format!("line {seq}"),
+    }
+}
+
+#[test]
+fn progress_and_finished_events_forward_live_telemetry_fields() {
+    let progress = RunProgress {
+        queued: 2,
+        in_flight: 1,
+        done: 3,
+        failed: 4,
+        skipped: 5,
+        excluded: 6,
+        pages_per_second: Some(1.25),
+        active_hosts: 2,
+        in_flight_requests: 3,
+        downloaded_bytes: 4096,
+        uploaded_bytes: 1024,
+    };
+    let progress_event = RunEvent::RunProgress {
+        run_id: "run-telemetry".to_owned(),
+        seq: 17,
+        state: RunState::Running,
+        progress: progress.clone(),
+    };
+    let mapped = map_run_event(progress_event.clone());
+    match &mapped {
+        AppEvent::RunProgress {
+            run_id,
+            seq,
+            state,
+            queued,
+            in_flight,
+            done,
+            failed,
+            skipped,
+            excluded,
+            pages_per_second,
+            active_hosts,
+            in_flight_requests,
+            downloaded_bytes,
+            uploaded_bytes,
+        } => {
+            assert_eq!(run_id, "run-telemetry");
+            assert_eq!(*seq, 17);
+            assert_eq!(*state, RunState::Running);
+            assert_eq!((*queued, *in_flight, *done), (2, 1, 3));
+            assert_eq!((*failed, *skipped, *excluded), (4, 5, 6));
+            assert_eq!(*pages_per_second, Some(1.25));
+            assert_eq!(*active_hosts, 2);
+            assert_eq!(
+                (*in_flight_requests, *downloaded_bytes, *uploaded_bytes),
+                (3, 4096, 1024)
+            );
+        }
+        other => panic!("unexpected mapped event: {other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(&mapped).expect("run_progress JSON"),
+        json!({
+            "type": "run_progress",
+            "run_id": "run-telemetry",
+            "seq": 17,
+            "state": "running",
+            "queued": 2,
+            "in_flight": 1,
+            "done": 3,
+            "failed": 4,
+            "skipped": 5,
+            "excluded": 6,
+            "pages_per_second": 1.25,
+            "active_hosts": 2,
+            "in_flight_requests": 3,
+            "downloaded_bytes": 4096,
+            "uploaded_bytes": 1024
+        })
+    );
+
+    // Coalescing keeps the latest telemetry and crawler-assigned seq.
+    let mut pump = EventPump::new();
+    assert!(pump.push(progress_event).is_empty());
+    let latest = RunProgress {
+        done: 7,
+        in_flight_requests: 1,
+        downloaded_bytes: 8192,
+        uploaded_bytes: 2048,
+        ..progress.clone()
+    };
+    assert!(
+        pump.push(RunEvent::RunProgress {
+            run_id: "run-telemetry".to_owned(),
+            seq: 18,
+            state: RunState::Running,
+            progress: latest,
+        })
+        .is_empty()
+    );
+    let flushed = pump.flush();
+    assert_eq!(flushed.len(), 1);
+    match &flushed[0] {
+        AppEvent::RunProgress {
+            seq,
+            done,
+            in_flight_requests,
+            downloaded_bytes,
+            uploaded_bytes,
+            ..
+        } => {
+            assert_eq!(*seq, 18);
+            assert_eq!(*done, 7);
+            assert_eq!(
+                (*in_flight_requests, *downloaded_bytes, *uploaded_bytes),
+                (1, 8192, 2048)
+            );
+        }
+        other => panic!("unexpected flushed event: {other:?}"),
+    }
+
+    // RunFinished carries final telemetry through the nested RunProgress JSON.
+    let finished = map_run_event(RunEvent::RunFinished {
+        run_id: "run-telemetry".to_owned(),
+        seq: 19,
+        state: RunState::Completed,
+        output_dir: PathBuf::from("C:/outputs/run-telemetry"),
+        progress: RunProgress {
+            in_flight_requests: 0,
+            downloaded_bytes: 12_000,
+            uploaded_bytes: 3_000,
+            ..progress
+        },
+    });
+    let finished_json = serde_json::to_value(&finished).expect("run_finished JSON");
+    assert_eq!(finished_json["type"], "run_finished");
+    assert_eq!(finished_json["seq"], 19);
+    assert_eq!(finished_json["progress"]["in_flight_requests"], 0);
+    assert_eq!(finished_json["progress"]["downloaded_bytes"], 12_000);
+    assert_eq!(finished_json["progress"]["uploaded_bytes"], 3_000);
+    assert_eq!(
+        key_set(&finished_json["progress"]),
+        strs(&[
+            "queued",
+            "in_flight",
+            "done",
+            "failed",
+            "skipped",
+            "excluded",
+            "pages_per_second",
+            "active_hosts",
+            "in_flight_requests",
+            "downloaded_bytes",
+            "uploaded_bytes",
+        ])
+    );
+
+    // Additive fields are optional for older producers and default to zero.
+    let legacy: AppEvent = serde_json::from_value(json!({
+        "type": "run_progress",
+        "run_id": "legacy-run",
+        "seq": 1,
+        "state": "running",
+        "queued": 1,
+        "in_flight": 0,
+        "done": 0,
+        "failed": 0,
+        "skipped": 0,
+        "excluded": 0,
+        "pages_per_second": null,
+        "active_hosts": 1
+    }))
+    .expect("legacy run_progress deserializes");
+    match legacy {
+        AppEvent::RunProgress {
+            in_flight_requests,
+            downloaded_bytes,
+            uploaded_bytes,
+            ..
+        } => assert_eq!(
+            (in_flight_requests, downloaded_bytes, uploaded_bytes),
+            (0, 0, 0)
+        ),
+        other => panic!("unexpected legacy event: {other:?}"),
     }
 }
 
@@ -380,10 +561,324 @@ async fn fixture_run_completes_with_directory_events_logs_and_immutable_snapshot
 }
 
 #[tokio::test]
+async fn active_queries_overlay_live_telemetry_and_completed_history_reports_zero() {
+    let server = TestServer::start().await;
+    let host = "127.0.0.1";
+    let root_body =
+        r#"<html><body><a href="/p0">p0</a><a href="/p1">p1</a><a href="/p2">p2</a></body></html>"#;
+    let child_bodies = [
+        "<html><body>telemetry child 0 payload</body></html>",
+        "<html><body>telemetry child 1 payload</body></html>",
+        "<html><body>telemetry child 2 payload</body></html>",
+    ];
+    server.set_page(host, "/", root_body);
+    for (index, body) in child_bodies.iter().enumerate() {
+        server.set_page_with_delay(
+            host,
+            &format!("/p{index}"),
+            body,
+            Duration::from_millis(2500),
+        );
+    }
+    let temp = TempDir::new("run-telemetry-live");
+    let (manager, _opener, _output_root, _db_path) = setup_manager(&temp).await;
+    let mut input = site_input("Telemetry Site", &format!("{}/", server.base_url()));
+    input.js_mode = JsMode::Never;
+    let site = manager.db().save_site(input).await.expect("save site");
+    let (capture, channel) = EventCapture::new();
+    manager.subscribe_events(channel);
+    let started = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            per_site_concurrency: Some(3),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start run");
+    let run_id = started.run.run_id.clone();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let live = loop {
+        let summary = manager.get_run(&run_id).await.expect("live run");
+        if summary.progress.in_flight_requests == 3 {
+            break summary;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected three live in-flight requests, last progress: {:?}",
+            summary.progress
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(live.state, RunState::Running);
+    assert_eq!(live.progress.in_flight_requests, 3);
+    assert_eq!(live.progress.in_flight, 3);
+    let root_len = root_body.len() as u64;
+    assert!(
+        live.progress.downloaded_bytes >= root_len,
+        "root body bytes must be counted before delayed children complete: {:?}",
+        live.progress
+    );
+    assert!(live.progress.uploaded_bytes > 0);
+    let live_downloaded = live.progress.downloaded_bytes;
+    let live_uploaded = live.progress.uploaded_bytes;
+
+    let batch = manager
+        .get_batch(&started.batch_id)
+        .await
+        .expect("active batch telemetry");
+    let member = batch
+        .runs
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .expect("active batch member");
+    assert_eq!(member.progress.in_flight_requests, 3);
+    assert_eq!(member.progress.downloaded_bytes, live_downloaded);
+    assert_eq!(member.progress.uploaded_bytes, live_uploaded);
+
+    let page = manager
+        .list_runs(None, None, None, Some(10))
+        .await
+        .expect("active list_runs telemetry");
+    let listed = page
+        .items
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .expect("active listed run");
+    assert_eq!(listed.progress.in_flight_requests, 3);
+    assert_eq!(listed.progress.downloaded_bytes, live_downloaded);
+    assert_eq!(listed.progress.uploaded_bytes, live_uploaded);
+
+    let finished = wait_for_terminal(&manager, &run_id).await;
+    assert_eq!(finished.state, RunState::Completed);
+    assert_eq!(finished.progress.done, 4);
+    let events = collect_until(
+        &capture,
+        |events| {
+            let run_events = events_for(events, &run_id);
+            run_events
+                .iter()
+                .any(|event| event["type"] == "run_finished" && event["state"] == "completed")
+                && run_events.iter().any(|event| {
+                    event["type"] == "run_progress"
+                        && event["in_flight_requests"]
+                            .as_u64()
+                            .is_some_and(|value| value > 0)
+                })
+        },
+        "live telemetry progress and run_finished events",
+    )
+    .await;
+    let live_progress_event = events_for(&events, &run_id)
+        .into_iter()
+        .find(|event| {
+            event["type"] == "run_progress"
+                && event["in_flight_requests"]
+                    .as_u64()
+                    .is_some_and(|value| value > 0)
+        })
+        .expect("active telemetry progress event");
+    assert_eq!(
+        key_set(live_progress_event),
+        strs(&[
+            "type",
+            "run_id",
+            "seq",
+            "state",
+            "queued",
+            "in_flight",
+            "done",
+            "failed",
+            "skipped",
+            "excluded",
+            "pages_per_second",
+            "active_hosts",
+            "in_flight_requests",
+            "downloaded_bytes",
+            "uploaded_bytes",
+        ])
+    );
+    assert!(live_progress_event["downloaded_bytes"].as_u64().is_some());
+    assert!(live_progress_event["uploaded_bytes"].as_u64().unwrap() > 0);
+    let finished_event = events_for(&events, &run_id)
+        .into_iter()
+        .find(|event| event["type"] == "run_finished")
+        .expect("run_finished event");
+    let expected_downloaded = root_body.len() as u64
+        + child_bodies
+            .iter()
+            .map(|body| body.len() as u64)
+            .sum::<u64>();
+    assert_eq!(finished_event["progress"]["in_flight_requests"], 0);
+    assert_eq!(
+        finished_event["progress"]["downloaded_bytes"],
+        expected_downloaded
+    );
+    assert!(
+        finished_event["progress"]["uploaded_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Once the run is terminal the app-DB stored history reports zero
+    // live-only telemetry while durable counters remain intact.
+    let stored_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let summary = manager.get_run(&run_id).await.expect("completed summary");
+        if summary.state == RunState::Completed
+            && summary.progress.in_flight_requests == 0
+            && summary.progress.downloaded_bytes == 0
+            && summary.progress.uploaded_bytes == 0
+        {
+            assert_eq!(summary.progress.done, 4);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < stored_deadline,
+            "completed stored summary must report zero telemetry: {:?}",
+            summary.progress
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stored = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored row read")
+        .expect("stored row");
+    assert_eq!(stored.state, RunState::Completed);
+    assert_eq!(
+        (
+            stored.progress.in_flight_requests,
+            stored.progress.downloaded_bytes,
+            stored.progress.uploaded_bytes
+        ),
+        (0, 0, 0)
+    );
+    let stored_summary = RunSummary::from(stored);
+    assert_eq!(
+        (
+            stored_summary.progress.in_flight_requests,
+            stored_summary.progress.downloaded_bytes,
+            stored_summary.progress.uploaded_bytes
+        ),
+        (0, 0, 0)
+    );
+    let completed_batch = manager
+        .get_batch(&started.batch_id)
+        .await
+        .expect("completed batch");
+    let completed_member = completed_batch
+        .runs
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .expect("completed batch member");
+    assert_eq!(
+        (
+            completed_member.progress.in_flight_requests,
+            completed_member.progress.downloaded_bytes,
+            completed_member.progress.uploaded_bytes
+        ),
+        (0, 0, 0)
+    );
+    let completed_page = manager
+        .list_runs(None, None, None, Some(10))
+        .await
+        .expect("completed history list");
+    let completed_listed = completed_page
+        .items
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .expect("completed listed run");
+    assert_eq!(
+        (
+            completed_listed.progress.in_flight_requests,
+            completed_listed.progress.downloaded_bytes,
+            completed_listed.progress.uploaded_bytes
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn paused_stored_summary_reports_zero_telemetry_after_live_progress() {
+    let server = TestServer::start().await;
+    let host = "127.0.0.1";
+    server.set_page_with_delay(
+        host,
+        "/",
+        "<html><body>slow pause telemetry</body></html>",
+        Duration::from_millis(1500),
+    );
+    let temp = TempDir::new("run-telemetry-paused");
+    let (manager, _opener, _output_root, _db_path) = setup_manager(&temp).await;
+    let mut input = site_input("Paused Telemetry Site", &format!("{}/", server.base_url()));
+    input.js_mode = JsMode::Never;
+    let site = manager.db().save_site(input).await.expect("save site");
+    let started = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start run");
+    let run_id = started.run.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let live = loop {
+        let summary = manager.get_run(&run_id).await.expect("live summary");
+        if summary.progress.in_flight_requests > 0 && summary.progress.uploaded_bytes > 0 {
+            break summary;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected live in-flight telemetry before pause, last progress: {:?}",
+            summary.progress
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(live.state, RunState::Running);
+    assert!(live.progress.in_flight_requests > 0);
+    assert!(live.progress.uploaded_bytes > 0);
+
+    let paused = manager.pause_run(&run_id).await.expect("pause run");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pause_reason, Some(PauseReason::User));
+    let stored = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored paused read")
+        .expect("stored paused row");
+    assert_eq!(stored.state, RunState::Paused);
+    assert_eq!(stored.pause_reason, Some(PauseReason::User));
+    assert_eq!(
+        (
+            stored.progress.in_flight_requests,
+            stored.progress.downloaded_bytes,
+            stored.progress.uploaded_bytes
+        ),
+        (0, 0, 0),
+        "stored paused progress must not persist live telemetry"
+    );
+    let stored_summary = RunSummary::from(stored);
+    assert_eq!(
+        (
+            stored_summary.progress.in_flight_requests,
+            stored_summary.progress.downloaded_bytes,
+            stored_summary.progress.uploaded_bytes
+        ),
+        (0, 0, 0),
+        "RunSummary::from(stored paused row) reports zero telemetry"
+    );
+}
+
+#[tokio::test]
 async fn duplicate_domain_rejected_while_non_terminal_and_other_domain_accepted() {
     let server = TestServer::start().await;
     server.set_delay("/", Duration::from_millis(500));
-    let other_server = TestServer::start_on("127.0.0.2").await;
+    let other_host = "other.duplicate.example.com";
+    register_test_host_override(other_host, server.addr());
     let temp = TempDir::new("run-duplicate");
     let (manager, _opener, _output_root, _db_path) = setup_manager(&temp).await;
     let site_a = manager
@@ -403,7 +898,7 @@ async fn duplicate_domain_rejected_while_non_terminal_and_other_domain_accepted(
         .db()
         .save_site(site_input(
             "Site C",
-            &format!("{}/", other_server.base_url()),
+            &format!("http://{other_host}:{}/", server.addr().port()),
         ))
         .await
         .expect("save site C");
@@ -433,7 +928,7 @@ async fn duplicate_domain_rejected_while_non_terminal_and_other_domain_accepted(
         .await
         .expect("different registrable domain accepted");
     assert_ne!(other.run.run_id, first.run.run_id);
-    assert_eq!(other.run.registrable_domain, "127.0.0.2");
+    assert_eq!(other.run.registrable_domain, "example.com");
 
     let other_final = wait_for_terminal(&manager, &other.run.run_id).await;
     assert_eq!(other_final.state, RunState::Completed);
@@ -540,7 +1035,10 @@ async fn subscribe_events_orders_dto_payloads_and_resubscribe_replaces_stale_cha
                     "skipped",
                     "excluded",
                     "pages_per_second",
-                    "active_hosts"
+                    "active_hosts",
+                    "in_flight_requests",
+                    "downloaded_bytes",
+                    "uploaded_bytes"
                 ])
             ),
             "run_log" => {
@@ -566,7 +1064,10 @@ async fn subscribe_events_orders_dto_payloads_and_resubscribe_replaces_stale_cha
                         "skipped",
                         "excluded",
                         "pages_per_second",
-                        "active_hosts"
+                        "active_hosts",
+                        "in_flight_requests",
+                        "downloaded_bytes",
+                        "uploaded_bytes"
                     ])
                 );
             }
