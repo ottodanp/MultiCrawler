@@ -10,6 +10,7 @@ import {
   Text,
 } from "@once-ui-system/core";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { NoSubdomainsEmptyState } from "@/features/runs/EmptyStates";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { SubdomainList, SubdomainRecord } from "@/lib/ipc/types";
 import { describeError, useAppStore } from "@/lib/store/app-store";
@@ -196,25 +197,7 @@ export function SubdomainsTab({ runId }: SubdomainsTabProps) {
         </Column>
       ) : null}
 
-      {isEmpty ? (
-        <Column
-          fillWidth
-          background="page"
-          border
-          radius="l"
-          padding="20"
-          gap="8"
-        >
-          <Heading as="h3" textVariant="display-strong-xs">
-            No subdomains discovered yet
-          </Heading>
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            Subdomains appear here as in-scope hosts are discovered. Excluding a
-            non-root subdomain stops its work and moves its link edges to
-            links/excluded.csv.
-          </Text>
-        </Column>
-      ) : null}
+      {isEmpty ? <NoSubdomainsEmptyState /> : null}
 
       {data && !isEmpty ? (
         <>
@@ -236,7 +219,7 @@ export function SubdomainsTab({ runId }: SubdomainsTabProps) {
                 No active subdomains.
               </Text>
             ) : (
-              <div style={tableWrapperStyle}>
+              <div className="mc-table-scroll" style={tableWrapperStyle}>
                 <table aria-label="Active subdomains" style={tableStyle}>
                   <thead>
                     <tr>
@@ -302,7 +285,7 @@ export function SubdomainsTab({ runId }: SubdomainsTabProps) {
                 No hosts excluded from this run.
               </Text>
             ) : (
-              <div style={tableWrapperStyle}>
+              <div className="mc-table-scroll" style={tableWrapperStyle}>
                 <table aria-label="Excluded subdomains" style={tableStyle}>
                   <thead>
                     <tr>

@@ -4,7 +4,6 @@ import {
   Button,
   Column,
   Feedback,
-  Heading,
   Row,
   Tag,
   Text,
@@ -17,6 +16,10 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import {
+  MissingFolderEmptyState,
+  NoFilesEmptyState,
+} from "@/features/runs/EmptyStates";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { FileEntry, FileListing } from "@/lib/ipc/types";
 import { describeError, useAppStore } from "@/lib/store/app-store";
@@ -369,37 +372,16 @@ export function FilesTab({ runId }: FilesTabProps) {
       ) : null}
 
       {loading && !listing ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
+        <Text role="status" textVariant="body-default-s" onBackground="neutral-weak">
           Loading files…
         </Text>
       ) : null}
 
       {listing && listing.missing ? (
-        <Column
-          fillWidth
-          background="page"
-          border
-          radius="l"
-          padding="20"
-          gap="8"
-        >
-          <Heading as="h3" textVariant="display-strong-xs">
-            Folder missing
-          </Heading>
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            The {listing.directory || "run"} folder is missing from this run
-            directory. It is created only when the run writes output there.
-          </Text>
-          {currentDirectory ? (
-            <Row>
-              <Button
-                variant="secondary"
-                label="Back to run folder"
-                onClick={() => navigateTo("")}
-              />
-            </Row>
-          ) : null}
-        </Column>
+        <MissingFolderEmptyState
+          locationLabel={listing.directory || "run"}
+          onBack={currentDirectory ? () => navigateTo("") : undefined}
+        />
       ) : null}
 
       {listing && !listing.missing ? (
@@ -411,23 +393,9 @@ export function FilesTab({ runId }: FilesTabProps) {
           </Text>
 
           {listing.entries.length === 0 ? (
-            <Column
-              fillWidth
-              background="page"
-              border
-              radius="l"
-              padding="20"
-              gap="8"
-            >
-              <Heading as="h3" textVariant="display-strong-xs">
-                This folder is empty
-              </Heading>
-              <Text textVariant="body-default-s" onBackground="neutral-weak">
-                No files or subfolders have been written to {locationLabel} yet.
-              </Text>
-            </Column>
+            <NoFilesEmptyState locationLabel={locationLabel} />
           ) : (
-            <div style={tableWrapperStyle}>
+            <div className="mc-table-scroll" style={tableWrapperStyle}>
               <table
                 aria-label={`Files in ${locationLabel}`}
                 style={tableStyle}

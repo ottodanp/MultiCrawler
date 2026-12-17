@@ -58,6 +58,9 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
   const [concurrencyRaw, setConcurrencyRaw] = useState<string | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
+  const [concurrencyBackendError, setConcurrencyBackendError] = useState<
+    string | null
+  >(null);
   const [submitting, setSubmitting] = useState(false);
 
   const concurrencyValue =
@@ -121,12 +124,14 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
     );
     setRowErrors({});
     setFormError(null);
+    setConcurrencyBackendError(null);
   }
 
   function handleConcurrencyChange(value: string) {
     setConcurrencyRaw(value);
     setRowErrors({});
     setFormError(null);
+    setConcurrencyBackendError(null);
   }
 
   async function handleStart() {
@@ -136,6 +141,7 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
     setSubmitting(true);
     setRowErrors({});
     setFormError(null);
+    setConcurrencyBackendError(null);
     try {
       const result = await api.startBatch({
         site_ids: selectedSites.map((site) => site.site_id),
@@ -151,20 +157,24 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
     } catch (caught: unknown) {
       const message = describeError(caught);
       const field = isCmdError(caught) ? caught.field ?? null : null;
-      const nextRowErrors: Record<string, string> = {};
-      if (field && selectedSites.some((site) => site.site_id === field)) {
-        nextRowErrors[field] = message;
+      if (field === "global_concurrency") {
+        setConcurrencyBackendError(message);
       } else {
-        for (const site of selectedSites) {
-          if (messageMentionsDomain(message, site.registrable_domain)) {
-            nextRowErrors[site.site_id] = message;
+        const nextRowErrors: Record<string, string> = {};
+        if (field && selectedSites.some((site) => site.site_id === field)) {
+          nextRowErrors[field] = message;
+        } else {
+          for (const site of selectedSites) {
+            if (messageMentionsDomain(message, site.registrable_domain)) {
+              nextRowErrors[site.site_id] = message;
+            }
           }
         }
-      }
-      if (Object.keys(nextRowErrors).length > 0) {
-        setRowErrors(nextRowErrors);
-      } else {
-        setFormError(message);
+        if (Object.keys(nextRowErrors).length > 0) {
+          setRowErrors(nextRowErrors);
+        } else {
+          setFormError(message);
+        }
       }
     } finally {
       setSubmitting(false);
@@ -326,6 +336,7 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
         value={concurrencyValue}
         onChange={handleConcurrencyChange}
         disabled={submitting}
+        error={concurrencyBackendError}
       />
 
       {formError ? (

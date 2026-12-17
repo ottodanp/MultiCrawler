@@ -18,6 +18,7 @@ import {
   VERIFICATION_WINDOW_COPY,
 } from "@/features/verification/VerificationQueue";
 import {
+  fixtureAppSettings,
   fixturePendingVerification,
   fixtureRunIds,
   fixtureRunSummary,
@@ -149,7 +150,9 @@ describe("Verification UI", () => {
     const alert = (await screen.findByRole("button", {
       name: "Verification: 1 pending",
     })) as HTMLButtonElement;
-    expect(screen.getByText(/Output root:/)).toBeTruthy();
+    expect(
+      (await screen.findByLabelText("Output root") as HTMLInputElement).value,
+    ).toBe(fixtureAppSettings.output_root);
 
     // The alert persists across routes.
     fireEvent.click(screen.getByRole("button", { name: "Sites" }));

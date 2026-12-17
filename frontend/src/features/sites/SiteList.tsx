@@ -3,6 +3,7 @@
 import { Button, Column, Feedback, Row, Tag, Text } from "@once-ui-system/core";
 import { useState } from "react";
 import { ViewShell } from "@/components/view-shell";
+import { NoSitesEmptyState } from "@/features/runs/EmptyStates";
 import type { SiteSummary } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { useAppStore } from "@/lib/store/app-store";
@@ -48,12 +49,7 @@ export function SiteList({ navigate }: { navigate?: (route: Route) => void }) {
         <Feedback tone="danger" title="Could not load sites" description={state.error} />
       ) : null}
       {!state.loading && !state.error && state.sites.length === 0 ? (
-        <Column gap="8" fillWidth>
-          <Text textVariant="body-default-m">No saved sites yet.</Text>
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            Save a site to configure its crawl limits and start a run.
-          </Text>
-        </Column>
+        <NoSitesEmptyState />
       ) : null}
 
       {state.sites.length > 0 ? (
@@ -72,7 +68,11 @@ export function SiteList({ navigate }: { navigate?: (route: Route) => void }) {
                     <Text textVariant="body-strong-m">{site.name}</Text>
                     <Tag size="s" label={site.registrable_domain} tone="brand" />
                   </Row>
-                  <Text textVariant="body-default-s" onBackground="neutral-weak">
+                  <Text
+                    textVariant="body-default-s"
+                    onBackground="neutral-weak"
+                    style={{ overflowWrap: "anywhere" }}
+                  >
                     {site.root_url}
                   </Text>
                   <Text textVariant="label-default-xs" onBackground="neutral-weak">

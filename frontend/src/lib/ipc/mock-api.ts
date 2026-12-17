@@ -105,6 +105,14 @@ function mockRegistrableDomain(hostname: string): string {
   return lastTwo;
 }
 
+function isMockAbsoluteOutputRoot(root: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(root) || /^\\\\[^\\]+\\[^\\]+/.test(root);
+}
+
+function mockOutputRootKey(root: string): string {
+  return root.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
 export const MOCK_LOG_PAGE_SIZE = 3;
 
 function clone<T>(value: T): T {
@@ -213,6 +221,11 @@ function completedRunFixture(): RunSummary {
 export class MockApi implements MultiCrawlerApi {
   private appInfo: AppInfo = clone(fixtureAppInfo);
   private settings: AppSettings = clone(fixtureAppSettings);
+  /** Roots accepted by save_app_settings: the saved root plus picker results. */
+  private retainedOutputRoots = new Set<string>([
+    mockOutputRootKey(fixtureAppSettings.output_root),
+  ]);
+  private outputRootQueue: OutputRootChoice[] = [];
   private sites: SiteSummary[] = clone([fixtureSiteDocs, fixtureSiteXss]);
   private patternSets: PatternSet[] = clone([fixturePatternSet]);
   // fixtureRunSummary stays running for Stage 2 views; active-run/domain
@@ -616,17 +629,57 @@ export class MockApi implements MultiCrawlerApi {
     return clone(this.settings);
   }
 
+  /**
+   * Test helper: queue the next pick_output_root result. A null path models
+   * cancelling the native folder dialog; non-null paths are retained by the
+   * mock client state just like the real client retains picker results.
+   */
+  queueOutputRootChoice(path: string | null): void {
+    this.outputRootQueue.push({ path });
+  }
+
+  /** Test helper: queue a cancelled native folder dialog result. */
+  queueOutputRootCancel(): void {
+    this.queueOutputRootChoice(null);
+  }
+
   async saveAppSettings(settings: AppSettings): Promise<AppSettings> {
     this.validateGlobalConcurrency(settings.global_concurrency);
-    if (!settings.output_root.trim()) {
+    const outputRoot = typeof settings.output_root === "string"
+      ? settings.output_root.trim()
+      : "";
+    if (!outputRoot) {
       this.failure("validation_error", "output_root is required", "output_root");
     }
-    this.settings = clone(settings);
+    if (!isMockAbsoluteOutputRoot(outputRoot)) {
+      this.failure(
+        "validation_error",
+        "output_root must be an absolute directory path",
+        "output_root",
+      );
+    }
+    if (!this.retainedOutputRoots.has(mockOutputRootKey(outputRoot))) {
+      this.failure(
+        "validation_error",
+        "output_root must be the saved root or a directory returned by pick_output_root",
+        "output_root",
+      );
+    }
+    const saved: AppSettings = {
+      output_root: outputRoot,
+      global_concurrency: settings.global_concurrency,
+    };
+    this.settings = clone(saved);
+    this.retainedOutputRoots.add(mockOutputRootKey(outputRoot));
     return clone(this.settings);
   }
 
   async pickOutputRoot(): Promise<OutputRootChoice> {
-    return clone(fixtureOutputRootChoice);
+    const choice = this.outputRootQueue.shift() ?? clone(fixtureOutputRootChoice);
+    if (choice.path !== null) {
+      this.retainedOutputRoots.add(mockOutputRootKey(choice.path));
+    }
+    return clone(choice);
   }
 
   // Sites

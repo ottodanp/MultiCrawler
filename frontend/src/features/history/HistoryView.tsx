@@ -12,6 +12,7 @@ import {
 } from "@once-ui-system/core";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { ViewShell } from "@/components/view-shell";
+import { NoRunsEmptyState } from "@/features/runs/EmptyStates";
 import { PauseReasonNotice, RunControls } from "@/features/runs/RunControls";
 import { RUN_STATE_META } from "@/features/runs/run-state";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
@@ -73,6 +74,7 @@ export function HistoryView() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
   const [folderPendingId, setFolderPendingId] = useState<string | null>(null);
   const requestIdRef = useRef(0);
 
@@ -129,7 +131,16 @@ export function HistoryView() {
     };
     // buildQuery reads stateFilter/hostFilter which are explicit dependencies.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, hostFilter, stateFilter, state.runFinishedRevision]);
+  }, [api, hostFilter, reloadToken, stateFilter, state.runFinishedRevision]);
+
+  function retry() {
+    setItems([]);
+    setNextCursor(null);
+    setLoading(true);
+    setLoadingMore(false);
+    setError(null);
+    setReloadToken((current) => current + 1);
+  }
 
   function resetForFilterChange() {
     setItems([]);
@@ -257,25 +268,38 @@ export function HistoryView() {
       </Column>
 
       {loading && items.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
+        <Text role="status" textVariant="body-default-s" onBackground="neutral-weak">
           Loading run history…
         </Text>
       ) : null}
       {error ? (
-        <Feedback
-          tone="danger"
-          title="Could not load run history"
-          description={error}
-        />
+        <Column gap="8" fillWidth>
+          <Feedback
+            tone="danger"
+            title="Could not load run history"
+            description={error}
+          />
+          <Row>
+            <Button
+              type="button"
+              variant="secondary"
+              label="Retry"
+              aria-label="Retry"
+              loading={loading}
+              disabled={loading}
+              onClick={retry}
+            />
+          </Row>
+        </Column>
       ) : null}
       {!loading && !error && items.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          No runs match these filters.
-        </Text>
+        <NoRunsEmptyState
+          hasFilters={stateFilter !== "" || hostFilter !== ""}
+        />
       ) : null}
 
       {items.length > 0 ? (
-        <div style={tableWrapperStyle}>
+        <div className="mc-table-scroll" style={tableWrapperStyle}>
           <table style={tableStyle} aria-label="Run history">
             <thead>
               <tr>

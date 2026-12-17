@@ -10,6 +10,7 @@ import {
 } from "@once-ui-system/core";
 import { useEffect, useRef, useState } from "react";
 import { CancelRunDialog } from "@/features/runs/CancelRunDialog";
+import { NoVerificationPendingEmptyState } from "@/features/runs/EmptyStates";
 import { RUN_STATE_META } from "@/features/runs/run-state";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type {
@@ -359,9 +360,7 @@ export function VerificationQueue() {
         {VERIFICATION_WINDOW_COPY}
       </Text>
       {rows.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          No runs are waiting for verification.
-        </Text>
+        <NoVerificationPendingEmptyState />
       ) : (
         rows.map(({ run, pending }) => (
           <VerificationRow

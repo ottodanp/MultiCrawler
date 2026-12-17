@@ -291,6 +291,11 @@ export function scanExport(targetDir = outDir) {
       /\burl\(\s*["']?(https?:\/\/[^"'`)\s]+)/g,
       /\bpublicPath\s*[:=]\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
       /\bassetPrefix\s*[:=]\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\bnew\s+Request\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\bnew\s+(?:Audio|Image)\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\bXMLHttpRequest\b[\s\S]{0,200}?\.open\s*\(\s*["'][A-Z]+["']\s*,\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\b(?:import|export)\s+(?:[^"'`;]*?\s+from\s+)?["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\brequire\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]\s*\)/g,
     ];
 
     for (const pattern of networkPatterns) {
@@ -334,6 +339,26 @@ export function scanExport(targetDir = outDir) {
       for (const [name, value] of attrList) {
         if (NAMESPACE_ATTRIBUTES.has(name)) {
           continue;
+        }
+        if (name.startsWith("data-")) {
+          // Lazy-load style data attributes (data-src, data-srcset, etc.) can
+          // still trigger remote requests once script reads them; report
+          // remote or javascript values without requiring local placeholders
+          // to exist on disk.
+          const dataName = name.slice("data-".length);
+          if (SRCSET_ATTRIBUTES.has(dataName)) {
+            for (const candidate of value.split(",")) {
+              const url = candidate.trim().split(/\s+/)[0];
+              if (url) {
+                checkUrlValue(file, content, tagIndex, url, { checkLocal: false });
+              }
+            }
+            continue;
+          }
+          if (URL_ATTRIBUTES.has(dataName)) {
+            checkUrlValue(file, content, tagIndex, value, { checkLocal: false });
+            continue;
+          }
         }
         if (name === "style") {
           checkCssFragment(file, content, value, tagIndex);
