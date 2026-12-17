@@ -307,7 +307,7 @@ export function LinksTab({ runId }: LinksTabProps) {
         </Text>
       ) : null}
 
-      {!loading && !error && rows.length === 0 ? (
+      {!loading && !error && !refreshError && rows.length === 0 ? (
         <NoLinksEmptyState
           classification={classification}
           hasSearch={hasSearch}

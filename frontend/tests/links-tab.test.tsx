@@ -688,4 +688,59 @@ describe("LinksTab", () => {
     expect(listSpy).toHaveBeenCalledTimes(3);
     expect(screen.getByRole("table", { name: "Internal links" })).toBe(table);
   });
+
+  it("shows a refresh error instead of the empty state when a live refresh fails during the initial load", async () => {
+    const api = new MockApi();
+    let resolveInitial!: (page: LinkPage) => void;
+    const deferredInitial = new Promise<LinkPage>((resolve) => {
+      resolveInitial = resolve;
+    });
+    let callCount = 0;
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockImplementation(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return deferredInitial;
+        }
+        throw {
+          code: "transient_error",
+          message: "refresh failed during initial load",
+          field: null,
+        };
+      });
+    const { container } = render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(screen.getByText("Loading links…")).toBeTruthy();
+
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 60,
+        kinds: ["links"],
+      });
+    });
+    expect(await screen.findByText("Could not refresh links")).toBeTruthy();
+    expect(
+      screen.getByText("refresh failed during initial load"),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.queryByText("No Internal links")).toBeNull();
+    expect(container.querySelector("[data-empty-state]")).toBeNull();
+    expect(screen.queryByText("Loading links…")).toBeNull();
+
+    // The superseded initial response cannot clear the refresh error or
+    // resurrect rows after the background refresh failed.
+    await act(async () => {
+      resolveInitial({ items: [rowA], next_cursor: null });
+    });
+    expect(screen.queryByRole("table", { name: "Internal links" })).toBeNull();
+    expect(screen.getByText("Could not refresh links")).toBeTruthy();
+  });
 });
