@@ -44,7 +44,7 @@ This is the persistent source of truth for project status, active work, blockers
 **Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
 - crawler U10 merged to `main` `48c0798` (review fixes `37dff2c`, 215 tests + 3 ignored real-browser passed, OS profile lock, schema v5, delta review clean of critical/high/medium). U11 (pause/resume/crash/storage recovery, durable retry parking, concurrency) agent running.
 - client U6 fixes accepted (`b1aa545`); client U7 returned `00a9301` (verification commands, seq-fenced pending mirroring, overlays, session_commands tests; 81/86 pass, 5 blocked only crawler U11 pause/resume stubs); independent review running; sync U11 + rerun tests after crawler merge.
-- frontend U7 merged to `main` `10729a6` (`1ab2e64`, 21 files/213 tests, delta review clean). U8 (batch composer/overview/run controls/recovery banner/history) agent running.
+- frontend U7 merged to `main` `10729a6` (`1ab2e64`, 21 files/213 tests, delta review clean). U8 returned `5c69b9e` (batch composer/overview/run controls/recovery banner/history; 26 files/244 tests, typecheck/lint/build/check:export passed); independent review running; sync after fixes/merge.
 
 Stage 3 gate is complete. Independent read-only review required for each branch before merge; update persistent docs after every return/fix/merge/gate.
 
