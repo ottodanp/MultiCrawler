@@ -1,12 +1,12 @@
 # Current Project State — Read This First
 
-**Last updated:** 2026-12-17 (Stage 4 gate complete — passed with recorded gaps; all three Stage 4 branches merged and verified)
+**Last updated:** 2026-12-17 (Stage 4 gate closed; Stage 5 implementation started in parallel on synced worktrees)
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
 **Fresh manager:** read [handover-for-new-manager.md](handover-for-new-manager.md), [orchestration-handbook.md](orchestration-handbook.md), and the [constitution](ai-software-development-constitution.md), then verify live state with the commands at the bottom.
 
 ## Right Now — No Active Subagents
 
-Stage 4 implementation, review fixes, integration, and gate checks are complete. No subagents are running. Use DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash` high/max, or free equivalent if paid quota exhausted); **do not spawn expensive models** (the old Gemini reviewer cost $2.24 and did not finish—never rerun it).
+Stage 4 gate is closed (`main` code `e38f6b7`, docs `b1bc9e6`). Stage 5 implementation agents are running in parallel on synced worktrees (one writer per branch): crawler U12 property/security/hardening/README; client U8 settings/picker/CSP/capability audit/NSIS offline installer/README; frontend U9 Settings view/ErrorBoundary/empty states/accessibility/XSS/CSP regressions/README. Use DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash` high/max, or free equivalent if paid quota exhausted); **do not spawn expensive models** (the old Gemini reviewer cost $2.24 and did not finish—never rerun it).
 
 **Main code state:** Stages 0–4 are merged on `main` (latest code merge `e38f6b7`; docs commit follows):
 - **Stage 4 crawler:** U10 `88a00e7` + fixes `37dff2c` merged `48c0798`; U11 `b4f903d` + fixes `93d58ff`/`0a9b764` merged `bddf0ce`. Run DB schema v6 (additive internal pending trigger URL columns; U10 schema v5 `origin_verification`/`session_state`); U10/U11 real-browser tests included.

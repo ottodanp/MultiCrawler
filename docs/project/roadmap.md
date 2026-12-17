@@ -22,7 +22,7 @@ This is the persistent source of truth for project status, active work, blockers
 | 2 — Recursive crawl, subdomain exclusion, links, robots | Completed (gate passed with recorded gaps) | All branches merged; 97 crawler / 30 client / 104 frontend tests at gate (grown later); Tauri debug build + launch smoke; bounded GeeksforGeeks robots off/on smoke. Gaps KI-2..6/8/9/14–18. |
 | 3 — Flags, raw saving, mirroring, JS rendering | Completed (gate passed with recorded gaps) | Crawler `a34068e`/`935d681` merged `14f7e5c`, frontend `36fe9f0` merged `9070fc5`, client `940d5a5`; 168 crawler + 2 real Chrome, 42 client, 151 frontend; Tauri build/launch; bounded GfG flags/raw/mirror smoke. Gaps KI-2/3, Edge not separately launched, KI-19/20. |
 | 4 — Sessions, concurrency, batches, resume | Completed (gate passed with recorded gaps) | Final code merge `e38f6b7`: crawler U10/U11 (`88a00e7`/`37dff2c`/`b4f903d`/`93d58ff`/`0a9b764`), frontend U7/U8 (`1ab2e64`/`55b958f`), client U6/U7 (`b34a0c9`/`97b0fa0`/`67226a2`). 256 crawler + 4 real Chrome, 97 client, 257 frontend; Tauri debug build + isolated launch capture (schema v3); bounded GfG pause/resume + cancel smoke. Gaps: clicked-UI/live verification KI-2/3, Edge real tests, KI-21/22 residuals. |
-| 5 — Hardening, installer, release | Planned | Crawler U12 (property/security/README), client U8 (settings save/picker, CSP/capability audit, shutdown polish, NSIS offline installer), frontend U9 (Settings, accessibility/XSS/CSP regressions, README). Carry KI-2/3/5/8/9/15/16/20/21/22 as applicable. |
+| 5 — Hardening, installer, release | In progress | Stage 5 agents running in parallel on synced worktrees `b1bc9e6`: crawler U12 (property/security/1,000-page/reconciliation hardening, README), client U8 (`save_app_settings`/`pick_output_root`, CSP/capability audit, shutdown polish, NSIS `offlineInstaller`, README), frontend U9 (Settings view save/picker, ErrorBoundary/empty states/polish, accessibility/XSS/CSP regressions, README). Carry KI-2/3/5/8/9/15/16/20/21/22. |
 
 ## Completed Work
 
@@ -37,7 +37,12 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-**No active subagents.** Stage 4 gate is complete; Stage 5 is next after syncing worktrees with `main` and reviewing Stage 5 units/contracts.
+**Stage 5 implementation in progress (3 agents in parallel, one writer per branch):**
+- crawler: U12 property URL/path tests, security redaction, multi-subdomain pause/resume/exclusion + 1,000-page fixture, cleanup/README.
+- client: U8 `save_app_settings`/`pick_output_root`, CSP/capabilities audit, NSIS offlineInstaller release build, README/tests.
+- frontend: U9 Settings view, picker/error boundary/empty states/polish, accessibility/XSS/CSP regressions, README/tests.
+
+Stage 4 gate is complete; independent review, fixes, integration, release installer/installed smoke, and Stage 5 gate follow. Update persistent docs after every agent return/fix/merge/gate.
 
 ## Blocked Work
 
