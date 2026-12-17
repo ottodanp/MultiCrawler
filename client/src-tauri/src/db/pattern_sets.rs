@@ -168,16 +168,18 @@ pub(crate) fn delete_pattern_set(conn: &Connection, pattern_set_id: &str) -> Res
     }
 
     let mut statement = conn
-        .prepare("SELECT config_json FROM saved_sites")
+        .prepare("SELECT site_id, config_json FROM saved_sites ORDER BY site_id ASC")
         .map_err(storage_error)?;
     let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(storage_error)?;
     for row in rows {
-        let config_json = row.map_err(storage_error)?;
+        let (site_id, config_json) = row.map_err(storage_error)?;
         let config: SiteConfig = serde_json::from_str(&config_json).map_err(|error| {
             storage_error(format!(
-                "failed to read saved site configuration while deleting pattern set: {error}"
+                "failed to read saved site configuration for site {site_id} while deleting pattern set: {error}"
             ))
         })?;
         if config
@@ -265,8 +267,15 @@ pub(crate) fn resolve_for_site(
         .map(|set| (set.pattern_set_id.clone(), set))
         .collect();
     let mut resolved = Vec::with_capacity(pattern_set_ids.len());
+    let mut seen = HashSet::with_capacity(pattern_set_ids.len());
     for (index, raw_id) in pattern_set_ids.iter().enumerate() {
         let reference = raw_id.trim();
+        if !seen.insert(reference) {
+            return Err(CmdError::validation(
+                "pattern_set_ids",
+                format!("Duplicate pattern set id: {reference}"),
+            ));
+        }
         let Some(pattern_set) = available.get(reference) else {
             return Err(CmdError::not_found(
                 Some("pattern_set_ids"),

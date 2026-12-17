@@ -172,7 +172,11 @@ fn validate_site_input(input: &SiteInput) -> Result<ValidatedSite, CmdError> {
         save_raw_responses: input.save_raw_responses,
         mirror_site: input.mirror_site,
         browser_fallback_enabled: input.browser_fallback_enabled,
-        pattern_set_ids: input.pattern_set_ids.clone(),
+        pattern_set_ids: input
+            .pattern_set_ids
+            .iter()
+            .map(|pattern_set_id| pattern_set_id.trim().to_owned())
+            .collect(),
     };
 
     let spec = spec_from_parts(&normalized_root_url, &config, Vec::new());

@@ -152,13 +152,6 @@ async fn match_and_file_queries_return_typed_not_found_for_unknown_and_missing_r
             Ok(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(error)
-                if error.code == "not_implemented" && tokio::time::Instant::now() < deadline =>
-            {
-                // While the supervisor handle is still shutting down, the
-                // worktree's Stage 2 crawler stub answers first.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
             other => break other,
         }
     };
@@ -420,6 +413,12 @@ async fn files_query_lists_outputs_validates_subpaths_and_handles_disabled_outpu
         .await
         .expect("active files listing");
     assert!(!active_root.missing);
+    let active_bad_directory = manager
+        .list_run_files(&run_id, Some("../outside"))
+        .await
+        .expect_err("active handle rejects unsafe directory");
+    assert_eq!(active_bad_directory.code, "invalid_config");
+    assert_eq!(active_bad_directory.field.as_deref(), Some("directory"));
 
     let finished = wait_for_terminal(&manager, &run_id).await;
     assert_eq!(finished.state, RunState::Completed);

@@ -155,6 +155,7 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
     let site_id = "01900000-0000-7000-8000-000000000101";
     let batch_id = "01900000-0000-7000-8000-000000000102";
     let run_id = "01900000-0000-7000-8000-000000000103";
+    let legacy_pattern_set_id = "01900000-0000-7000-8000-0000000000aa";
     let created_at = "2026-12-16T12:00:00.000Z";
     let site_config = SiteConfig {
         per_site_concurrency: 4,
@@ -168,7 +169,7 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
         save_raw_responses: false,
         mirror_site: false,
         browser_fallback_enabled: true,
-        pattern_set_ids: Vec::new(),
+        pattern_set_ids: vec![legacy_pattern_set_id.to_owned()],
     };
     let site_config_json = serde_json::to_string(&site_config).expect("serialize site config");
     let run_config = CrawlRunSpec {
@@ -243,6 +244,11 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
         .expect("get site")
         .expect("preserved site");
     assert_eq!(site.name, "Preserved Site");
+    assert_eq!(
+        site.pattern_set_ids,
+        vec![legacy_pattern_set_id.to_owned()],
+        "migration must preserve legacy pattern set references without stripping them"
+    );
     let stored_run = db
         .get_run(run_id)
         .await
@@ -259,16 +265,57 @@ async fn migration_v1_to_v2_preserves_existing_data_and_creates_pattern_sets() {
     );
     assert!(db.list_pattern_sets().await.expect("list sets").is_empty());
 
-    let saved = db
+    let unresolved = db
+        .resolve_run_snapshot(site_id)
+        .await
+        .expect_err("legacy dangling reference must stay unresolved until edited");
+    assert_eq!(unresolved.code, "not_found");
+    assert_eq!(unresolved.field.as_deref(), Some("pattern_set_ids"));
+    assert!(unresolved.message.contains(legacy_pattern_set_id));
+
+    let manager = RunManager::new(
+        db,
+        RequestGate::new(8),
+        Arc::new(SystemFolderOpener) as Arc<dyn FolderOpener>,
+    );
+    let start_error = manager
+        .start_run(StartRunRequest {
+            site_id: site_id.to_owned(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect_err("start_run rejects legacy dangling pattern set reference");
+    assert_eq!(start_error.code, "not_found");
+    assert_eq!(start_error.field.as_deref(), Some("pattern_set_ids"));
+    assert!(start_error.message.contains(legacy_pattern_set_id));
+
+    let saved = manager
+        .db()
         .save_pattern_set(set_input("After upgrade", vec![literal("token", false)]))
         .await
         .expect("save pattern set after upgrade");
     assert_eq!(saved.name, "After upgrade");
     assert_eq!(
-        db.list_pattern_sets().await.expect("list sets"),
-        vec![saved]
+        manager.db().list_pattern_sets().await.expect("list sets"),
+        vec![saved.clone()]
     );
-    drop(db);
+    let mut resaved_form = site_input("Preserved Site", "https://preserved.example/");
+    resaved_form.site_id = Some(site_id.to_owned());
+    resaved_form.pattern_set_ids = vec![saved.pattern_set_id.clone()];
+    let resaved = manager
+        .db()
+        .save_site(resaved_form)
+        .await
+        .expect("re-save legacy site with a real pattern set");
+    assert_eq!(resaved.pattern_set_ids, vec![saved.pattern_set_id.clone()]);
+    let resolved = manager
+        .db()
+        .resolve_run_snapshot(site_id)
+        .await
+        .expect("resolve after user re-saves site");
+    assert_eq!(resolved.spec.pattern_sets, vec![saved.clone()]);
+    assert_eq!(resolved.config.pattern_sets, vec![saved]);
+    drop(manager);
 
     let connection = Connection::open(&db_path).expect("open migrated db raw");
     let version: i64 = connection
@@ -775,7 +822,164 @@ async fn save_site_validates_pattern_set_references_and_preserves_order() {
     );
     assert_eq!(updated.created_at, saved.created_at);
     assert_ne!(updated.updated_at, saved_before_update.updated_at);
-    assert_eq!(db.list_sites().await.expect("list sites"), vec![updated]);
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![updated.clone()]
+    );
+
+    let mut padded = site_input("Whitespace Reference Site", "https://trimmed.example/");
+    padded.pattern_set_ids = vec![format!("  {}  ", set_a.pattern_set_id)];
+    let trimmed_saved = db
+        .save_site(padded)
+        .await
+        .expect("whitespace-padded reference accepted");
+    assert_eq!(
+        trimmed_saved.pattern_set_ids,
+        vec![set_a.pattern_set_id.clone()],
+        "stored and returned references must be trimmed"
+    );
+    let stored_trimmed = db
+        .get_site(&trimmed_saved.site_id)
+        .await
+        .expect("get trimmed site")
+        .expect("trimmed site exists");
+    assert_eq!(stored_trimmed, trimmed_saved);
+    assert_eq!(
+        stored_trimmed.pattern_set_ids,
+        vec![set_a.pattern_set_id.clone()]
+    );
+    let trimmed_resolved = db
+        .resolve_run_snapshot(&trimmed_saved.site_id)
+        .await
+        .expect("resolve trimmed reference");
+    assert_eq!(trimmed_resolved.config.pattern_sets, vec![set_a]);
+    assert_eq!(
+        db.list_sites().await.expect("list sites"),
+        vec![updated, trimmed_saved]
+    );
+}
+
+#[tokio::test]
+async fn start_and_resolution_reject_duplicate_references_in_saved_rows() {
+    let temp = TempDir::new("pattern-sets-duplicate-row");
+    let manager = setup_manager(&temp).await;
+    let set = manager
+        .db()
+        .save_pattern_set(set_input("Duplicated", vec![literal("dup", false)]))
+        .await
+        .expect("save set");
+    let mut site_form = site_input("Tampered Site", "https://duplicate-refs.test/");
+    site_form.pattern_set_ids = vec![set.pattern_set_id.clone()];
+    let site = manager.db().save_site(site_form).await.expect("save site");
+
+    let mut tampered_config = site.config();
+    tampered_config.pattern_set_ids = vec![
+        set.pattern_set_id.clone(),
+        format!("  {}  ", set.pattern_set_id),
+    ];
+    let config_json = serde_json::to_string(&tampered_config).expect("serialize config");
+    let db_path = temp.join("app-data").join("app.db");
+    {
+        let raw = Connection::open(&db_path).expect("open raw app db");
+        raw.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("set busy timeout");
+        raw.execute(
+            "UPDATE saved_sites SET config_json = ?2 WHERE site_id = ?1",
+            params![site.site_id, config_json],
+        )
+        .expect("inject duplicate references");
+    }
+
+    let resolved_error = manager
+        .db()
+        .resolve_run_snapshot(&site.site_id)
+        .await
+        .expect_err("duplicate injected references rejected at resolution");
+    assert_eq!(resolved_error.code, "validation_error");
+    assert_eq!(resolved_error.field.as_deref(), Some("pattern_set_ids"));
+    assert!(
+        resolved_error.message.to_lowercase().contains("duplicate")
+            && resolved_error.message.contains(&set.pattern_set_id),
+        "unexpected duplicate error: {}",
+        resolved_error.message
+    );
+
+    let start_error = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect_err("start_run rejects duplicate injected references");
+    assert_eq!(start_error.code, "validation_error");
+    assert_eq!(start_error.field.as_deref(), Some("pattern_set_ids"));
+    assert!(start_error.message.to_lowercase().contains("duplicate"));
+
+    let raw = Connection::open(&db_path).expect("open raw app db for run count");
+    let run_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE site_id = ?1",
+            params![site.site_id],
+            |row| row.get(0),
+        )
+        .expect("count runs");
+    assert_eq!(run_count, 0, "rejected start must not insert run rows");
+
+    let error = manager
+        .delete_pattern_set(&set.pattern_set_id)
+        .await
+        .expect_err("duplicate-injected legacy row still blocks set deletion");
+    assert_eq!(error.code, "pattern_set_in_use");
+}
+
+#[tokio::test]
+async fn delete_pattern_set_reports_offending_site_id_for_corrupt_saved_site_row() {
+    let temp = TempDir::new("pattern-sets-corrupt-site");
+    let db_path = temp.join("app.db");
+    let db = AppDb::open(&db_path).expect("open db");
+    let set = db
+        .save_pattern_set(set_input("Delete candidate", vec![literal("gamma", false)]))
+        .await
+        .expect("save set");
+    let site = db
+        .save_site(site_input("Corrupt site", "https://corrupt.example/"))
+        .await
+        .expect("save site");
+    {
+        let raw = Connection::open(&db_path).expect("open raw app db");
+        raw.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("set busy timeout");
+        raw.execute(
+            "UPDATE saved_sites SET config_json = '{not-valid-json' WHERE site_id = ?1",
+            params![site.site_id],
+        )
+        .expect("corrupt saved site configuration");
+    }
+
+    let error = db
+        .delete_pattern_set(&set.pattern_set_id)
+        .await
+        .expect_err("corrupt saved site row blocks deletion");
+    assert_eq!(error.code, "storage_error");
+    assert!(
+        error.message.contains(&site.site_id),
+        "corrupt-row error must identify the saved site: {}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("failed to read saved site configuration for site"),
+        "unexpected storage error message: {}",
+        error.message
+    );
+    assert_eq!(
+        db.get_pattern_set(&set.pattern_set_id)
+            .await
+            .expect("get set"),
+        Some(set),
+        "failed deletion must keep the pattern set"
+    );
 }
 
 #[tokio::test]
