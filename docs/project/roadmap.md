@@ -38,9 +38,9 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 5 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler: U12 property URL/path tests, security redaction, multi-subdomain pause/resume/exclusion + 1,000-page fixture, cleanup/README.
-- client: U8 `save_app_settings`/`pick_output_root`, CSP/capabilities audit, NSIS offlineInstaller release build, README/tests.
-- frontend: U9 Settings view, picker/error boundary/empty states/polish, accessibility/XSS/CSP regressions, README/tests.
+- crawler U12 agent running (property URL/path tests, security redaction, multi-subdomain pause/resume/exclusion + 1,000-page fixture, cleanup/README).
+- client U8 agent running (`save_app_settings`/`pick_output_root`, CSP/capabilities audit, NSIS offlineInstaller release build, README/tests).
+- frontend U9 returned `0decff6`/`0708794` (Settings view + OutputRootField, ErrorBoundary, EmptyStates/polish, globals CSS narrow rail/scroll/reduced motion, security/accessibility/error-boundary/check-export tests, README; 31 files/297 tests, typecheck/lint/build/check:export passed); independent review running.
 
 Stage 4 gate is complete; independent review, fixes, integration, release installer/installed smoke, and Stage 5 gate follow. Update persistent docs after every agent return/fix/merge/gate.
 
