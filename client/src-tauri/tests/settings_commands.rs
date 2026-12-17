@@ -115,6 +115,19 @@ async fn save_app_settings_persists_and_updates_shared_gate_immediately() {
     assert_eq!(saved.output_root, canonical_saved);
     assert_eq!(saved.global_concurrency, 1);
     assert_eq!(
+        serde_json::to_value(&saved).expect("AppSettings JSON"),
+        json!({
+            "output_root": canonical_saved,
+            "global_concurrency": 1,
+        })
+    );
+    let roundtrip: AppSettings = serde_json::from_value(json!({
+        "output_root": canonical_saved,
+        "global_concurrency": 1,
+    }))
+    .expect("AppSettings deserialization");
+    assert_eq!(roundtrip, saved);
+    assert_eq!(
         manager.db().get_app_settings().await.expect("settings"),
         saved
     );

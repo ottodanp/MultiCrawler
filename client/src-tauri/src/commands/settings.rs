@@ -34,10 +34,25 @@ pub async fn pick_output_root(state: State<'_, AppState>) -> Result<OutputRootCh
     let picker = state.output_root_picker.clone();
     tauri::async_runtime::spawn_blocking(move || manager.pick_output_root(picker.as_ref()))
         .await
-        .map_err(|error| {
-            CmdError::new(
-                "dialog_failed",
-                format!("failed to pick output folder: {error}"),
-            )
-        })?
+        .map_err(picker_task_failed)?
+}
+
+fn picker_task_failed(error: impl std::fmt::Display) -> CmdError {
+    CmdError::new(
+        "dialog_failed",
+        format!("failed to pick output folder: {error}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_task_join_error_maps_to_dialog_failed() {
+        let error = picker_task_failed("task join failed");
+        assert_eq!(error.code, "dialog_failed");
+        assert_eq!(error.field, None);
+        assert!(error.message.contains("task join failed"));
+    }
 }

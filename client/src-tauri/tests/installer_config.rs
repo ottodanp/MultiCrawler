@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 const EXPECTED_COMMANDS: [&str; 33] = [
     "get_app_info",
@@ -289,6 +289,11 @@ fn csp_is_locked_self_only_and_compatible_with_export_and_once_ui() {
     assert_eq!(directives["default-src"], vec!["'self'"]);
     assert_eq!(directives["script-src"], vec!["'self'"]);
     assert_eq!(directives["style-src"], vec!["'self'", "'unsafe-inline'"]);
+    assert_eq!(
+        directives["style-src-attr"],
+        vec!["'unsafe-inline'"],
+        "inline style attributes need an explicit attribute directive because Tauri adds a style-src nonce"
+    );
     assert_eq!(directives["img-src"], vec!["'self'", "data:"]);
     assert_eq!(directives["font-src"], vec!["'self'", "data:"]);
     assert_eq!(
@@ -332,12 +337,12 @@ fn csp_is_locked_self_only_and_compatible_with_export_and_once_ui() {
             .any(|source| source == "'unsafe-inline'"),
         "default-src stays self-only"
     );
-    // Once UI/Next inline style attributes require the documented style-src exception.
+    // Once UI/Next inline style attributes require the documented style-src-attr exception.
     assert!(
-        directives["style-src"]
+        directives["style-src-attr"]
             .iter()
             .any(|source| source == "'unsafe-inline'"),
-        "Once UI inline style attributes need style-src unsafe-inline"
+        "Once UI inline style attributes need style-src-attr unsafe-inline"
     );
 
     // Validate against the production static export when present (always in the
@@ -367,6 +372,79 @@ fn csp_is_locked_self_only_and_compatible_with_export_and_once_ui() {
             && !index.contains("href=\"http://")
             && !index.contains("href=\"https://"),
         "production export must not reference remote scripts or assets"
+    );
+}
+
+fn effective_tauri_csp_directives(csp: &str, nonce: &str) -> BTreeMap<String, Vec<String>> {
+    let mut directives = csp_directives(csp);
+    directives
+        .entry("style-src".to_owned())
+        .or_default()
+        .push(format!("'nonce-{nonce}'"));
+    directives
+}
+
+/// CSP3: an explicit style-src-attr directive governs inline style attributes.
+/// Without it, style-src falls back, and a nonce/hash in style-src makes
+/// `'unsafe-inline'` ignored even for attributes.
+fn inline_style_attribute_allowed(directives: &BTreeMap<String, Vec<String>>) -> bool {
+    if let Some(attr) = directives.get("style-src-attr") {
+        return attr.iter().any(|source| source == "'unsafe-inline'");
+    }
+    let Some(fallback) = directives.get("style-src") else {
+        return false;
+    };
+    let has_nonce_or_hash = fallback.iter().any(|source| {
+        source.starts_with("'nonce-")
+            || source.starts_with("'sha256-")
+            || source.starts_with("'sha384-")
+            || source.starts_with("'sha512-")
+    });
+    fallback.iter().any(|source| source == "'unsafe-inline'") && !has_nonce_or_hash
+}
+
+#[test]
+fn csp_style_nonce_preserves_inline_style_attribute_allowance() {
+    let config = config();
+    let csp = config["app"]["security"]["csp"]
+        .as_str()
+        .expect("CSP is a configured string");
+    let effective = effective_tauri_csp_directives(csp, "testnonce");
+
+    // Tauri's runtime style-src modification appends a random nonce.
+    assert!(
+        effective["style-src"]
+            .iter()
+            .any(|source| source == "'nonce-testnonce'"),
+        "Tauri injects a style nonce into style-src"
+    );
+    assert_eq!(
+        effective["style-src-attr"],
+        vec!["'unsafe-inline'"],
+        "style-src-attr must survive Tauri's style-src nonce injection"
+    );
+    assert!(
+        inline_style_attribute_allowed(&effective),
+        "inline style attributes must remain allowed under the effective Tauri policy"
+    );
+
+    // Regression control: without style-src-attr, the injected style-src nonce
+    // suppresses 'unsafe-inline' for style attributes per CSP3.
+    let mut without_attr = effective.clone();
+    without_attr.remove("style-src-attr");
+    assert!(
+        !inline_style_attribute_allowed(&without_attr),
+        "style-src nonce suppresses style-src unsafe-inline for attributes without style-src-attr"
+    );
+
+    // Script hashing remains enabled; no unsafe-inline/unsafe-eval script policy.
+    assert_eq!(effective["script-src"], vec!["'self'"]);
+    assert!(
+        matches!(
+            config["app"]["security"].get("dangerousDisableAssetCspModification"),
+            None | Some(Value::Bool(false))
+        ),
+        "asset CSP modification remains enabled so script hashes and style nonces are injected"
     );
 }
 

@@ -22,9 +22,12 @@ Once UI static frontend lives in `../frontend`.
   npm.cmd --prefix frontend run build
   ```
 
-  For a client-only compile before the frontend is available, an untracked
-  placeholder `../frontend/out/index.html` is enough for `cargo check`/tests,
-  but real Tauri builds and CSP validation need the real export.
+  An untracked placeholder `../frontend/out/index.html` only satisfies Tauri's
+  `generate_context!` compile-time check so `cargo check` can run. The client
+  test suite inspects the real production export (Once UI `ThemeInit`, Next RSC
+  inline scripts, inline style elements) in `installer_config`, so build the
+  real export before running `cargo test`; a placeholder makes those tests
+  fail. Real Tauri builds also require the real export.
 - For the release build on a machine without NSIS / the WebView2 offline
   installer cached, network access to download Tauri's build tools is needed.
   The built installer itself installs WebView2 offline.
@@ -161,18 +164,26 @@ directories.
 - **CSP** (`tauri.conf.json`, locked in `tests/installer_config.rs`):
 
   ```text
-  default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+  default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
   ```
 
   It is self-only with no remote scripts/assets/hosts and no `unsafe-eval` or
   `asset:` broadening. Tauri's asset CSP modification is left enabled: it
-  hashes non-empty inline scripts (Next RSC bootstrap and Once UI
-  `ThemeInit`) with SHA-256 and injects a nonce into `<style>` elements at
-  serve time. The single documented exception is `style-src 'unsafe-inline'`,
-  required by Once UI's inline style attributes (the export contains inline
-  `style="..."` attributes). `connect-src` adds only `ipc:` and the Tauri IPC
-  loopback `http://ipc.localhost`; `img-src`/`font-src` keep local `data:`.
-  The final export is revalidated at the Stage 5 gate after frontend U9 lands.
+  hashes non-empty inline scripts (Next RSC bootstrap and Once UI `ThemeInit`)
+  with SHA-256 into `script-src`, and injects a random nonce into `<style>`
+  elements and the effective `style-src` at serve time. Under CSP3 that
+  `style-src` nonce causes `'unsafe-inline'` in `style-src` to be ignored for
+  inline `style="..."` attributes, which Once UI/Next SSR and runtime styles
+  rely on. The explicit `style-src-attr 'unsafe-inline'` directive is therefore
+  required: it allows inline style attributes while `<style>` elements still
+  require Tauri's nonce or `'self'`. This is the only inline allowance;
+  `script-src` remains `'self'` with Tauri hash injection and has no
+  `'unsafe-inline'` or `'unsafe-eval'`. `connect-src` adds only `ipc:` and the
+  Tauri IPC loopback `http://ipc.localhost`; `img-src`/`font-src` keep local
+  `data:`. A headless-Chrome regression confirmed that with a `style-src`
+  nonce, inline style attributes resolve without `style-src-attr` and with it
+  resolve (computed style applies). The final export is revalidated at the
+  Stage 5 gate after frontend U9 lands.
 - **Dialog/opener**: native folder picking and run-folder reveal happen in
   Rust through validated commands; the WebView never receives dialog/opener
   permissions and the app starts no localhost HTTP server (the Next dev server
@@ -252,11 +263,16 @@ data or registry keys. Highlights:
 
 - `settings_commands.rs`: `save_app_settings` / `pick_output_root` validation,
   persistence, retained-picker behavior, cancel/error paths, transactional
-  rollback, and immediate `RequestGate` updates via an injectable picker.
-- `installer_config.rs`: NSIS/bundle/window/icon config, CSP policy and
-  production export compatibility, explicit capability list, exact contract
-  command manifest/capability/generated permissions, removed-command absence,
-  and pinned toolchain/dependency versions.
+  rollback, contract DTO serialization, and immediate `RequestGate` updates via
+  an injectable picker. Command wrapper unit tests cover picker task error
+  mapping. The real native folder dialog is not opened by automated tests; it
+  is exercised by the manual/installed gate picker check.
+- `installer_config.rs`: NSIS/bundle/window/icon config, CSP policy (including
+  a regression test that Tauri's style nonce leaves `style-src-attr`
+  effective for inline style attributes), production export compatibility,
+  explicit capability list, exact contract command manifest/capability/generated
+  permissions, removed-command absence, and pinned toolchain/dependency
+  versions.
 - `app_contract.rs`: shell config, exact command registration/allow
   permissions, snake_case DTO shapes, and `get_app_info` versions.
 - Existing Stage 1-4 suites cover sites/settings storage, directories, run
@@ -265,9 +281,13 @@ data or registry keys. Highlights:
 
 ## Troubleshooting and Known Limitations
 
-- **Build fails with missing `frontendDist`**: build the frontend export
-  (`npm.cmd --prefix frontend run build`) or create an untracked placeholder
-  `frontend/out/index.html` before running Cargo checks.
+- **Build fails with missing `frontendDist`**: `generate_context!` requires
+  `frontend/out` to exist. Build the real frontend export
+  (`npm.cmd --prefix frontend run build`); an untracked placeholder
+  `frontend/out/index.html` is only enough for compile checks such as
+  `cargo check`, not the real export assertions in the client test suite.
+  `installer_config` tests fail against a placeholder because they verify the
+  real Once UI/Next bootstrap export under the CSP.
 - **Release build needs network/tooling**: Tauri may need to download NSIS
   and the WebView2 offline installer package the first time. If downloads are
   unavailable, the Cargo tests and debug build still work; report the exact
