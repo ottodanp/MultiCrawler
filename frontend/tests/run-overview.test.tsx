@@ -43,7 +43,7 @@ describe("RunOverview", () => {
     expect(screen.getByText("Output folder")).toBeTruthy();
     expect(screen.getByText(fixtureRunSummary.output_dir)).toBeTruthy();
     expect(screen.getByText("Configuration snapshot")).toBeTruthy();
-    expect(screen.getByText("example.test and all subdomains")).toBeTruthy();
+    expect(screen.getByText("Registrable domain and all subdomains")).toBeTruthy();
     expect(screen.getByText("Sensitive markers")).toBeTruthy();
     expect(counterValue("Queued")).toContain("2");
     expect(counterValue("In flight")).toContain("1");

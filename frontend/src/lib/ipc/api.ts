@@ -71,7 +71,12 @@ export type CommandName = (typeof COMMAND_NAMES)[number];
 /** Every backend interaction goes through this interface. */
 export interface MultiCrawlerApi {
   getAppInfo(): Promise<AppInfo>;
-  subscribeEvents(handler: (event: AppEvent) => void): () => void;
+  /**
+   * Opens the single event channel. Resolves with an unsubscribe callback only
+   * after the backend accepted the subscription, so callers can surface
+   * failures and keep the previous subscription alive during resubscription.
+   */
+  subscribeEvents(handler: (event: AppEvent) => void): Promise<() => void>;
   listSites(): Promise<SiteSummary[]>;
   saveSite(input: SiteInput): Promise<SiteSummary>;
   deleteSite(siteId: string): Promise<null>;

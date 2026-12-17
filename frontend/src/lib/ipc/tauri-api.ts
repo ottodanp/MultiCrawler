@@ -46,14 +46,15 @@ function withDefined(args: InvokeArgs): InvokeArgs {
 /** The only module that imports Tauri's invoke and Channel APIs. */
 export class TauriApi implements MultiCrawlerApi {
   private stopActiveSubscription: (() => void) | null = null;
+  private nextSubscriptionGeneration = 0;
+  private acceptedSubscriptionGeneration = 0;
 
   getAppInfo(): Promise<AppInfo> {
     return invoke<AppInfo>("get_app_info", {});
   }
 
-  subscribeEvents(handler: (event: AppEvent) => void): () => void {
-    this.stopActiveSubscription?.();
-
+  async subscribeEvents(handler: (event: AppEvent) => void): Promise<() => void> {
+    const generation = ++this.nextSubscriptionGeneration;
     const channel = new Channel<AppEvent>();
     let active = true;
     channel.onmessage = (event: AppEvent) => {
@@ -62,17 +63,38 @@ export class TauriApi implements MultiCrawlerApi {
       }
     };
 
-    const stop = () => {
+    const stopThis = () => {
       active = false;
       channel.onmessage = () => undefined;
-      if (this.stopActiveSubscription === stop) {
+      if (this.stopActiveSubscription === stopThis) {
         this.stopActiveSubscription = null;
       }
     };
-    this.stopActiveSubscription = stop;
 
-    void invoke<null>("subscribe_events", { channel }).catch(() => undefined);
-    return stop;
+    try {
+      // Keep the previous channel forwarding until the backend confirms the
+      // replacement, so events cannot fall into a handshake gap.
+      await invoke<null>("subscribe_events", { channel });
+    } catch (error) {
+      stopThis();
+      throw error;
+    }
+
+    if (generation <= this.acceptedSubscriptionGeneration) {
+      // A newer subscribe call was already accepted (possibly while this one
+      // was in flight); retire this channel instead of clobbering the newer.
+      stopThis();
+      return stopThis;
+    }
+    // Read the currently accepted channel after the await so concurrent
+    // successes always stop the channel that was actually active.
+    const previous = this.stopActiveSubscription;
+    this.acceptedSubscriptionGeneration = generation;
+    this.stopActiveSubscription = stopThis;
+    if (previous !== null && previous !== stopThis) {
+      previous();
+    }
+    return stopThis;
   }
 
   listSites(): Promise<SiteSummary[]> {

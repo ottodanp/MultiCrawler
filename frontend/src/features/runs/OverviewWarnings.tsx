@@ -2,6 +2,7 @@
 
 import { Column, Feedback } from "@once-ui-system/core";
 import type { RunConfigSnapshot, RunSummary } from "@/lib/ipc/types";
+import { scopeLabel } from "./run-state";
 
 export interface OverviewWarningsProps {
   run: RunSummary;
@@ -23,7 +24,10 @@ export function OverviewWarnings({ run, config }: OverviewWarningsProps) {
       key: "scope",
       tone: "info",
       title: "Effective scope",
-      description: `${config.registrable_domain}: registrable domain and all subdomains; the root host cannot be excluded.`,
+      description:
+        config.scope === "host_exact"
+          ? `${config.registrable_domain}: ${scopeLabel(config.scope)}.`
+          : `${config.registrable_domain}: ${scopeLabel(config.scope)}; the root host cannot be excluded.`,
     });
     warnings.push({
       key: "robots",

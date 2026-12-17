@@ -116,7 +116,7 @@ describe("Crawl settings", () => {
     vi.spyOn(api, "getRunConfig").mockResolvedValueOnce({
       ...fixtureRunConfigSnapshot,
       registrable_domain: "foo.github.io",
-      scope: "foo.github.io and all subdomains",
+      scope: "registrable_domain",
       respect_robots_txt: true,
     });
     render(
@@ -130,6 +130,12 @@ describe("Crawl settings", () => {
     ).toBeTruthy();
     expect(screen.getByText("Configuration snapshot")).toBeTruthy();
     expect(screen.getByText("Effective scope")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "foo.github.io: Registrable domain and all subdomains; the root host cannot be excluded.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getAllByText("Registrable domain and all subdomains").length).toBeGreaterThan(0);
     expect(screen.getByText("robots.txt is on")).toBeTruthy();
     expect(screen.getByText("URL patterns are active")).toBeTruthy();
     expect(screen.getByText("1 pattern set(s) active")).toBeTruthy();
@@ -137,6 +143,27 @@ describe("Crawl settings", () => {
     expect(screen.getByText(/robots\.txt skips/)).toBeTruthy();
     expect(screen.getByText(/challenge blocks/)).toBeTruthy();
     expect(screen.getByText("1 failed request(s)")).toBeTruthy();
+  });
+
+  it("renders host_exact scope with exact-host wording", async () => {
+    const api = new MockApi();
+    vi.spyOn(api, "getRunConfig").mockResolvedValueOnce({
+      ...fixtureRunConfigSnapshot,
+      root_url: "http://localhost:8123/",
+      registrable_domain: "localhost",
+      scope: "host_exact",
+    });
+    render(
+      <Providers api={api}>
+        <RunOverview runId={fixtureRunIds.primary} navigate={vi.fn()} />
+      </Providers>,
+    );
+
+    expect(await screen.findByText("Exact host only")).toBeTruthy();
+    expect(
+      screen.getByText("localhost: Exact host only."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/root host cannot be excluded/)).toBeNull();
   });
 
   it("saves robots on for a new site and shows it in the started run's snapshot summary", async () => {

@@ -65,7 +65,7 @@ export const fixturePatternSetIds = {
 
 export const fixtureAppInfo = {
   app_version: "0.1.0",
-  contract_version: "1",
+  contract_version: 1,
   schema_version: 1,
 } satisfies AppInfo;
 
@@ -202,7 +202,7 @@ export const fixtureRunSummary = {
 export const fixtureRunConfigSnapshot = {
   root_url: fixtureSiteDocs.root_url,
   registrable_domain: fixtureSiteDocs.registrable_domain,
-  scope: "example.test and all subdomains",
+  scope: "registrable_domain",
   per_site_concurrency: fixtureSiteDocs.per_site_concurrency,
   request_delay_ms: fixtureSiteDocs.request_delay_ms,
   max_depth: fixtureSiteDocs.max_depth,

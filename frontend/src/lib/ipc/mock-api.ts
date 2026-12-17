@@ -46,6 +46,7 @@ import type {
   RunPage,
   RunState,
   RunSummary,
+  Scope,
   SessionStatus,
   SiteInput,
   SiteSummary,
@@ -80,6 +81,27 @@ function clone<T>(value: T): T {
 
 function isTerminal(state: RunState): boolean {
   return TERMINAL_STATES.has(state);
+}
+
+function isHostExactHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.$/, "");
+  return (
+    normalized === "localhost" ||
+    normalized.startsWith("[") ||
+    normalized.includes(":") ||
+    /^\d+(?:\.\d+)+$/.test(normalized) ||
+    !normalized.includes(".")
+  );
+}
+
+function mockScopeForRootUrl(rootUrl: string): Scope {
+  try {
+    return isHostExactHost(new URL(rootUrl).hostname)
+      ? "host_exact"
+      : "registrable_domain";
+  } catch {
+    return "host_exact";
+  }
 }
 
 function paginate<T>(
@@ -240,7 +262,7 @@ export class MockApi implements MultiCrawlerApi {
     return {
       root_url: site.root_url,
       registrable_domain: site.registrable_domain,
-      scope: `${site.registrable_domain} and all subdomains`,
+      scope: mockScopeForRootUrl(site.root_url),
       per_site_concurrency: perSiteConcurrency ?? site.per_site_concurrency,
       request_delay_ms: site.request_delay_ms,
       max_depth: site.max_depth,
@@ -274,7 +296,7 @@ export class MockApi implements MultiCrawlerApi {
       site_name: site.name,
       root_url: site.root_url,
       registrable_domain: site.registrable_domain,
-      output_dir: `${root}\\${site.slug}_20260115-120000_${runId.slice(-8)}`,
+      output_dir: `${root}\\${site.slug}_20260115-120000_${runId.slice(0, 8)}`,
       state: "queued",
       pause_reason: null,
       error_summary: null,
@@ -331,7 +353,9 @@ export class MockApi implements MultiCrawlerApi {
     return clone(this.appInfo);
   }
 
-  subscribeEvents(handler: (event: AppEvent) => void): () => void {
+  async subscribeEvents(handler: (event: AppEvent) => void): Promise<() => void> {
+    // Replacement is synchronous before the returned promise resolves, so
+    // mock subscribers never see a gap between handlers.
     this.subscriber = handler;
     return () => {
       if (this.subscriber === handler) {
@@ -441,8 +465,9 @@ export class MockApi implements MultiCrawlerApi {
       this.failure("not_found", `Site not found: ${input.site_id}`, "site_id");
     }
     const siteId = existing ? existing.site_id : this.nextMockId();
-    // Fixture-only approximation (last two labels); production derives the
-    // registrable domain with the public suffix list.
+    // Fixture-only approximation (last two labels). Production derives the
+    // registrable domain with the public suffix list, including private
+    // suffixes; MockApi deliberately does not implement PSL parsing.
     const normalizedHost = host.replace(/\.$/, "");
     const labels = normalizedHost.split(".");
     const domain =

@@ -59,18 +59,33 @@ export function LogPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [pendingNewLines, setPendingNewLines] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
+  // null means follow the newest entries; a number is the start index of an
+  // explicitly paged window over retained loaded entries.
+  const [windowStart, setWindowStart] = useState<number | null>(null);
+  const [scrollNonce, setScrollNonce] = useState(0);
   const followTailRef = useRef(true);
   const previousSeqsRef = useRef<Set<number>>(new Set());
   const previousMinSeqRef = useRef<number | null>(null);
+  const previousMaxSeqRef = useRef<number | null>(null);
   const previousScrollHeightRef = useRef(0);
   const initializedRef = useRef(false);
+  const pendingScrollRef = useRef<"top" | "bottom" | null>(null);
 
-  const boundedEntries = useMemo(() => {
-    if (entries.length <= maxEntries) {
-      return entries as LogEntry[];
-    }
-    return entries.slice(entries.length - maxEntries);
-  }, [entries, maxEntries]);
+  const totalEntries = entries.length;
+  const maxWindow = Math.max(0, totalEntries - maxEntries);
+  const visibleStart =
+    maxEntries <= 0
+      ? 0
+      : Math.min(maxWindow, Math.max(0, windowStart ?? maxWindow));
+  const visibleEnd = Math.min(totalEntries, visibleStart + Math.max(0, maxEntries));
+  const boundedEntries = useMemo(
+    () => entries.slice(visibleStart, visibleEnd) as LogEntry[],
+    [entries, visibleStart, visibleEnd],
+  );
+  const hasOlderLoaded = visibleStart > 0;
+  const hasNewerLoaded = visibleEnd < totalEntries || visibleStart < maxWindow;
+  const hiddenOlderCount = visibleStart;
+  const hiddenNewerCount = totalEntries - visibleEnd;
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -78,16 +93,18 @@ export function LogPanel({
       return;
     }
 
-    const currentSeqs = new Set(boundedEntries.map((entry) => entry.seq));
-    const added = boundedEntries.filter(
+    const currentSeqs = new Set(entries.map((entry) => entry.seq));
+    const added = entries.filter(
       (entry) => !previousSeqsRef.current.has(entry.seq),
     );
     const previousMin = previousMinSeqRef.current;
+    const previousMax = previousMaxSeqRef.current;
 
     if (!initializedRef.current) {
       initializedRef.current = true;
       previousSeqsRef.current = currentSeqs;
-      previousMinSeqRef.current = boundedEntries[0]?.seq ?? null;
+      previousMinSeqRef.current = entries[0]?.seq ?? null;
+      previousMaxSeqRef.current = entries.at(-1)?.seq ?? null;
       previousScrollHeightRef.current = element.scrollHeight;
       if (followTailRef.current) {
         element.scrollTop = bottomScrollTop(element);
@@ -98,35 +115,62 @@ export function LogPanel({
     }
 
     const addedOlder =
-      previousMin !== null &&
-      added.length > 0 &&
-      added.every((entry) => entry.seq < previousMin)
-        ? added.length
-        : 0;
-    const addedNewer = added.length - addedOlder;
+      previousMin === null
+        ? []
+        : added.filter((entry) => entry.seq < previousMin);
+    const addedNewer =
+      previousMax === null
+        ? added
+        : added.filter((entry) => entry.seq > previousMax);
 
-    if (addedOlder > 0) {
+    if (addedOlder.length > 0 && totalEntries > maxEntries) {
+      // Jump to the newly loaded older window instead of letting the
+      // newest-500 window silently discard it, and stop auto-following the
+      // hidden tail while that older window is displayed.
+      setWindowStart(
+        Math.min(
+          Math.max(0, totalEntries - maxEntries),
+          Math.max(0, addedOlder.length - maxEntries),
+        ),
+      );
+      followTailRef.current = false;
+      setAtBottom(false);
+      pendingScrollRef.current = "top";
+      setScrollNonce((current) => current + 1);
+    } else if (addedOlder.length > 0) {
       const heightDelta = element.scrollHeight - previousScrollHeightRef.current;
       if (heightDelta > 0) {
         element.scrollTop = element.scrollTop + heightDelta;
       }
     }
 
-    if (addedNewer > 0) {
+    if (addedNewer.length > 0) {
       if (followTailRef.current) {
         element.scrollTop = bottomScrollTop(element);
         setPendingNewLines(0);
         setAtBottom(true);
       } else {
-        setPendingNewLines((current) => current + addedNewer);
+        setPendingNewLines((current) => current + addedNewer.length);
         setAtBottom(false);
       }
     }
 
     previousSeqsRef.current = currentSeqs;
-    previousMinSeqRef.current = boundedEntries[0]?.seq ?? null;
+    previousMinSeqRef.current = entries[0]?.seq ?? null;
+    previousMaxSeqRef.current = entries.at(-1)?.seq ?? null;
     previousScrollHeightRef.current = element.scrollHeight;
-  }, [boundedEntries, maxEntries]);
+  }, [entries, maxEntries, totalEntries]);
+
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    const element = scrollRef.current;
+    if (pending === null || !element) {
+      return;
+    }
+    pendingScrollRef.current = null;
+    element.scrollTop = pending === "top" ? 0 : bottomScrollTop(element);
+    previousScrollHeightRef.current = element.scrollHeight;
+  }, [visibleStart, scrollNonce]);
 
   const handleScroll = () => {
     const element = scrollRef.current;
@@ -146,7 +190,9 @@ export function LogPanel({
 
   const jumpToLatest = () => {
     const element = scrollRef.current;
+    pendingScrollRef.current = null;
     followTailRef.current = true;
+    setWindowStart(null);
     setAtBottom(true);
     setPendingNewLines(0);
     if (element) {
@@ -155,6 +201,32 @@ export function LogPanel({
     }
   };
 
+  const showOlderLoaded = () => {
+    followTailRef.current = false;
+    setAtBottom(false);
+    setWindowStart(Math.max(0, visibleStart - maxEntries));
+  };
+
+  const showNewerLoaded = () => {
+    const nextStart = Math.min(maxWindow, visibleStart + maxEntries);
+    if (nextStart >= maxWindow) {
+      pendingScrollRef.current = null;
+      setWindowStart(null);
+      followTailRef.current = true;
+      setAtBottom(true);
+      setPendingNewLines(0);
+      const element = scrollRef.current;
+      if (element) {
+        element.scrollTop = bottomScrollTop(element);
+        previousScrollHeightRef.current = element.scrollHeight;
+      }
+    } else {
+      followTailRef.current = false;
+      setWindowStart(nextStart);
+    }
+  };
+
+  const viewingOldWindow = visibleStart < maxWindow;
   const jumpLabel =
     pendingNewLines > 0
       ? `Jump to latest (${pendingNewLines} new ${pendingNewLines === 1 ? "line" : "lines"})`
@@ -163,7 +235,7 @@ export function LogPanel({
   return (
     <Column fillWidth gap="8">
       <Row fillWidth gap="8" vertical="center" horizontal="between" wrap>
-        <Row gap="8" vertical="center">
+        <Row gap="8" vertical="center" wrap>
           {hasOlder || loadingOlder ? (
             <Button
               variant="secondary"
@@ -175,11 +247,34 @@ export function LogPanel({
               onClick={() => onLoadOlder?.()}
             />
           ) : null}
+          {hasOlderLoaded ? (
+            <Button
+              variant="secondary"
+              size="s"
+              label="Older loaded"
+              aria-label="Older loaded"
+              onClick={showOlderLoaded}
+            />
+          ) : null}
+          {hasNewerLoaded ? (
+            <Button
+              variant="secondary"
+              size="s"
+              label="Newer loaded"
+              aria-label="Newer loaded"
+              onClick={showNewerLoaded}
+            />
+          ) : null}
           <Text textVariant="body-default-s" onBackground="neutral-weak">
-            {boundedEntries.length} line{boundedEntries.length === 1 ? "" : "s"}
+            {totalEntries > boundedEntries.length
+              ? `${boundedEntries.length} of ${totalEntries} loaded lines`
+              : `${boundedEntries.length} line${boundedEntries.length === 1 ? "" : "s"}`}
+            {hiddenOlderCount > 0 || hiddenNewerCount > 0
+              ? ` (${hiddenOlderCount} older, ${hiddenNewerCount} newer hidden)`
+              : ""}
           </Text>
         </Row>
-        {!atBottom ? (
+        {!atBottom || viewingOldWindow ? (
           <Button
             variant="secondary"
             size="s"

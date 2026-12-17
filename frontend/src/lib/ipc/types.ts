@@ -37,6 +37,8 @@ export type VerificationOutcome =
 
 export type LinkClassification = "internal" | "external" | "excluded";
 
+export type Scope = "registrable_domain" | "host_exact";
+
 export type LinkKind = "link" | "redirect";
 
 export type ExclusionReason =
@@ -59,7 +61,7 @@ export interface Page<T> {
 
 export interface AppInfo {
   app_version: string;
-  contract_version: string;
+  contract_version: number;
   schema_version: number;
 }
 
@@ -167,7 +169,7 @@ export interface RunSummary {
 export interface RunConfigSnapshot {
   root_url: string;
   registrable_domain: string;
-  scope: string;
+  scope: Scope;
   per_site_concurrency: number;
   request_delay_ms: number;
   max_depth: number;
