@@ -222,9 +222,9 @@ pub struct CommitPageResult {
 /// Pending artifact paths to clean up after host exclusion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactPath {
-    /// Final relative artifact path.
+    /// Final relative artifact path under the run directory.
     pub relative_path: String,
-    /// Temporary relative or absolute path, if recorded.
+    /// Temporary path relative to the run directory, if recorded.
     pub temp_path: Option<String>,
 }
 
@@ -783,15 +783,19 @@ pub fn commit_page_result(
     let mut inserted_urls = 0_u64;
     for item in &data.discovered {
         let url_key = url_key_for(&item.canonical_url);
-        let exists: Option<i64> = transaction
+        let existing: Option<(String, String)> = transaction
             .query_row(
-                "SELECT 1 FROM urls WHERE url_key = ?1",
+                "SELECT kind, state FROM urls WHERE url_key = ?1",
                 params![url_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(storage_error)?;
-        if exists.is_some() {
+        let upgrade_asset_to_page = match &existing {
+            Some((kind, _)) => item.kind == UrlKind::Page && kind == "asset",
+            None => false,
+        };
+        if existing.is_some() && !upgrade_asset_to_page {
             continue;
         }
         let host_excluded: bool = transaction
@@ -839,27 +843,53 @@ pub fn commit_page_result(
                 Some(data.now.clone()),
             ),
         };
-        transaction
-            .execute(
-                "INSERT INTO urls (
-                    url_key, original_url, canonical_url, host, kind, depth, state,
-                    skip_reason, excluded_at, created_at, updated_at, completed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
-                params![
-                    url_key,
-                    item.original_url,
-                    item.canonical_url,
-                    item.host,
-                    item.kind.as_str(),
-                    i64::from(item.depth),
-                    state,
-                    skip_reason,
-                    excluded_at,
-                    data.now,
-                    completed_at,
-                ],
-            )
-            .map_err(storage_error)?;
+        if upgrade_asset_to_page {
+            // A URL first seen as an asset and later linked as a page must
+            // become a crawlable page row; otherwise it would never be claimed.
+            transaction
+                .execute(
+                    "UPDATE urls
+                     SET original_url = ?1, kind = 'page', depth = ?2, state = ?3,
+                         skip_reason = ?4, excluded_at = ?5, lease_token = NULL,
+                         lease_expires_at = NULL, next_attempt_at = NULL, error = NULL,
+                         http_status = NULL, content_type = NULL, body_size = NULL,
+                         final_url = NULL, completed_at = ?6, updated_at = ?7
+                     WHERE url_key = ?8 AND kind = 'asset'",
+                    params![
+                        item.original_url,
+                        i64::from(item.depth),
+                        state,
+                        skip_reason,
+                        excluded_at,
+                        completed_at,
+                        data.now,
+                        url_key,
+                    ],
+                )
+                .map_err(storage_error)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO urls (
+                        url_key, original_url, canonical_url, host, kind, depth, state,
+                        skip_reason, excluded_at, created_at, updated_at, completed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                    params![
+                        url_key,
+                        item.original_url,
+                        item.canonical_url,
+                        item.host,
+                        item.kind.as_str(),
+                        i64::from(item.depth),
+                        state,
+                        skip_reason,
+                        excluded_at,
+                        data.now,
+                        completed_at,
+                    ],
+                )
+                .map_err(storage_error)?;
+        }
         inserted_urls += 1;
     }
     transaction.commit().map_err(storage_error)?;
@@ -1341,9 +1371,29 @@ pub fn classify_link_policy(
     classification
 }
 
+fn with_read_snapshot<T>(
+    conn: &Connection,
+    query: impl FnOnce(&Connection) -> Result<T, CrawlError>,
+) -> Result<T, CrawlError> {
+    conn.execute_batch("BEGIN").map_err(storage_error)?;
+    match query(conn) {
+        Ok(value) => {
+            conn.execute_batch("COMMIT").map_err(storage_error)?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 /// Load classified link rows in discovery order.
 pub fn load_classified_links(conn: &Connection) -> Result<Vec<LinkRow>, CrawlError> {
-    load_classified_links_with_id(conn).map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+    with_read_snapshot(conn, |conn| {
+        load_classified_links_with_id(conn)
+            .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+    })
 }
 
 fn load_classified_links_with_id(conn: &Connection) -> Result<Vec<(i64, LinkRow)>, CrawlError> {
@@ -1415,6 +1465,11 @@ fn load_classified_links_with_id(conn: &Connection) -> Result<Vec<(i64, LinkRow)
 
 /// Cursor-page classified links with optional search over source, target, and anchor text.
 pub fn query_links(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, CrawlError> {
+    with_read_snapshot(conn, |conn| query_links_snapshot(conn, query))
+}
+
+fn query_links_snapshot(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, CrawlError> {
+    const BATCH_SIZE: i64 = 256;
     let limit = if query.limit == 0 {
         100
     } else {
@@ -1441,32 +1496,97 @@ pub fn query_links(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, Cra
         scope: run.scope,
     };
     let excluded_hosts = load_excluded_hosts(conn)?;
-    let rows = load_classified_links_with_id(conn)?;
     let mut items = Vec::new();
     let mut last_returned_id = None;
     let mut has_more = false;
-    for (id, mut link) in rows {
-        if id <= after_id {
-            continue;
-        }
-        let classification = classify_link_policy(&mut link, &scope_info, &excluded_hosts);
-        if classification != query.classification {
-            continue;
-        }
-        if let Some(search) = &search {
-            let matches = link.source_url.to_lowercase().contains(search)
-                || link.target_url.to_lowercase().contains(search)
-                || link.anchor_text.to_lowercase().contains(search);
-            if !matches {
-                continue;
+    let mut batch_after = after_id;
+    'pages: loop {
+        let rows = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, source_url, target_url, anchor_text, kind, source_host,
+                            target_host, source_depth, exclusion_reason
+                     FROM links
+                     WHERE id > ?1
+                     ORDER BY id ASC
+                     LIMIT ?2",
+                )
+                .map_err(storage_error)?;
+            let mapped = statement
+                .query_map(params![batch_after, BATCH_SIZE], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                    ))
+                })
+                .map_err(storage_error)?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(storage_error)?);
             }
-        }
-        if items.len() == limit {
-            has_more = true;
+            rows
+        };
+        if rows.is_empty() {
             break;
         }
-        last_returned_id = Some(id);
-        items.push(link);
+        for (
+            id,
+            source_url,
+            target_url,
+            anchor_text,
+            kind,
+            source_host,
+            target_host,
+            source_depth,
+            exclusion_reason,
+        ) in rows
+        {
+            batch_after = id;
+            let kind = LinkKind::parse(&kind)
+                .ok_or_else(|| corrupt(format!("unknown link kind {kind}")))?;
+            let exclusion_reason = match exclusion_reason {
+                Some(value) => Some(
+                    ExclusionReason::parse(&value)
+                        .ok_or_else(|| corrupt(format!("unknown exclusion reason {value}")))?,
+                ),
+                None => None,
+            };
+            let mut link = LinkRow {
+                source_url,
+                target_url,
+                anchor_text,
+                kind,
+                source_host,
+                target_host,
+                source_depth: source_depth.max(0) as u32,
+                exclusion_reason,
+            };
+            let classification = classify_link_policy(&mut link, &scope_info, &excluded_hosts);
+            if classification != query.classification {
+                continue;
+            }
+            if let Some(search) = &search {
+                let matches = link.source_url.to_lowercase().contains(search)
+                    || link.target_url.to_lowercase().contains(search)
+                    || link.anchor_text.to_lowercase().contains(search);
+                if !matches {
+                    continue;
+                }
+            }
+            if items.len() == limit {
+                has_more = true;
+                break 'pages;
+            }
+            last_returned_id = Some(id);
+            items.push(link);
+        }
     }
     let next_cursor = if has_more {
         last_returned_id.map(|id| id.to_string())
@@ -1478,6 +1598,10 @@ pub fn query_links(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, Cra
 
 /// Build active and excluded subdomain records for a run.
 pub fn load_subdomains(conn: &Connection) -> Result<SubdomainList, CrawlError> {
+    with_read_snapshot(conn, load_subdomains_snapshot)
+}
+
+fn load_subdomains_snapshot(conn: &Connection) -> Result<SubdomainList, CrawlError> {
     let run = load_run(conn)?;
     let root = url::Url::parse(&run.root_url)
         .map_err(|error| corrupt(format!("invalid stored root URL: {error}")))?;
@@ -1628,12 +1752,15 @@ pub fn exclude_host(
         .optional()
         .map_err(storage_error)?;
     if already.is_some() {
+        // Repeat exclusion retries cleanup of any artifact rows that were
+        // marked removed (e.g. after a transient Windows sharing violation).
+        let pending_artifacts = load_artifact_cleanup_paths(&transaction, &host, true)?;
         let record = load_subdomain_record(&transaction, &host, &root_host)?;
         transaction.commit().map_err(storage_error)?;
         return Ok(ExcludeHostOutcome {
             record,
             already_excluded: true,
-            pending_artifacts: Vec::new(),
+            pending_artifacts,
         });
     }
     if run.state.is_terminal() {
@@ -1642,27 +1769,7 @@ pub fn exclude_host(
             action: "exclude a subdomain on a terminal run".to_owned(),
         });
     }
-    let pending_artifacts = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT relative_path, temp_path FROM artifacts
-                 WHERE host = ?1 AND state = 'pending' ORDER BY id ASC",
-            )
-            .map_err(storage_error)?;
-        let rows = statement
-            .query_map(params![host], |row| {
-                Ok(ArtifactPath {
-                    relative_path: row.get(0)?,
-                    temp_path: row.get(1)?,
-                })
-            })
-            .map_err(storage_error)?;
-        let mut paths = Vec::new();
-        for row in rows {
-            paths.push(row.map_err(storage_error)?);
-        }
-        paths
-    };
+    let pending_artifacts = load_artifact_cleanup_paths(&transaction, &host, false)?;
     transaction
         .execute(
             "INSERT INTO excluded_hosts (host, excluded_at) VALUES (?1, ?2)",
@@ -1713,6 +1820,37 @@ pub fn exclude_host(
         already_excluded: false,
         pending_artifacts,
     })
+}
+
+fn load_artifact_cleanup_paths(
+    conn: &Connection,
+    host: &str,
+    include_removed: bool,
+) -> Result<Vec<ArtifactPath>, CrawlError> {
+    let state_filter = if include_removed {
+        "'pending', 'removed'"
+    } else {
+        "'pending'"
+    };
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT relative_path, temp_path FROM artifacts
+             WHERE host = ?1 AND state IN ({state_filter}) ORDER BY id ASC"
+        ))
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map(params![host], |row| {
+            Ok(ArtifactPath {
+                relative_path: row.get(0)?,
+                temp_path: row.get(1)?,
+            })
+        })
+        .map_err(storage_error)?;
+    let mut paths = Vec::new();
+    for row in rows {
+        paths.push(row.map_err(storage_error)?);
+    }
+    Ok(paths)
 }
 
 /// Load committed artifacts for manifest file listing.

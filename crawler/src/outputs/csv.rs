@@ -22,11 +22,24 @@ pub const EXCLUDED_LINK_CSV_HEADER: &str =
 pub const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// Prefix spreadsheet-formula text cells with an apostrophe while leaving SQLite raw.
+///
+/// Spreadsheet applications may trim leading whitespace or control characters
+/// before evaluating a cell, so neutralize when the first non-whitespace
+/// character is a formula trigger or the value begins with a control prefix.
 #[must_use]
 pub fn neutralize_formula_cell(value: &str) -> Cow<'_, str> {
-    match value.as_bytes().first() {
-        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r') => Cow::Owned(format!("'{value}")),
-        _ => Cow::Borrowed(value),
+    let starts_with_control = value
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(byte, b'\t' | b'\r' | b'\n') || byte.is_ascii_control());
+    let first_significant = value
+        .chars()
+        .find(|character| !character.is_whitespace() && !character.is_control());
+    let dangerous = starts_with_control || matches!(first_significant, Some('=' | '+' | '-' | '@'));
+    if dangerous {
+        Cow::Owned(format!("'{value}"))
+    } else {
+        Cow::Borrowed(value)
     }
 }
 

@@ -328,13 +328,34 @@ impl HttpSession {
 
     /// Execute one HTTP request attempt without following redirects.
     pub async fn fetch_once(&self, url: &Url) -> AttemptOutcome {
-        match tokio::time::timeout(self.timeouts.total, self.fetch_once_inner(url)).await {
+        match tokio::time::timeout(
+            self.timeouts.total,
+            self.fetch_once_inner(url, BodyLimit::Cap),
+        )
+        .await
+        {
             Ok(outcome) => outcome,
             Err(_) => retry_timeout(TimeoutKind::Total, None, self.timeouts.total),
         }
     }
 
-    async fn fetch_once_inner(&self, url: &Url) -> AttemptOutcome {
+    /// Execute one request and keep at most `max_bytes` of the decoded body.
+    ///
+    /// Used for robots.txt, where RFC 9309 requires parsing at least the first
+    /// 500 KiB rather than discarding oversized 2xx files as failures.
+    pub async fn fetch_once_truncated(&self, url: &Url, max_bytes: usize) -> AttemptOutcome {
+        match tokio::time::timeout(
+            self.timeouts.total,
+            self.fetch_once_inner(url, BodyLimit::Truncate(max_bytes)),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => retry_timeout(TimeoutKind::Total, None, self.timeouts.total),
+        }
+    }
+
+    async fn fetch_once_inner(&self, url: &Url, body_limit: BodyLimit) -> AttemptOutcome {
         let request = self.client.get(url.clone());
         let response =
             match tokio::time::timeout(self.timeouts.response_headers, request.send()).await {
@@ -386,7 +407,7 @@ impl HttpSession {
                 });
             }
             if status == 403 {
-                return match self.read_body(response, status).await {
+                return match self.read_body(response, status, body_limit).await {
                     BodyRead::Complete(body) => {
                         if let Some(marker) = challenge_body_evidence(&body) {
                             AttemptOutcome::Challenge(ChallengeSignal {
@@ -436,7 +457,7 @@ impl HttpSession {
             });
         }
 
-        match self.read_body(response, status).await {
+        match self.read_body(response, status, body_limit).await {
             BodyRead::Complete(body) => AttemptOutcome::Response(FetchResponse {
                 status,
                 url: final_url,
@@ -447,8 +468,14 @@ impl HttpSession {
         }
     }
 
-    async fn read_body(&self, mut response: reqwest::Response, status: u16) -> BodyRead {
-        if let Some(length) = response.content_length()
+    async fn read_body(
+        &self,
+        mut response: reqwest::Response,
+        status: u16,
+        body_limit: BodyLimit,
+    ) -> BodyRead {
+        if matches!(body_limit, BodyLimit::Cap)
+            && let Some(length) = response.content_length()
             && length > self.max_body_bytes as u64
         {
             return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
@@ -470,15 +497,32 @@ impl HttpSession {
                     return BodyRead::Outcome(classify_body_error(error, Some(status)));
                 }
                 Ok(Ok(None)) => break,
-                Ok(Ok(Some(chunk))) => {
-                    if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
-                        return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
-                            kind: FetchFailureKind::BodyTooLarge,
-                            message: format!("response body exceeds {} bytes", self.max_body_bytes),
-                        }));
+                Ok(Ok(Some(chunk))) => match body_limit {
+                    BodyLimit::Cap => {
+                        if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
+                            return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
+                                kind: FetchFailureKind::BodyTooLarge,
+                                message: format!(
+                                    "response body exceeds {} bytes",
+                                    self.max_body_bytes
+                                ),
+                            }));
+                        }
+                        body.extend_from_slice(&chunk);
                     }
-                    body.extend_from_slice(&chunk);
-                }
+                    BodyLimit::Truncate(limit) => {
+                        let limit = limit.min(self.max_body_bytes);
+                        let remaining = limit.saturating_sub(body.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = chunk.len().min(remaining);
+                        body.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() || body.len() >= limit {
+                            break;
+                        }
+                    }
+                },
             }
         }
         BodyRead::Complete(body)
@@ -514,6 +558,12 @@ impl HttpSession {
         }
         PrefixRead::Prefix(prefix)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BodyLimit {
+    Cap,
+    Truncate(usize),
 }
 
 enum BodyRead {

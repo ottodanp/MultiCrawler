@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use fixture_server::{FixtureServer, RouteSpec};
 use multicrawler_crawler::config::CrawlRunSpec;
 use multicrawler_crawler::http::{HttpSession, HttpTimeouts};
-use multicrawler_crawler::robots::{PRODUCT_TOKEN, RobotsLoader, RobotsRules, origin_key};
+use multicrawler_crawler::robots::{
+    PRODUCT_TOKEN, ROBOTS_BODY_LIMIT, RobotsLoader, RobotsRules, origin_key,
+};
 use multicrawler_crawler::store::Store;
 use multicrawler_crawler::store::queries::RobotsOutcome;
 use multicrawler_crawler::url_scope::canonicalize_url;
@@ -533,4 +535,189 @@ async fn robots_on_skips_disallowed_page_and_asset_and_uses_cookieless_robots_re
         .query_row("SELECT COUNT(*) FROM robots_cache", [], |row| row.get(0))
         .expect("cache rows");
     assert_eq!(cache_rows, 1);
+}
+
+#[tokio::test]
+async fn loader_treats_408_as_unavailable_without_retry() {
+    let fixture = FixtureServer::start().await;
+    let host = "robots-408.test";
+    fixture.set_route(
+        host,
+        "/robots.txt",
+        RouteSpec::text("User-agent: *\nDisallow: /\n").status(408),
+    );
+    let temp = TempDir::new("robots-408");
+    let run_dir = temp.run_dir("run");
+    let store = Store::open_in_run_dir(&run_dir).expect("store");
+    let spec = spec_for(&format!("http://{host}:{}/", fixture.addr.port()));
+    let session = HttpSession::for_robots(&spec).expect("robots session");
+    let loader = RobotsLoader::with_session(session);
+    let gate = RequestGate::new(2);
+    let target = url_for(&fixture, host, "/page");
+    let rules = loader
+        .rules_for(&target, &store, &gate)
+        .await
+        .expect("rules");
+    assert_eq!(rules.outcome(), RobotsOutcome::AllowAll);
+    assert!(rules.is_allowed(&target));
+    assert_eq!(
+        fixture.request_count("/robots.txt"),
+        1,
+        "408 must not be retried into disallow-all"
+    );
+}
+
+#[tokio::test]
+async fn loader_parses_prefix_of_oversized_2xx_robots_body() {
+    let fixture = FixtureServer::start().await;
+    let host = "robots-large.test";
+    let mut body = String::from("User-agent: *\nDisallow: /private/\n");
+    body.push_str(&"#".repeat(ROBOTS_BODY_LIMIT + 64 * 1024));
+    fixture.set_robots(host, 200, &body);
+    let temp = TempDir::new("robots-large");
+    let run_dir = temp.run_dir("run");
+    let store = Store::open_in_run_dir(&run_dir).expect("store");
+    let spec = spec_for(&format!("http://{host}:{}/", fixture.addr.port()));
+    let session = HttpSession::for_robots(&spec).expect("robots session");
+    let loader = RobotsLoader::with_session(session);
+    let gate = RequestGate::new(2);
+    let target = url_for(&fixture, host, "/private/page");
+    let rules = loader
+        .rules_for(&target, &store, &gate)
+        .await
+        .expect("rules");
+    assert_eq!(rules.outcome(), RobotsOutcome::Rules);
+    assert!(!rules.is_allowed(&target));
+    let cached = store
+        .cached_robots(&origin_key(&target))
+        .expect("cached lookup")
+        .expect("cached rules");
+    assert!(
+        cached
+            .body
+            .as_deref()
+            .is_some_and(|body| body.len() <= ROBOTS_BODY_LIMIT),
+        "cached robots body must be bounded to the parse prefix"
+    );
+}
+
+#[tokio::test]
+async fn robots_redirect_out_of_scope_is_not_fetched() {
+    let fixture = FixtureServer::start().await;
+    let port = fixture.addr.port();
+    let host = "robots-scope.test";
+    let other = "other-robots-scope.test";
+    fixture.set_redirect(
+        host,
+        "/robots.txt",
+        &format!("http://{other}:{port}/robots.txt"),
+    );
+    fixture.set_robots(other, 200, "User-agent: *\nDisallow: /\n");
+    let temp = TempDir::new("robots-scope");
+    let run_dir = temp.run_dir("run");
+    let store = Store::open_in_run_dir(&run_dir).expect("store");
+    let spec = spec_for(&format!("http://{host}:{port}/"));
+    let loader = RobotsLoader::new(&spec).expect("loader");
+    let gate = RequestGate::new(2);
+    let target = url_for(&fixture, host, "/page");
+    let rules = loader
+        .rules_for(&target, &store, &gate)
+        .await
+        .expect("rules");
+    assert_eq!(rules.outcome(), RobotsOutcome::AllowAll);
+    assert!(
+        fixture.requests_for_host(other).is_empty(),
+        "robots redirect must not fetch an external host"
+    );
+    assert_eq!(fixture.request_count("/robots.txt"), 1);
+}
+
+#[tokio::test]
+async fn cancel_aborts_in_flight_robots_fetch_promptly() {
+    let fixture = FixtureServer::start().await;
+    let host = "robots-cancel.test";
+    let port = fixture.addr.port();
+    fixture.set_page(host, "/", "<html><body>home</body></html>");
+    fixture.set_route(
+        host,
+        "/robots.txt",
+        RouteSpec::text("User-agent: *\nDisallow: /\n").delay_ms(2000),
+    );
+    let temp = TempDir::new("robots-cancel");
+    let run_dir = temp.run_dir("run");
+    let (events_tx, _events_rx) = mpsc::channel(64);
+    let mut spec = spec_for(&format!("http://{host}:{port}/"));
+    spec.respect_robots_txt = true;
+    let handle = CrawlRun::start(
+        &run_dir,
+        spec,
+        RunSecrets::default(),
+        RequestGate::new(2),
+        events_tx,
+    )
+    .await
+    .expect("start run");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture.request_count("/robots.txt") == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fixture.request_count("/robots.txt"), 1);
+    let started = Instant::now();
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), handle.cancel())
+        .await
+        .expect("cancel timeout")
+        .expect("cancel result");
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "cancel must abort a slow robots fetch promptly"
+    );
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    assert_eq!(fixture.request_count("/"), 0);
+}
+
+#[tokio::test]
+async fn robots_requests_honor_request_delay_pacing() {
+    let fixture = FixtureServer::start().await;
+    let host = "robots-pacing.test";
+    let port = fixture.addr.port();
+    fixture.set_page(host, "/", "<html><body>home</body></html>");
+    fixture.set_robots(host, 200, "User-agent: *\nAllow: /\n");
+    let temp = TempDir::new("robots-pacing");
+    let run_dir = temp.run_dir("run");
+    let (events_tx, _events_rx) = mpsc::channel(64);
+    let mut spec = spec_for(&format!("http://{host}:{port}/"));
+    spec.respect_robots_txt = true;
+    spec.request_delay_ms = 200;
+    let handle = CrawlRun::start(
+        &run_dir,
+        spec,
+        RunSecrets::default(),
+        RequestGate::new(2),
+        events_tx,
+    )
+    .await
+    .expect("start run");
+    let snapshot = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("wait timeout")
+        .expect("run result");
+    assert_eq!(snapshot.state, RunState::Completed);
+    let requests = fixture.requests();
+    let robots = requests
+        .iter()
+        .find(|request| request.path == "/robots.txt")
+        .expect("robots request");
+    let page = requests
+        .iter()
+        .find(|request| request.path == "/")
+        .expect("page request");
+    let gap = if page.at >= robots.at {
+        page.at.saturating_duration_since(robots.at)
+    } else {
+        robots.at.saturating_duration_since(page.at)
+    };
+    assert!(
+        gap >= Duration::from_millis(150),
+        "robots.txt and page requests spaced only {gap:?}"
+    );
 }

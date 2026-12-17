@@ -837,6 +837,11 @@ async fn formula_prefixes_are_neutralized_in_csv_while_sqlite_stays_raw() {
         "-2+3",
         "@SUM(1,2)",
         "=HYPERLINK(\"http://example.test\",\"click, me\")",
+        "  =SUM(A1:A2)",
+        "\n+cmd",
+        "\t-1+1",
+        "\r@SUM(1,2)",
+        "\u{000b}=1+1",
     ];
     for (index, anchor) in raw_anchors.iter().enumerate() {
         store
@@ -1002,7 +1007,8 @@ async fn log_entries_have_increasing_seq_cursor_pages_and_redaction() {
     let mut appended = Vec::new();
     for index in 1..=25 {
         let message = if index == 25 {
-            "token canary-secret-value and Cookie: session=abc123".to_owned()
+            "token canary-secret-value and Cookie: session=abc123\nSet-Cookie: sid=cookie-canary-999"
+                .to_owned()
         } else {
             format!("message {index}")
         };
@@ -1019,6 +1025,7 @@ async fn log_entries_have_increasing_seq_cursor_pages_and_redaction() {
     assert_eq!(appended[24].level, LogLevel::Info);
     assert!(!appended[24].message.contains("canary-secret-value"));
     assert!(!appended[24].message.contains("abc123"));
+    assert!(!appended[24].message.contains("cookie-canary-999"));
     assert!(appended[24].message.contains("[REDACTED]"));
 
     let newest = store.list_logs(None, 10).expect("newest page");
@@ -1033,7 +1040,7 @@ async fn log_entries_have_increasing_seq_cursor_pages_and_redaction() {
     assert_eq!(newest.next_cursor.as_deref(), Some("16"));
     assert_eq!(
         newest.items.last().map(|entry| entry.message.as_str()),
-        Some("token [REDACTED] and Cookie: [REDACTED]")
+        Some("token [REDACTED] and Cookie: [REDACTED]\nSet-Cookie: [REDACTED]")
     );
 
     let middle = store

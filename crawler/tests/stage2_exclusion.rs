@@ -545,6 +545,84 @@ async fn excluding_completed_host_moves_links_and_labels_or_removes_artifacts() 
 }
 
 #[tokio::test]
+async fn exclusion_cleanup_failure_is_logged_and_does_not_block_export() {
+    let fixture = FixtureServer::start().await;
+    let domain = "excl-cleanup.test";
+    let blog = format!("blog.{domain}");
+    let root = base_url(&fixture, domain, "/");
+    let blog_url = base_url(&fixture, &blog, "/b");
+    fixture.set_page(domain, "/", &format!(r#"<a href="{blog_url}">Blog</a>"#));
+    fixture.set_route(
+        &blog,
+        "/b",
+        RouteSpec::html("<html>blog</html>").delay_ms(1000),
+    );
+    let temp = TempDir::new("stage2-excl-cleanup");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, &root).await;
+    wait_for_request(&fixture, "/b", Duration::from_secs(5)).await;
+
+    let saved_dir = run_dir.join("saved");
+    fs::create_dir_all(&saved_dir).expect("saved dir");
+    let pending_path = saved_dir.join("blog-pending.bin");
+    fs::write(&pending_path, b"pending").expect("pending file");
+    let blog_key = multicrawler_crawler::store::queries::url_key_for(&blog_url);
+    let blog_host = blog.clone();
+    let side_store =
+        multicrawler_crawler::store::Store::open_in_run_dir(&run_dir).expect("side store");
+    side_store
+        .write(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO artifacts (
+                        artifact_id, url_key, kind, relative_path, temp_path, sha256,
+                        size_bytes, state, host, excluded, created_at, committed_at
+                     ) VALUES ('blog-pending', ?1, 'raw', 'saved/blog-pending.bin',
+                               'C:\\outside-unsafe-temp.tmp', 'hash2', 7, 'pending', ?2, 0, 't0', NULL)",
+                    params![blog_key, blog_host],
+                )
+                .map_err(|error| multicrawler_crawler::CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })?;
+            Ok(())
+        })
+        .await
+        .expect("insert artifact");
+    drop(side_store);
+
+    let record = handle
+        .exclude_subdomain(&blog)
+        .await
+        .expect("exclusion succeeds despite unsafe temp path");
+    assert!(record.excluded_at.is_some());
+    assert!(!pending_path.exists(), "safe relative pending path removed");
+
+    let manifest = read_manifest(&run_dir);
+    assert!(
+        manifest
+            .files
+            .iter()
+            .all(|file| file.path != "saved/blog-pending.bin")
+    );
+    let logs = handle.logs(None, 100).await.expect("logs");
+    assert!(
+        logs.items
+            .iter()
+            .any(|entry| entry.message.contains("Failed to remove pending artifact")),
+        "cleanup failure must be visible in the run log"
+    );
+
+    let repeated = handle
+        .exclude_subdomain(&blog)
+        .await
+        .expect("repeat exclusion retries cleanup and export");
+    assert_eq!(repeated, record);
+    let snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+}
+
+#[tokio::test]
 async fn excluding_second_host_produces_both_hosts_excluded_and_is_idempotent() {
     let fixture = FixtureServer::start().await;
     let domain = "excl-both.test";

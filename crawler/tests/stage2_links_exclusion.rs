@@ -922,3 +922,276 @@ async fn cancel_stops_a_running_crawl_finalizes_cancelled_outputs_and_cannot_rep
     assert_eq!(state, "cancelled");
     assert_eq!(in_flight, 0);
 }
+
+#[tokio::test]
+async fn cross_host_in_scope_redirect_queues_target_and_attributes_links_to_final_host() {
+    let fixture = FixtureServer::start().await;
+    let host_a = "www.cross-host.test";
+    let host_b = "blog.cross-host.test";
+    let root = base_url(&fixture, host_a, "/start");
+    let target = base_url(&fixture, host_b, "/page");
+    let final_a = base_url(&fixture, host_a, "/final");
+    let outside = "https://outside.invalid/resource";
+    fixture.set_redirect(host_a, "/start", &target);
+    fixture.set_page(
+        host_b,
+        "/page",
+        &format!(
+            r#"<html><body><a href="{final_a}">Final</a><a href="{outside}">Out</a></body></html>"#
+        ),
+    );
+    fixture.set_page(host_a, "/final", "<html>final</html>");
+
+    let temp = TempDir::new("stage2-cross-host-redirect");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.done, 3);
+    assert_eq!(fixture.request_count("/start"), 1);
+    assert_eq!(fixture.request_count("/page"), 1);
+    assert_eq!(fixture.request_count("/final"), 1);
+
+    let subdomains = handle.subdomains().await.expect("subdomains");
+    let www = subdomains
+        .active
+        .iter()
+        .find(|record| record.host == host_a)
+        .expect("www record");
+    assert!(www.is_root);
+    assert_eq!((www.discovered_urls, www.crawled_urls), (2, 2));
+    let blog = subdomains
+        .active
+        .iter()
+        .find(|record| record.host == host_b)
+        .expect("blog record");
+    assert!(!blog.is_root);
+    assert_eq!((blog.discovered_urls, blog.crawled_urls), (1, 1));
+
+    let internal = handle
+        .links(LinkQuery::new(LinkClassification::Internal))
+        .await
+        .expect("internal links");
+    assert!(internal.items.iter().any(|link| {
+        link.source_url == root
+            && link.target_url == target
+            && link.kind == multicrawler_crawler::LinkKind::Redirect
+    }));
+    let attributed = internal
+        .items
+        .iter()
+        .find(|link| {
+            link.source_url == target
+                && link.target_url == final_a
+                && link.kind == multicrawler_crawler::LinkKind::Link
+        })
+        .expect("link from redirected host attributed to final URL");
+    assert_eq!(attributed.source_host, host_b);
+    assert_eq!(attributed.target_host, host_a);
+
+    let external = handle
+        .links(LinkQuery::new(LinkClassification::External))
+        .await
+        .expect("external links");
+    let outside_row = external
+        .items
+        .iter()
+        .find(|link| link.target_url == outside)
+        .expect("external link row");
+    assert_eq!(outside_row.source_url, target);
+    assert_eq!(outside_row.source_host, host_b);
+
+    let (_, external_rows) = read_csv_rows(&run_dir.join("links/external.csv"));
+    assert_eq!(external_rows.len(), 1);
+    assert_eq!(external_rows[0].get(0), Some(target.as_str()));
+    assert_eq!(external_rows[0].get(4), Some(host_b));
+}
+
+#[tokio::test]
+async fn excluding_cross_host_redirect_target_mid_fetch_aborts_and_moves_edge_to_excluded() {
+    let fixture = FixtureServer::start().await;
+    let host_a = "www.cross-excl.test";
+    let host_b = "slow.cross-excl.test";
+    let root = base_url(&fixture, host_a, "/redirect");
+    let slow = base_url(&fixture, host_b, "/slow");
+    fixture.set_redirect(host_a, "/redirect", &slow);
+    fixture.set_route(
+        host_b,
+        "/slow",
+        RouteSpec::html(r#"<a href="https://outside.invalid/">Out</a>"#).delay_ms(1500),
+    );
+
+    let temp = TempDir::new("stage2-cross-host-exclude");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture.request_count("/slow") == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fixture.request_count("/slow"), 1);
+
+    let excluded = handle
+        .exclude_subdomain(host_b)
+        .await
+        .expect("exclude redirected host");
+    assert!(excluded.excluded_at.is_some());
+    assert_eq!(excluded.discovered_urls, 1);
+    assert_eq!(excluded.crawled_urls, 0);
+
+    let snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.done, 1);
+    assert_eq!(snapshot.progress.excluded, 1);
+    let row = url_row_state(&run_dir, &slow);
+    assert_eq!(row.0, "excluded");
+
+    let (_, internal_rows) = read_csv_rows(&run_dir.join("links/internal.csv"));
+    assert!(
+        internal_rows.is_empty(),
+        "redirect edge to excluded host must leave internal.csv"
+    );
+    let (_, excluded_rows) = read_csv_rows(&run_dir.join("links/excluded.csv"));
+    assert_eq!(excluded_rows.len(), 1);
+    assert_eq!(excluded_rows[0].get(0), Some(root.as_str()));
+    assert_eq!(excluded_rows[0].get(1), Some(slow.as_str()));
+    assert_eq!(excluded_rows[0].get(3), Some("redirect"));
+    assert_eq!(excluded_rows[0].get(7), Some("target_host_excluded"));
+    let (_, external_rows) = read_csv_rows(&run_dir.join("links/external.csv"));
+    assert!(
+        external_rows.is_empty(),
+        "excluded page body must not contribute links"
+    );
+}
+
+#[tokio::test]
+async fn asset_discovered_before_page_is_upgraded_and_crawled() {
+    let fixture = FixtureServer::start().await;
+    let host = "asset-upgrade.test";
+    let root = base_url(&fixture, host, "/");
+    let next = base_url(&fixture, host, "/next");
+    let shared = base_url(&fixture, host, "/shared");
+    fixture.set_page(
+        host,
+        "/",
+        &format!(r#"<img src="{shared}"><a href="{next}">Next</a>"#),
+    );
+    fixture.set_page(host, "/next", &format!(r#"<a href="{shared}">Shared</a>"#));
+    fixture.set_page(host, "/shared", "<html>shared page</html>");
+
+    let temp = TempDir::new("stage2-asset-page");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.done, 3);
+    assert_eq!(fixture.request_count("/shared"), 1);
+    let (state, kind): (String, String) = {
+        let connection = rusqlite::Connection::open_with_flags(
+            run_dir.join("run.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("db");
+        connection
+            .query_row(
+                "SELECT state, kind FROM urls WHERE canonical_url = ?1",
+                [&shared],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("shared row")
+    };
+    assert_eq!((kind.as_str(), state.as_str()), ("page", "done"));
+}
+
+#[tokio::test]
+async fn request_delay_spaces_same_origin_request_starts() {
+    let fixture = FixtureServer::start().await;
+    let host = "pacing-delay.test";
+    let root = base_url(&fixture, host, "/");
+    let a = base_url(&fixture, host, "/a");
+    let b = base_url(&fixture, host, "/b");
+    fixture.set_page(
+        host,
+        "/",
+        &format!(r#"<a href="{a}">A</a><a href="{b}">B</a>"#),
+    );
+    fixture.set_page(host, "/a", "<html>a</html>");
+    fixture.set_page(host, "/b", "<html>b</html>");
+
+    let temp = TempDir::new("stage2-pacing");
+    let run_dir = temp.run_dir("run");
+    let mut spec = spec_for(&root);
+    spec.request_delay_ms = 200;
+    let (handle, _events) = start_run(&run_dir, spec, RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.done, 3);
+    let mut times: Vec<_> = fixture
+        .requests()
+        .into_iter()
+        .map(|request| (request.path, request.at))
+        .collect();
+    times.sort_by_key(|(_, at)| *at);
+    assert_eq!(times.len(), 3);
+    for pair in times.windows(2) {
+        let gap = pair[1].1.saturating_duration_since(pair[0].1);
+        assert!(
+            gap >= Duration::from_millis(150),
+            "requests {:?} -> {:?} spaced only {gap:?}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+}
+
+#[tokio::test]
+async fn saturated_event_channel_does_not_drop_terminal_events() {
+    let fixture = FixtureServer::start().await;
+    let host = "events-critical.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(host, "/", "<html>events</html>");
+
+    let temp = TempDir::new("stage2-events-critical");
+    let run_dir = temp.run_dir("run");
+    let (events_tx, mut events_rx) = mpsc::channel(1);
+    let handle = CrawlRun::start(
+        &run_dir,
+        spec_for(&root),
+        RunSecrets::default(),
+        RequestGate::new(2),
+        events_tx,
+    )
+    .await
+    .expect("start run");
+
+    // Let the bounded channel saturate before any receiver reads it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_finished = false;
+    let mut saw_terminal_state = false;
+    while Instant::now() < deadline && !saw_finished {
+        match tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await {
+            Ok(Some(RunEvent::RunFinished { state, .. })) => {
+                assert!(state.is_terminal());
+                saw_finished = true;
+            }
+            Ok(Some(RunEvent::RunStateChanged { state, .. })) => {
+                if state.is_terminal() {
+                    saw_terminal_state = true;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    assert!(
+        saw_finished,
+        "terminal run_finished event must be delivered"
+    );
+    let snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert!(
+        saw_terminal_state,
+        "terminal run_state_changed event must be delivered"
+    );
+}

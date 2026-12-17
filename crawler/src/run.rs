@@ -74,7 +74,7 @@ impl RunControl {
             .unwrap_or(false)
     }
 
-    fn subscribe(&self) -> watch::Receiver<u64> {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
     }
 
@@ -124,8 +124,27 @@ impl EventEmitter {
         store
             .record_event(seq, at, event.event_type(), &payload)
             .await?;
-        // Events are hints; a slow or dropped subscriber must not stall the run.
-        let _ = self.sender.try_send(event.clone());
+        let critical = matches!(
+            event,
+            RunEvent::RunStateChanged { .. }
+                | RunEvent::RunFinished { .. }
+                | RunEvent::VerificationRequired { .. }
+                | RunEvent::VerificationResolved { .. }
+        );
+        if critical {
+            // Terminal, lifecycle, and verification events must not be lost
+            // merely because the channel is momentarily saturated. Bound the
+            // wait so an abandoned receiver cannot stall the supervisor.
+            if tokio::time::timeout(Duration::from_secs(5), self.sender.send(event.clone()))
+                .await
+                .is_err()
+            {
+                let _ = self.sender.try_send(event.clone());
+            }
+        } else {
+            // Coalescable hints; a slow or dropped subscriber must not stall the run.
+            let _ = self.sender.try_send(event.clone());
+        }
         Ok(event)
     }
 
@@ -328,19 +347,33 @@ async fn run_with_fallback(
     result
 }
 
-struct OriginPacer {
-    last_started: HashMap<String, Instant>,
+pub(crate) struct OriginPacer {
+    last_started: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 impl OriginPacer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            last_started: HashMap::new(),
+            last_started: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    fn mark(&mut self, origin: &str) {
-        self.last_started.insert(origin.to_owned(), Instant::now());
+    pub(crate) fn mark(&self, origin: &str) {
+        if let Ok(mut started) = self.last_started.lock() {
+            started.insert(origin.to_owned(), Instant::now());
+        }
+    }
+
+    pub(crate) fn remaining(&self, origin: &str, delay: Duration) -> Duration {
+        if delay.is_zero() {
+            return Duration::ZERO;
+        }
+        let last = self
+            .last_started
+            .lock()
+            .ok()
+            .and_then(|started| started.get(origin).copied());
+        last.map_or(Duration::ZERO, |last| delay.saturating_sub(last.elapsed()))
     }
 
     async fn wait(
@@ -354,14 +387,9 @@ impl OriginPacer {
         if let Some(state) = control_state(control, host) {
             return state;
         }
-        if delay.is_zero() {
-            return WaitOutcome::Ready;
-        }
-        if let Some(last) = self.last_started.get(origin) {
-            let remaining = delay.saturating_sub(last.elapsed());
-            if !remaining.is_zero() {
-                return wait_with_control(remaining, control, &mut receiver, host).await;
-            }
+        let remaining = self.remaining(origin, delay);
+        if !remaining.is_zero() {
+            return wait_with_control(remaining, control, &mut receiver, host).await;
         }
         WaitOutcome::Ready
     }
@@ -432,16 +460,25 @@ enum FetchStep {
     HostExcluded,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_once_controlled(
     fetcher: &HttpSession,
     url: &Url,
     control: &RunControl,
     host: &str,
     gate: &RequestGate,
+    pacer: &OriginPacer,
+    origin: &str,
+    delay: Duration,
 ) -> Result<FetchStep, CrawlError> {
     let mut receiver = control.subscribe();
     if let Some(state) = control_state(control, host) {
         return Ok(stop_fetch_step(state));
+    }
+    match pacer.wait(origin, delay, control, host).await {
+        WaitOutcome::Ready => {}
+        WaitOutcome::Cancelled => return Ok(FetchStep::Cancelled),
+        WaitOutcome::HostExcluded => return Ok(FetchStep::HostExcluded),
     }
     let permit: RequestPermit<'_> = {
         let acquire = gate.acquire();
@@ -468,6 +505,24 @@ async fn fetch_once_controlled(
         drop(permit);
         return Ok(stop_fetch_step(state));
     }
+    // Re-check pacing after slot acquisition so request starts stay spaced
+    // even when the shared gate queued this request. Mark immediately before
+    // the request is actually issued.
+    let remaining = pacer.remaining(origin, delay);
+    if !remaining.is_zero() {
+        match wait_with_control(remaining, control, &mut receiver, host).await {
+            WaitOutcome::Ready => {}
+            WaitOutcome::Cancelled => {
+                drop(permit);
+                return Ok(FetchStep::Cancelled);
+            }
+            WaitOutcome::HostExcluded => {
+                drop(permit);
+                return Ok(FetchStep::HostExcluded);
+            }
+        }
+    }
+    pacer.mark(origin);
     let fetch_future = fetcher.fetch_once(url);
     tokio::pin!(fetch_future);
     let result = loop {
@@ -524,11 +579,59 @@ struct RunContext<'a> {
     pacer: OriginPacer,
 }
 
+enum RulesControl {
+    Rules(Option<RobotsRules>),
+    ClaimStopped(WaitOutcome),
+    TargetExcluded,
+}
+
+enum TargetCheck {
+    Disposition(DiscoveryDisposition),
+    ClaimStopped(WaitOutcome),
+}
+
 impl<'a> RunContext<'a> {
-    async fn rules_for(&self, url: &Url) -> Result<Option<RobotsRules>, CrawlError> {
-        match self.robots {
-            Some(loader) => Ok(Some(loader.rules_for(url, self.store, self.gate).await?)),
-            None => Ok(None),
+    async fn rules_for(
+        &self,
+        url: &Url,
+        target_host: &str,
+        claim_host: &str,
+    ) -> Result<RulesControl, CrawlError> {
+        let Some(loader) = self.robots else {
+            return Ok(RulesControl::Rules(None));
+        };
+        let mut receiver = self.control.subscribe();
+        let future = loader.rules_for_paced(
+            url,
+            self.store,
+            self.gate,
+            &self.pacer,
+            self.spec.request_delay_ms,
+        );
+        tokio::pin!(future);
+        loop {
+            if self.control.is_cancelled() {
+                return Ok(RulesControl::ClaimStopped(WaitOutcome::Cancelled));
+            }
+            if self.control.is_host_excluded(claim_host)
+                || self.store.is_host_excluded(claim_host)?
+            {
+                return Ok(RulesControl::ClaimStopped(WaitOutcome::HostExcluded));
+            }
+            if target_host != claim_host
+                && (self.control.is_host_excluded(target_host)
+                    || self.store.is_host_excluded(target_host)?)
+            {
+                return Ok(RulesControl::TargetExcluded);
+            }
+            tokio::select! {
+                result = &mut future => return Ok(RulesControl::Rules(Some(result?))),
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return Ok(RulesControl::Rules(Some(future.await?)));
+                    }
+                }
+            }
         }
     }
 
@@ -591,30 +694,42 @@ impl<'a> RunContext<'a> {
         host: &str,
         depth: u32,
         kind: UrlKind,
-    ) -> Result<DiscoveryDisposition, CrawlError> {
+        claim_host: &str,
+    ) -> Result<TargetCheck, CrawlError> {
         if self.control.is_host_excluded(host) || self.store.is_host_excluded(host)? {
-            return Ok(DiscoveryDisposition::ExcludedHost);
+            return Ok(TargetCheck::Disposition(DiscoveryDisposition::ExcludedHost));
         }
         if kind == UrlKind::Page
             && let Precheck::Skip(reason) = self.filters.precheck_page(target.as_str(), depth)
         {
-            return Ok(DiscoveryDisposition::Skip(reason.to_owned()));
+            return Ok(TargetCheck::Disposition(DiscoveryDisposition::Skip(
+                reason.to_owned(),
+            )));
         }
-        if let Some(rules) = self.rules_for(target).await?
-            && !rules.is_allowed(target)
-        {
-            return Ok(DiscoveryDisposition::Skip("robots_disallowed".to_owned()));
+        match self.rules_for(target, host, claim_host).await? {
+            RulesControl::Rules(Some(rules)) if !rules.is_allowed(target) => {
+                Ok(TargetCheck::Disposition(DiscoveryDisposition::Skip(
+                    "robots_disallowed".to_owned(),
+                )))
+            }
+            RulesControl::Rules(_) => Ok(TargetCheck::Disposition(DiscoveryDisposition::Eligible)),
+            RulesControl::ClaimStopped(state) => Ok(TargetCheck::ClaimStopped(state)),
+            RulesControl::TargetExcluded => {
+                Ok(TargetCheck::Disposition(DiscoveryDisposition::ExcludedHost))
+            }
         }
-        Ok(DiscoveryDisposition::Eligible)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_discoveries(
         &self,
         claim: &ClaimedUrl,
+        source_url: &str,
+        source_host: &str,
         extracted: ExtractedPage,
         links: &mut Vec<LinkRow>,
         discovered: &mut Vec<DiscoveredItem>,
-    ) -> Result<(), CrawlError> {
+    ) -> Result<Option<WaitOutcome>, CrawlError> {
         let mut seen_urls = HashSet::new();
         for link in extracted.links {
             let target_host = link
@@ -623,11 +738,11 @@ impl<'a> RunContext<'a> {
                 .map(scope_host_key)
                 .unwrap_or_default();
             links.push(LinkRow {
-                source_url: claim.canonical_url.clone(),
+                source_url: source_url.to_owned(),
                 target_url: link.target_url.clone(),
                 anchor_text: link.anchor_text,
                 kind: LinkKind::Link,
-                source_host: claim.host.clone(),
+                source_host: source_host.to_owned(),
                 target_host: target_host.clone(),
                 source_depth: claim.depth,
                 exclusion_reason: None,
@@ -640,17 +755,26 @@ impl<'a> RunContext<'a> {
                 continue;
             }
             let depth = claim.depth.saturating_add(1);
-            let disposition = self
-                .target_disposition(&link.target, &target_host, depth, UrlKind::Page)
-                .await?;
-            discovered.push(DiscoveredItem {
-                original_url: link.target_url.clone(),
-                canonical_url: link.target_url,
-                host: target_host,
-                depth,
-                kind: UrlKind::Page,
-                disposition,
-            });
+            match self
+                .target_disposition(
+                    &link.target,
+                    &target_host,
+                    depth,
+                    UrlKind::Page,
+                    &claim.host,
+                )
+                .await?
+            {
+                TargetCheck::Disposition(disposition) => discovered.push(DiscoveredItem {
+                    original_url: link.target_url.clone(),
+                    canonical_url: link.target_url,
+                    host: target_host,
+                    depth,
+                    kind: UrlKind::Page,
+                    disposition,
+                }),
+                TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
+            }
         }
         for asset in extracted.assets {
             if !is_in_scope(self.scope_info, &asset.url) {
@@ -660,19 +784,28 @@ impl<'a> RunContext<'a> {
             if !seen_urls.insert(url_key) {
                 continue;
             }
-            let disposition = self
-                .target_disposition(&asset.url, &asset.host, claim.depth, UrlKind::Asset)
-                .await?;
-            discovered.push(DiscoveredItem {
-                original_url: asset.canonical_url.clone(),
-                canonical_url: asset.canonical_url,
-                host: asset.host,
-                depth: claim.depth,
-                kind: UrlKind::Asset,
-                disposition,
-            });
+            match self
+                .target_disposition(
+                    &asset.url,
+                    &asset.host,
+                    claim.depth,
+                    UrlKind::Asset,
+                    &claim.host,
+                )
+                .await?
+            {
+                TargetCheck::Disposition(disposition) => discovered.push(DiscoveredItem {
+                    original_url: asset.canonical_url.clone(),
+                    canonical_url: asset.canonical_url,
+                    host: asset.host,
+                    depth: claim.depth,
+                    kind: UrlKind::Asset,
+                    disposition,
+                }),
+                TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn commit_response(
@@ -750,6 +883,7 @@ impl<'a> RunContext<'a> {
             })?;
         let mut redirects_followed = 0_u32;
         let mut retries_in_hop = 0_u32;
+        let mut redirect_links: Vec<LinkRow> = Vec::new();
 
         loop {
             if self.control.is_cancelled() {
@@ -772,7 +906,19 @@ impl<'a> RunContext<'a> {
                 return Ok(ProcessOutcome::Continue);
             }
 
-            let rules = self.rules_for(&current_url).await?;
+            let rules = match self
+                .rules_for(&current_url, &current_host, &claim.host)
+                .await?
+            {
+                RulesControl::Rules(rules) => rules,
+                RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Cancelled);
+                }
+                RulesControl::ClaimStopped(_) | RulesControl::TargetExcluded => {
+                    return Ok(ProcessOutcome::Continue);
+                }
+            };
             if let Some(rules) = &rules
                 && !rules.is_allowed(&current_url)
             {
@@ -805,27 +951,16 @@ impl<'a> RunContext<'a> {
 
             let delay = self.effective_delay(rules.as_ref());
             let origin = origin_key(&current_url);
-            match self
-                .pacer
-                .wait(&origin, delay, self.control, &claim.host)
-                .await
-            {
-                WaitOutcome::Cancelled => {
-                    self.release_claim(&claim).await?;
-                    return Ok(ProcessOutcome::Cancelled);
-                }
-                WaitOutcome::HostExcluded => return Ok(ProcessOutcome::Continue),
-                WaitOutcome::Ready => {}
-            }
-
             let attempt_started = now_timestamp();
-            self.pacer.mark(&origin);
             let outcome = match fetch_once_controlled(
                 self.fetcher,
                 &current_url,
                 self.control,
-                &claim.host,
+                &current_host,
                 self.gate,
+                &self.pacer,
+                &origin,
+                delay,
             )
             .await?
             {
@@ -861,15 +996,34 @@ impl<'a> RunContext<'a> {
                         body_size: Some(response.body_size()),
                         final_url: Some(response.url.to_string()),
                     };
-                    let mut links = Vec::new();
+                    let source_url = current_url.to_string();
+                    let mut links = std::mem::take(&mut redirect_links);
                     let mut discovered = Vec::new();
                     if is_html_content_type(response.content_type.as_deref())
                         && !response.body.is_empty()
                     {
                         let body = String::from_utf8_lossy(&response.body);
                         let extracted = extract_page(&body, &response.url);
-                        self.build_discoveries(&claim, extracted, &mut links, &mut discovered)
-                            .await?;
+                        match self
+                            .build_discoveries(
+                                &claim,
+                                &source_url,
+                                &current_host,
+                                extracted,
+                                &mut links,
+                                &mut discovered,
+                            )
+                            .await?
+                        {
+                            None => {}
+                            Some(WaitOutcome::Cancelled) => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Cancelled);
+                            }
+                            Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                        }
                     }
                     let message = format!(
                         "Fetched {} -> HTTP {} ({} bytes, {} links, {} new URLs)",
@@ -944,14 +1098,10 @@ impl<'a> RunContext<'a> {
                         let message = format!(
                             "Redirect to out-of-scope target {target_url} recorded without fetching"
                         );
+                        let mut links = std::mem::take(&mut redirect_links);
+                        links.push(redirect_link);
                         return self
-                            .commit_response(
-                                &claim,
-                                completion,
-                                vec![redirect_link],
-                                Vec::new(),
-                                Some(message),
-                            )
+                            .commit_response(&claim, completion, links, Vec::new(), Some(message))
                             .await;
                     }
                     if self.control.is_host_excluded(&target_host)
@@ -974,14 +1124,10 @@ impl<'a> RunContext<'a> {
                         let message = format!(
                             "Redirect to excluded target {target_url} recorded without fetching"
                         );
+                        let mut links = std::mem::take(&mut redirect_links);
+                        links.push(redirect_link);
                         return self
-                            .commit_response(
-                                &claim,
-                                completion,
-                                vec![redirect_link],
-                                discovered,
-                                Some(message),
-                            )
+                            .commit_response(&claim, completion, links, discovered, Some(message))
                             .await;
                     }
                     if let Precheck::Skip(reason) =
@@ -1002,17 +1148,55 @@ impl<'a> RunContext<'a> {
                             disposition: DiscoveryDisposition::Skip(reason.to_owned()),
                         }];
                         let message = format!("Redirect target {target_url} skipped: {reason}");
+                        let links = std::mem::take(&mut redirect_links);
                         return self
-                            .commit_response(
-                                &claim,
-                                completion,
-                                Vec::new(),
-                                discovered,
-                                Some(message),
-                            )
+                            .commit_response(&claim, completion, links, discovered, Some(message))
                             .await;
                     }
-                    if let Some(rules) = self.rules_for(&target).await?
+                    let target_rules = match self
+                        .rules_for(&target, &target_host, &claim.host)
+                        .await?
+                    {
+                        RulesControl::Rules(rules) => rules,
+                        RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        RulesControl::ClaimStopped(_) => {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        RulesControl::TargetExcluded => {
+                            let completion = UrlCompletion {
+                                http_status: Some(status),
+                                content_type: None,
+                                body_size: None,
+                                final_url: Some(target_url.clone()),
+                            };
+                            let discovered = vec![DiscoveredItem {
+                                original_url: target_url.clone(),
+                                canonical_url: target_url.clone(),
+                                host: target_host,
+                                depth: claim.depth,
+                                kind: UrlKind::Page,
+                                disposition: DiscoveryDisposition::ExcludedHost,
+                            }];
+                            let message = format!(
+                                "Redirect to excluded target {target_url} recorded without fetching"
+                            );
+                            let mut links = std::mem::take(&mut redirect_links);
+                            links.push(redirect_link);
+                            return self
+                                .commit_response(
+                                    &claim,
+                                    completion,
+                                    links,
+                                    discovered,
+                                    Some(message),
+                                )
+                                .await;
+                        }
+                    };
+                    if let Some(rules) = target_rules
                         && !rules.is_allowed(&target)
                     {
                         let completion = UrlCompletion {
@@ -1032,14 +1216,9 @@ impl<'a> RunContext<'a> {
                         let message = format!(
                             "Redirect target {target_url} disallowed by robots.txt; skipped"
                         );
+                        let links = std::mem::take(&mut redirect_links);
                         return self
-                            .commit_response(
-                                &claim,
-                                completion,
-                                Vec::new(),
-                                discovered,
-                                Some(message),
-                            )
+                            .commit_response(&claim, completion, links, discovered, Some(message))
                             .await;
                     }
                     if redirects_followed >= MAX_REDIRECT_HOPS as u32 {
@@ -1059,6 +1238,34 @@ impl<'a> RunContext<'a> {
                         }
                         return Ok(ProcessOutcome::Continue);
                     }
+                    if target_host != claim.host {
+                        // Cross-host in-scope redirects become a separate queued
+                        // page claim for the target host so exclusion, pacing,
+                        // link attribution, and subdomain accounting all use
+                        // that host's row and controls.
+                        let completion = UrlCompletion {
+                            http_status: Some(status),
+                            content_type: None,
+                            body_size: None,
+                            final_url: Some(target_url.clone()),
+                        };
+                        let discovered = vec![DiscoveredItem {
+                            original_url: target_url.clone(),
+                            canonical_url: target_url.clone(),
+                            host: target_host.clone(),
+                            depth: claim.depth,
+                            kind: UrlKind::Page,
+                            disposition: DiscoveryDisposition::Eligible,
+                        }];
+                        let message =
+                            format!("Redirect to in-scope host {target_host}; queued {target_url}");
+                        let mut links = std::mem::take(&mut redirect_links);
+                        links.push(redirect_link);
+                        return self
+                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .await;
+                    }
+                    redirect_links.push(redirect_link);
                     redirects_followed += 1;
                     retries_in_hop = 0;
                     current_url = target;

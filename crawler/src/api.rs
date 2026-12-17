@@ -400,11 +400,11 @@ impl CrawlHandle {
                 message: "host is outside the run's registrable-domain scope".to_owned(),
             });
         }
-        let existing = self.inner.store.subdomain_record(&normalized, &root_host)?;
-        if existing.excluded_at.is_some() {
-            return Ok(existing);
-        }
         if run.state.is_terminal() {
+            let existing = self.inner.store.subdomain_record(&normalized, &root_host)?;
+            if existing.excluded_at.is_some() {
+                return Ok(existing);
+            }
             return Err(CrawlError::InvalidStateTransition {
                 state: run.state,
                 action: "exclude a subdomain on a terminal run".to_owned(),
@@ -416,15 +416,26 @@ impl CrawlHandle {
             .store
             .exclude_host(&normalized, &root_host, &now)
             .await?;
-        if outcome.already_excluded {
-            return Ok(outcome.record);
-        }
         self.inner.control.mark_host_excluded(&normalized);
+        let mut cleanup_errors = Vec::new();
         for pending in &outcome.pending_artifacts {
-            remove_pending_artifact(&self.inner.output_dir, &pending.relative_path)?;
-            if let Some(temp_path) = &pending.temp_path {
-                remove_pending_artifact(&self.inner.output_dir, temp_path)?;
+            // Delete the temp path before the final path so a concurrent
+            // publish rename cannot leave an orphaned final file behind.
+            if let Some(temp_path) = &pending.temp_path
+                && let Err(error) = remove_pending_artifact(&self.inner.output_dir, temp_path)
+            {
+                cleanup_errors.push(format!("{temp_path}: {error}"));
             }
+            if let Err(error) =
+                remove_pending_artifact(&self.inner.output_dir, &pending.relative_path)
+            {
+                cleanup_errors.push(format!("{}: {error}", pending.relative_path));
+            }
+        }
+        if outcome.already_excluded {
+            // Idempotent repeat: still retry cleanup and refresh exports.
+            self.inner.store.export_snapshot().await?;
+            return Ok(outcome.record);
         }
         emit_log(
             &self.inner.store,
@@ -433,6 +444,15 @@ impl CrawlHandle {
             format!("Excluded subdomain {normalized}"),
         )
         .await?;
+        for error in cleanup_errors {
+            emit_log(
+                &self.inner.store,
+                &self.inner.emitter,
+                LogLevel::Warn,
+                format!("Failed to remove pending artifact for excluded host: {error}"),
+            )
+            .await?;
+        }
         self.inner.store.export_snapshot().await?;
         emit_data_changed(
             &self.inner.store,

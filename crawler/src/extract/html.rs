@@ -98,16 +98,43 @@ pub fn extract_document(html: &str) -> RawDocument {
     }
 }
 
+fn trim_srcset_separators(input: &str) -> &str {
+    input.trim_start_matches(|character: char| character.is_whitespace() || character == ',')
+}
+
 fn parse_srcset(value: &str) -> Vec<String> {
     let mut urls = Vec::new();
-    for candidate in value.split(',') {
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(url) = trimmed.split_whitespace().next() {
+    let mut rest = trim_srcset_separators(value);
+    while !rest.is_empty() {
+        let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let raw_url = &rest[..url_end];
+        let url = raw_url.trim_end_matches(',');
+        if !url.is_empty() {
             urls.push(url.to_owned());
         }
+        let ended_with_comma = url.len() < raw_url.len();
+        rest = trim_srcset_separators(&rest[url_end..]);
+        if ended_with_comma {
+            continue;
+        }
+        // Skip the optional descriptor up to the next top-level comma.
+        let mut depth = 0_usize;
+        let mut separator = None;
+        for (index, character) in rest.char_indices() {
+            match character {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    separator = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = match separator {
+            Some(index) => trim_srcset_separators(&rest[index + 1..]),
+            None => "",
+        };
     }
     urls
 }
@@ -160,4 +187,25 @@ fn srcset_selector() -> Option<&'static Selector> {
     SELECTOR
         .get_or_init(|| parse_selector("img[srcset], source[srcset]"))
         .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_srcset;
+
+    #[test]
+    fn srcset_parser_handles_data_uris_commas_and_descriptors() {
+        assert_eq!(
+            parse_srcset("data:image/png;base64,AAAA 1x, /img/b.png 2x, /img/c.png"),
+            vec![
+                "data:image/png;base64,AAAA".to_owned(),
+                "/img/b.png".to_owned(),
+                "/img/c.png".to_owned(),
+            ]
+        );
+        assert_eq!(
+            parse_srcset("/img/a,b.png 1x, /img/d.png 2x"),
+            vec!["/img/a,b.png".to_owned(), "/img/d.png".to_owned()]
+        );
+    }
 }

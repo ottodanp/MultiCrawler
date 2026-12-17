@@ -13,8 +13,10 @@ use crate::config::CrawlRunSpec;
 use crate::error::CrawlError;
 use crate::gate::RequestGate;
 use crate::http::{AttemptOutcome, HttpSession, MAX_RETRY_AFTER, jittered_backoff};
+use crate::run::OriginPacer;
 use crate::store::Store;
 use crate::store::queries::{CachedRobots, RobotsOutcome};
+use crate::url_scope::{ScopeInfo, is_in_scope, normalize_root_url, resolve_scope_for_url};
 
 /// Product token used to select named robots groups.
 pub const PRODUCT_TOKEN: &str = "MultiCrawler";
@@ -22,6 +24,8 @@ pub const PRODUCT_TOKEN: &str = "MultiCrawler";
 pub const MAX_ROBOTS_REDIRECTS: usize = 5;
 /// Maximum attempts for a retryable robots.txt failure.
 pub const MAX_ROBOTS_ATTEMPTS: u32 = 3;
+/// Maximum robots.txt body prefix parsed; RFC 9309 requires at least 500 KiB.
+pub const ROBOTS_BODY_LIMIT: usize = 512 * 1024;
 
 /// Parsed robots policy for one origin.
 #[derive(Debug, Clone)]
@@ -134,19 +138,27 @@ impl RobotsRules {
 /// Rules cache and cookieless fetcher for one run.
 pub struct RobotsLoader {
     session: HttpSession,
+    scope_info: Option<ScopeInfo>,
 }
 
 impl RobotsLoader {
-    /// Construct a loader with default timeouts and no browser cookies.
+    /// Construct a loader with default timeouts, no browser cookies, and the
+    /// run's scope so robots redirects cannot leave the registrable domain.
     pub fn new(spec: &CrawlRunSpec) -> Result<Self, CrawlError> {
+        let root = normalize_root_url(&spec.root_url)?;
+        let scope_info = resolve_scope_for_url(&root)?;
         Ok(Self {
             session: HttpSession::for_robots(spec)?,
+            scope_info: Some(scope_info),
         })
     }
 
     /// Construct a loader around an existing cookieless HTTP session.
     pub fn with_session(session: HttpSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            scope_info: None,
+        }
     }
 
     /// Return rules for the URL's origin, fetching and caching them when absent.
@@ -155,6 +167,34 @@ impl RobotsLoader {
         url: &Url,
         store: &Store,
         gate: &RequestGate,
+    ) -> Result<RobotsRules, CrawlError> {
+        self.rules_for_inner(url, store, gate, None).await
+    }
+
+    /// Fetch rules while honoring the run's per-origin pacing clock.
+    pub(crate) async fn rules_for_paced(
+        &self,
+        url: &Url,
+        store: &Store,
+        gate: &RequestGate,
+        pacer: &OriginPacer,
+        request_delay_ms: u64,
+    ) -> Result<RobotsRules, CrawlError> {
+        self.rules_for_inner(
+            url,
+            store,
+            gate,
+            Some((pacer, Duration::from_millis(request_delay_ms))),
+        )
+        .await
+    }
+
+    async fn rules_for_inner(
+        &self,
+        url: &Url,
+        store: &Store,
+        gate: &RequestGate,
+        pacing: Option<(&OriginPacer, Duration)>,
     ) -> Result<RobotsRules, CrawlError> {
         let origin = origin_key(url);
         if let Some(cached) = store.cached_robots(&origin)? {
@@ -169,9 +209,16 @@ impl RobotsLoader {
         let mut current_url = robots_url;
         let mut redirects_followed = 0_usize;
         let rules = loop {
-            match self.fetch_hop(&current_url, gate).await? {
+            match self.fetch_hop(&current_url, gate, pacing).await? {
                 HopOutcome::Redirect(target) => {
                     if redirects_followed >= MAX_ROBOTS_REDIRECTS {
+                        break RobotsRules::allow_all();
+                    }
+                    if let Some(scope_info) = &self.scope_info
+                        && !is_in_scope(scope_info, &target)
+                    {
+                        // External targets are never fetched; treat the
+                        // out-of-scope robots redirect as unavailable.
                         break RobotsRules::allow_all();
                     }
                     redirects_followed += 1;
@@ -187,12 +234,34 @@ impl RobotsLoader {
         Ok(rules)
     }
 
-    async fn fetch_hop(&self, url: &Url, gate: &RequestGate) -> Result<HopOutcome, CrawlError> {
+    async fn fetch_hop(
+        &self,
+        url: &Url,
+        gate: &RequestGate,
+        pacing: Option<(&OriginPacer, Duration)>,
+    ) -> Result<HopOutcome, CrawlError> {
         let mut attempts = 0_u32;
         loop {
             attempts += 1;
+            let origin = origin_key(url);
+            if let Some((pacer, delay)) = pacing {
+                let remaining = pacer.remaining(&origin, delay);
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+            }
             let permit = gate.acquire().await;
-            let outcome = self.session.fetch_once(url).await;
+            if let Some((pacer, delay)) = pacing {
+                let remaining = pacer.remaining(&origin, delay);
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+                pacer.mark(&origin);
+            }
+            let outcome = self
+                .session
+                .fetch_once_truncated(url, ROBOTS_BODY_LIMIT)
+                .await;
             drop(permit);
             match outcome {
                 AttemptOutcome::Response(response) => {
@@ -211,6 +280,14 @@ impl RobotsLoader {
                 }
                 AttemptOutcome::Redirect { target, .. } => return Ok(HopOutcome::Redirect(target)),
                 AttemptOutcome::Retryable(failure) => {
+                    // RFC 9309/KTD8: 4xx except 429 is unavailable (allow all);
+                    // 408 in particular must not be retried into unreachable.
+                    if failure
+                        .status
+                        .is_some_and(|status| (400..500).contains(&status) && status != 429)
+                    {
+                        return Ok(HopOutcome::Unavailable);
+                    }
                     if attempts >= MAX_ROBOTS_ATTEMPTS {
                         return Ok(HopOutcome::Unreachable);
                     }
