@@ -182,6 +182,8 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
         "clear_cookie_header",
         "get_session_status",
         "list_runs",
+        "save_app_settings",
+        "pick_output_root",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -245,11 +247,41 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
     }
 }
 
+fn handler_commands(lib_rs: &str) -> Vec<String> {
+    let marker = "tauri::generate_handler![";
+    let start = lib_rs
+        .find(marker)
+        .expect("lib.rs registers an invoke handler")
+        + marker.len();
+    let rest = &lib_rs[start..];
+    let end = rest
+        .find(']')
+        .expect("invoke handler command list is closed");
+    rest[..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .rsplit("::")
+                .next()
+                .expect("command path has a final segment")
+                .to_owned()
+        })
+        .collect()
+}
+
 #[test]
-fn invoke_handler_registers_every_manifest_command() {
+fn invoke_handler_registers_exactly_manifest_commands() {
     let build_rs = include_str!("../build.rs");
     let lib_rs = include_str!("../src/lib.rs");
-    for command in manifest_commands(build_rs) {
+    let commands = manifest_commands(build_rs);
+    assert_eq!(
+        handler_commands(lib_rs),
+        commands,
+        "invoke handler must register exactly the explicit manifest with no extra or debug commands"
+    );
+    for command in &commands {
         assert!(
             lib_rs.contains(&format!("::{command}")),
             "lib.rs invoke handler must register {command}"

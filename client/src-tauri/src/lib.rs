@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Manager, WindowEvent};
 
 use crate::db::AppDb;
-use crate::manager::{RunManager, SystemFolderOpener};
+use crate::manager::{NativeOutputRootPicker, OutputRootPicker, RunManager, SystemFolderOpener};
 
 /// Managed Tauri state shared by every command handler.
 pub struct AppState {
     pub manager: Arc<RunManager>,
+    pub output_root_picker: Arc<dyn OutputRootPicker>,
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -45,8 +46,11 @@ pub fn run() {
             let db_path = db::default_app_db_path()?;
             let db = AppDb::open(&db_path)?;
             let manager = RunManager::bootstrap(db, Arc::new(SystemFolderOpener))?;
+            let output_root_picker: Arc<dyn OutputRootPicker> =
+                Arc::new(NativeOutputRootPicker::new(app.handle().clone()));
             app.manage(AppState {
                 manager: Arc::new(manager),
+                output_root_picker,
             });
             Ok(())
         })
@@ -82,6 +86,8 @@ pub fn run() {
             commands::session::clear_cookie_header,
             commands::session::get_session_status,
             commands::history::list_runs,
+            commands::settings::save_app_settings,
+            commands::settings::pick_output_root,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

@@ -35,6 +35,8 @@
     "allow-set-cookie-header",
     "allow-clear-cookie-header",
     "allow-get-session-status",
-    "allow-list-runs"
+    "allow-list-runs",
+    "allow-save-app-settings",
+    "allow-pick-output-root"
   ]
 }

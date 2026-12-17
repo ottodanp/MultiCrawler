@@ -32,6 +32,8 @@ fn main() {
             "clear_cookie_header",
             "get_session_status",
             "list_runs",
+            "save_app_settings",
+            "pick_output_root",
         ]),
     ))
     .expect("failed to run tauri-build");
