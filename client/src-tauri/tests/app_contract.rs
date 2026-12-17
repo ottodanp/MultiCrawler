@@ -166,6 +166,11 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
         "exclude_subdomain",
         "list_run_links",
         "cancel_run",
+        "list_pattern_sets",
+        "save_pattern_set",
+        "delete_pattern_set",
+        "list_run_matches",
+        "list_run_files",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -263,7 +268,7 @@ fn get_app_info_returns_contract_versions_and_snake_case_fields() {
 
     assert!(!info.app_version.trim().is_empty());
     assert_eq!(info.contract_version, 1);
-    assert_eq!(info.schema_version, 1);
+    assert_eq!(info.schema_version, 2);
 
     let serialized = serde_json::to_value(&info).expect("AppInfo serializes");
     assert_eq!(
@@ -271,7 +276,7 @@ fn get_app_info_returns_contract_versions_and_snake_case_fields() {
         json!({
             "app_version": info.app_version,
             "contract_version": 1,
-            "schema_version": 1,
+            "schema_version": 2,
         })
     );
 }

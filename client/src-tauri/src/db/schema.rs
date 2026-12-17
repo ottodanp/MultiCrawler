@@ -6,7 +6,7 @@ use crate::db::settings::{DEFAULT_GLOBAL_CONCURRENCY, default_output_root};
 use crate::error::CmdError;
 
 /// Current app database schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE saved_sites (
@@ -71,6 +71,16 @@ CREATE TABLE batch_runs (
 ) STRICT;
 "#;
 
+const SCHEMA_V2: &str = r#"
+CREATE TABLE pattern_sets (
+    pattern_set_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    patterns_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+"#;
+
 /// Configure every writer connection with the contract pragmas.
 pub(crate) fn configure_writer(conn: &Connection, db_path: &Path) -> Result<(), CmdError> {
     let journal_mode: String = conn
@@ -122,6 +132,11 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), CmdEr
                 "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('output_root', ?1), ('global_concurrency', ?2)",
                 params![default_output_root(), DEFAULT_GLOBAL_CONCURRENCY.to_string()],
             )
+            .map_err(|error| CmdError::storage(Some(db_path), error.to_string()))?;
+    }
+    if version < 2 {
+        transaction
+            .execute_batch(SCHEMA_V2)
             .map_err(|error| CmdError::storage(Some(db_path), error.to_string()))?;
     }
     transaction

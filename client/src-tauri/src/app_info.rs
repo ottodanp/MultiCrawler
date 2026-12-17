@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const CONTRACT_VERSION: u32 = 1;
 
 /// Version of the client-owned app database schema exposed to the WebView.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = crate::db::schema::SCHEMA_VERSION as u32;
 
 /// Application metadata returned by the `get_app_info` command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

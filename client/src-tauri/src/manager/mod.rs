@@ -205,7 +205,6 @@ impl RunManager {
         if let Some(limit) = request.per_site_concurrency {
             resolved.spec.per_site_concurrency = limit;
         }
-        resolved.spec.pattern_sets = Vec::new();
         resolved.spec.validate().map_err(validation_from_crawl)?;
         let config = resolved.spec.snapshot().map_err(validation_from_crawl)?;
 
@@ -366,6 +365,12 @@ impl RunManager {
     pub async fn delete_site(&self, site_id: &str) -> Result<(), CmdError> {
         let _site_guard = self.inner.start_lock.lock().await;
         self.inner.db.delete_site(site_id).await
+    }
+
+    /// Delete a pattern set while serialized against run-start snapshot resolution.
+    pub async fn delete_pattern_set(&self, pattern_set_id: &str) -> Result<(), CmdError> {
+        let _pattern_set_guard = self.inner.start_lock.lock().await;
+        self.inner.db.delete_pattern_set(pattern_set_id).await
     }
 
     /// Return a run summary using live handle state when the run is active.

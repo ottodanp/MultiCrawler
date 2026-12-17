@@ -19,6 +19,11 @@
     "allow-list-run-subdomains",
     "allow-exclude-subdomain",
     "allow-list-run-links",
-    "allow-cancel-run"
+    "allow-cancel-run",
+    "allow-list-pattern-sets",
+    "allow-save-pattern-set",
+    "allow-delete-pattern-set",
+    "allow-list-run-matches",
+    "allow-list-run-files"
   ]
 }

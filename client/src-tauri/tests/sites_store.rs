@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use multicrawler_client_lib::db::schema::SCHEMA_VERSION;
-use multicrawler_client_lib::db::{AppDb, AppSettings, NewRunRecord, SiteInput};
+use multicrawler_client_lib::db::{
+    AppDb, AppSettings, NewRunRecord, Pattern, PatternKind, PatternSetInput, SiteInput,
+};
 use multicrawler_crawler::{JsMode, RunSnapshot, RunState};
 use rusqlite::Connection;
 use support::{TempDir, site_input};
@@ -33,7 +35,7 @@ fn assert_storage_error(error: &multicrawler_client_lib::error::CmdError) {
 }
 
 #[tokio::test]
-async fn migrations_create_v1_schema_are_idempotent_and_upgrade_v0_fixture() {
+async fn migrations_create_schema_are_idempotent_and_upgrade_v0_fixture() {
     let temp = TempDir::new("sites-migrate");
     let db_path = temp.join("app.db");
     {
@@ -53,7 +55,7 @@ async fn migrations_create_v1_schema_are_idempotent_and_upgrade_v0_fixture() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     let mut tables: Vec<String> = connection
         .prepare(
             "SELECT name FROM sqlite_master
@@ -72,6 +74,7 @@ async fn migrations_create_v1_schema_are_idempotent_and_upgrade_v0_fixture() {
             "app_settings",
             "batch_runs",
             "batches",
+            "pattern_sets",
             "runs",
             "saved_sites"
         ]
@@ -84,7 +87,7 @@ async fn migrations_create_v1_schema_are_idempotent_and_upgrade_v0_fixture() {
             |row| row.get(0),
         )
         .expect("count strict tables");
-    assert_eq!(strict_table_count, 5);
+    assert_eq!(strict_table_count, 6);
     drop(connection);
 
     {
@@ -125,7 +128,7 @@ async fn migrations_create_v1_schema_are_idempotent_and_upgrade_v0_fixture() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     let kept: String = connection
         .query_row("SELECT payload FROM legacy_nodes", [], |row| row.get(0))
         .expect("legacy table preserved");
@@ -147,6 +150,18 @@ async fn migrations_create_v1_schema_are_idempotent_and_upgrade_v0_fixture() {
 async fn save_list_and_update_site_normalizes_url_and_preserves_created_timestamp() {
     let temp = TempDir::new("sites-crud");
     let db = AppDb::open(&temp.join("app.db")).expect("open db");
+    let pattern_set = db
+        .save_pattern_set(PatternSetInput {
+            pattern_set_id: None,
+            name: "Docs patterns".to_owned(),
+            patterns: vec![Pattern {
+                kind: PatternKind::Literal,
+                pattern: "guide".to_owned(),
+                case_sensitive: false,
+            }],
+        })
+        .await
+        .expect("save pattern set");
 
     let mut input = site_input("  Docs Site  ", "HTTPS://Docs.Example.COM:443/Guide?x=1");
     input.per_site_concurrency = 6;
@@ -160,7 +175,7 @@ async fn save_list_and_update_site_normalizes_url_and_preserves_created_timestam
     input.save_raw_responses = true;
     input.mirror_site = true;
     input.browser_fallback_enabled = false;
-    input.pattern_set_ids = vec!["01900000-0000-7000-8000-0000000000aa".to_owned()];
+    input.pattern_set_ids = vec![pattern_set.pattern_set_id.clone()];
 
     let saved = db.save_site(input.clone()).await.expect("save site");
     let parsed_id = Uuid::parse_str(&saved.site_id).expect("site_id is uuid");
@@ -222,7 +237,8 @@ async fn save_list_and_update_site_normalizes_url_and_preserves_created_timestam
     );
     assert_eq!(resolved.config.registrable_domain, "example.com");
     assert_eq!(resolved.spec.per_site_concurrency, 6);
-    assert!(resolved.config.pattern_sets.is_empty());
+    assert_eq!(resolved.spec.pattern_sets, vec![pattern_set.clone()]);
+    assert_eq!(resolved.config.pattern_sets, vec![pattern_set]);
     assert!(!resolved.config.snapshot_hash.is_empty());
 
     let mut update = input.clone();
@@ -534,6 +550,7 @@ async fn app_database_schema_and_file_never_store_secret_canary() {
         "batches",
         "runs",
         "batch_runs",
+        "pattern_sets",
     ] {
         let mut statement = connection
             .prepare(&format!("PRAGMA table_info({table})"))

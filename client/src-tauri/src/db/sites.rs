@@ -1,5 +1,5 @@
 use multicrawler_crawler::{
-    CrawlRunSpec, JsMode, RunConfigSnapshot, normalize_root_url, resolve_scope_for_url,
+    CrawlRunSpec, JsMode, PatternSet, RunConfigSnapshot, normalize_root_url, resolve_scope_for_url,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -92,9 +92,9 @@ impl SiteSummary {
         }
     }
 
-    /// Build a validated crawl spec from the saved defaults.
-    pub fn to_crawl_spec(&self) -> CrawlRunSpec {
-        spec_from_parts(&self.root_url, &self.config())
+    /// Build a validated crawl spec from the saved defaults and resolved pattern sets.
+    pub fn to_crawl_spec(&self, pattern_sets: Vec<PatternSet>) -> CrawlRunSpec {
+        spec_from_parts(&self.root_url, &self.config(), pattern_sets)
     }
 }
 
@@ -114,15 +114,23 @@ struct ValidatedSite {
     config: SiteConfig,
 }
 
-/// Resolve a saved site's stored defaults into a validated crawl spec and config snapshot.
-pub(crate) fn resolve_snapshot(site: SiteSummary) -> Result<ResolvedRunSnapshot, CmdError> {
-    let spec = site.to_crawl_spec();
+/// Resolve a saved site's stored defaults and referenced pattern sets into a
+/// validated crawl spec and immutable config snapshot.
+pub(crate) fn resolve_snapshot(
+    site: SiteSummary,
+    pattern_sets: Vec<PatternSet>,
+) -> Result<ResolvedRunSnapshot, CmdError> {
+    let spec = site.to_crawl_spec(pattern_sets);
     spec.validate().map_err(validation_from_crawl)?;
     let config = spec.snapshot().map_err(validation_from_crawl)?;
     Ok(ResolvedRunSnapshot { site, spec, config })
 }
 
-fn spec_from_parts(root_url: &str, config: &SiteConfig) -> CrawlRunSpec {
+fn spec_from_parts(
+    root_url: &str,
+    config: &SiteConfig,
+    pattern_sets: Vec<PatternSet>,
+) -> CrawlRunSpec {
     CrawlRunSpec {
         root_url: root_url.to_owned(),
         per_site_concurrency: config.per_site_concurrency,
@@ -136,7 +144,7 @@ fn spec_from_parts(root_url: &str, config: &SiteConfig) -> CrawlRunSpec {
         save_raw_responses: config.save_raw_responses,
         mirror_site: config.mirror_site,
         browser_fallback_enabled: config.browser_fallback_enabled,
-        pattern_sets: Vec::new(),
+        pattern_sets,
         ..CrawlRunSpec::default()
     }
 }
@@ -166,7 +174,7 @@ fn validate_site_input(input: &SiteInput) -> Result<ValidatedSite, CmdError> {
         pattern_set_ids: input.pattern_set_ids.clone(),
     };
 
-    let spec = spec_from_parts(&normalized_root_url, &config);
+    let spec = spec_from_parts(&normalized_root_url, &config, Vec::new());
     spec.validate().map_err(validation_from_crawl)?;
 
     Ok(ValidatedSite {

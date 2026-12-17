@@ -1,5 +1,6 @@
 //! Client-owned `app.db` actor over `rusqlite`.
 
+pub mod pattern_sets;
 pub mod runs;
 pub mod schema;
 pub mod settings;
@@ -15,6 +16,8 @@ use rusqlite::Connection;
 
 use crate::error::CmdError;
 
+pub use multicrawler_crawler::{Pattern, PatternKind, PatternSet};
+pub use pattern_sets::PatternSetInput;
 pub use runs::{NewRunRecord, StoredRun};
 pub use settings::AppSettings;
 pub use sites::{ResolvedRunSnapshot, SiteInput, SiteSummary};
@@ -221,16 +224,51 @@ impl AppDb {
     }
 
     /// Resolve a saved site's stored defaults into a validated snapshot without mutating them.
+    ///
+    /// Site defaults and referenced pattern sets are read in one app-DB job so
+    /// a concurrent save or delete cannot produce a torn resolution.
     pub async fn resolve_run_snapshot(
         &self,
         site_id: &str,
     ) -> Result<ResolvedRunSnapshot, CmdError> {
-        let site_id = site_id.trim();
-        let site = self
-            .get_site(site_id)
-            .await?
-            .ok_or_else(|| sites::site_not_found(site_id))?;
-        sites::resolve_snapshot(site)
+        let site_id = site_id.trim().to_owned();
+        self.call(move |connection| {
+            let site = sites::get_site(connection, &site_id)?
+                .ok_or_else(|| sites::site_not_found(&site_id))?;
+            let pattern_sets = pattern_sets::resolve_for_site(connection, &site.pattern_set_ids)?;
+            sites::resolve_snapshot(site, pattern_sets)
+        })
+        .await
+    }
+
+    /// List saved pattern sets ordered by creation time.
+    pub async fn list_pattern_sets(&self) -> Result<Vec<PatternSet>, CmdError> {
+        self.call(|connection| pattern_sets::list_pattern_sets(connection))
+            .await
+    }
+
+    /// Load one saved pattern set.
+    pub async fn get_pattern_set(
+        &self,
+        pattern_set_id: &str,
+    ) -> Result<Option<PatternSet>, CmdError> {
+        let pattern_set_id = pattern_set_id.trim().to_owned();
+        self.call(move |connection| pattern_sets::get_pattern_set(connection, &pattern_set_id))
+            .await
+    }
+
+    /// Save or update a pattern set after validating its name and patterns.
+    pub async fn save_pattern_set(&self, input: PatternSetInput) -> Result<PatternSet, CmdError> {
+        let now = crate::clock::now_timestamp();
+        self.call(move |connection| pattern_sets::save_pattern_set(connection, &input, &now))
+            .await
+    }
+
+    /// Delete a pattern set unless a saved site references it.
+    pub async fn delete_pattern_set(&self, pattern_set_id: &str) -> Result<(), CmdError> {
+        let pattern_set_id = pattern_set_id.to_owned();
+        self.call(move |connection| pattern_sets::delete_pattern_set(connection, &pattern_set_id))
+            .await
     }
 
     /// Read app settings, returning contract defaults for missing rows.

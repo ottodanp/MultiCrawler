@@ -60,6 +60,11 @@ pub fn run() {
             commands::subdomains::exclude_subdomain,
             commands::links::list_run_links,
             commands::runs::cancel_run,
+            commands::pattern_sets::list_pattern_sets,
+            commands::pattern_sets::save_pattern_set,
+            commands::pattern_sets::delete_pattern_set,
+            commands::findings::list_run_matches,
+            commands::files::list_run_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MultiCrawler");

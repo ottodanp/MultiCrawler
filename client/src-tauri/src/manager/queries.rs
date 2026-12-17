@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use multicrawler_crawler::{
-    CrawlHandle, LinkClassification, LinkPage, LinkQuery, RunReader, SubdomainList, SubdomainRecord,
+    CrawlHandle, FileListing, LinkClassification, LinkPage, LinkQuery, MatchPage, MatchQuery,
+    RunReader, SubdomainList, SubdomainRecord,
 };
 
 use crate::clock::now_timestamp;
@@ -85,6 +86,51 @@ impl RunManager {
         }
         Self::reader_for(&stored)?
             .links(query)
+            .map_err(|error| CmdError::from(error).with_field("run_id"))
+    }
+
+    /// Query flag matches for a saved run with filters, cursor pagination, and scan coverage.
+    pub async fn list_run_matches(
+        &self,
+        run_id: &str,
+        pattern_set: Option<&str>,
+        search: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<MatchPage, CmdError> {
+        let stored = self.stored_run_or_not_found(run_id).await?;
+        let query = MatchQuery {
+            pattern_set: pattern_set.map(str::to_owned),
+            search: search.map(str::to_owned),
+            cursor: cursor.map(str::to_owned),
+            limit: limit.map_or(MatchQuery::DEFAULT_LIMIT, |value| value as usize),
+        };
+        if let Some(handle) = self.active_handle(stored.run_id.trim()) {
+            return handle
+                .matches(query)
+                .await
+                .map_err(|error| CmdError::from(error).with_field("run_id"));
+        }
+        Self::reader_for(&stored)?
+            .matches(query)
+            .map_err(|error| CmdError::from(error).with_field("run_id"))
+    }
+
+    /// List committed files under `saved/` or `mirror/` for a saved run.
+    pub async fn list_run_files(
+        &self,
+        run_id: &str,
+        directory: Option<&str>,
+    ) -> Result<FileListing, CmdError> {
+        let stored = self.stored_run_or_not_found(run_id).await?;
+        if let Some(handle) = self.active_handle(stored.run_id.trim()) {
+            return handle
+                .files(directory)
+                .await
+                .map_err(|error| CmdError::from(error).with_field("run_id"));
+        }
+        Self::reader_for(&stored)?
+            .files(directory)
             .map_err(|error| CmdError::from(error).with_field("run_id"))
     }
 

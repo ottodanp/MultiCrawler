@@ -16,6 +16,11 @@ fn main() {
             "exclude_subdomain",
             "list_run_links",
             "cancel_run",
+            "list_pattern_sets",
+            "save_pattern_set",
+            "delete_pattern_set",
+            "list_run_matches",
+            "list_run_files",
         ]),
     ))
     .expect("failed to run tauri-build");
