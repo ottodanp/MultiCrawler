@@ -7,11 +7,11 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderName, USER_AGENT as USER_AGENT_HEADER};
 use url::Url;
 
 use crate::config::{CrawlRunSpec, RunSecrets};
-use crate::cookies::build_cookie_jar;
+use crate::cookies::{RunCookieJar, build_cookie_jar};
 use crate::error::CrawlError;
 use crate::events::VerificationReason;
 use crate::url_scope::normalize_root_url;
@@ -257,6 +257,7 @@ pub struct HttpSession {
     client: reqwest::Client,
     timeouts: HttpTimeouts,
     max_body_bytes: usize,
+    jar: Option<std::sync::Arc<RunCookieJar>>,
 }
 
 impl HttpSession {
@@ -322,12 +323,15 @@ impl HttpSession {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(USER_AGENT)
             .http1_max_headers(http1_max_headers)
             .connect_timeout(timeouts.connect);
-        if use_cookies {
-            builder = builder.cookie_provider(build_cookie_jar(start_url, secrets));
-        }
+        let jar = if use_cookies {
+            let jar = build_cookie_jar(start_url, secrets);
+            builder = builder.cookie_provider(std::sync::Arc::clone(&jar));
+            Some(jar)
+        } else {
+            None
+        };
         if let Some(overrides) = TEST_HOST_OVERRIDES.get()
             && let Ok(map) = overrides.read()
         {
@@ -343,7 +347,13 @@ impl HttpSession {
             client,
             timeouts,
             max_body_bytes,
+            jar,
         })
+    }
+
+    /// Shared per-run cookie jar, when this session uses cookies.
+    pub(crate) fn jar(&self) -> Option<&std::sync::Arc<RunCookieJar>> {
+        self.jar.as_ref()
     }
 
     /// Execute one HTTP request attempt without following redirects.
@@ -376,7 +386,20 @@ impl HttpSession {
     }
 
     async fn fetch_once_inner(&self, url: &Url, body_limit: BodyLimit) -> AttemptOutcome {
-        let request = self.client.get(url.clone());
+        let mut request = self.client.get(url.clone());
+        let user_agent = self
+            .jar
+            .as_ref()
+            .and_then(|jar| jar.replay_user_agent())
+            .unwrap_or_else(|| USER_AGENT.to_owned());
+        request = request.header(USER_AGENT_HEADER, user_agent);
+        if let Some(jar) = &self.jar {
+            for (name, value) in jar.client_hints() {
+                if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+                    request = request.header(header_name, value);
+                }
+            }
+        }
         let response =
             match tokio::time::timeout(self.timeouts.response_headers, request.send()).await {
                 Err(_) => {
@@ -399,10 +422,20 @@ impl HttpSession {
             .and_then(parse_retry_after);
 
         if status == 401 {
+            let evidence = match self.read_prefix(response).await {
+                PrefixRead::Prefix(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    match page_challenge_signal(&text) {
+                        Some((_, marker)) => format!("status 401; page marker: {marker}"),
+                        None => "status 401".to_owned(),
+                    }
+                }
+                PrefixRead::Outcome(_) => "status 401".to_owned(),
+            };
             return AttemptOutcome::Challenge(ChallengeSignal {
                 status,
                 reason: VerificationReason::Login,
-                evidence: "status 401".to_owned(),
+                evidence,
             });
         }
 
@@ -429,10 +462,11 @@ impl HttpSession {
             if status == 403 {
                 return match self.read_body(response, status, body_limit).await {
                     BodyRead::Complete(body) => {
-                        if let Some(marker) = challenge_body_evidence(&body) {
+                        let text = String::from_utf8_lossy(&body);
+                        if let Some((reason, marker)) = page_challenge_signal(&text) {
                             AttemptOutcome::Challenge(ChallengeSignal {
                                 status,
-                                reason: VerificationReason::Challenge,
+                                reason,
                                 evidence: format!("body marker: {marker}"),
                             })
                         } else {
@@ -449,10 +483,11 @@ impl HttpSession {
             }
             return match self.read_prefix(response).await {
                 PrefixRead::Prefix(bytes) => {
-                    if let Some(marker) = challenge_body_evidence(&bytes) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some((reason, marker)) = page_challenge_signal(&text) {
                         AttemptOutcome::Challenge(ChallengeSignal {
                             status,
-                            reason: VerificationReason::Challenge,
+                            reason,
                             evidence: format!("body marker: {marker}"),
                         })
                     } else {
@@ -724,11 +759,16 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
 fn challenge_header_evidence(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get("cf-mitigated") {
         let text = value.to_str().unwrap_or_default().to_ascii_lowercase();
-        if text.contains("challenge") {
+        if text.contains("challenge") || text.contains("block") {
             return Some("challenge header: cf-mitigated".to_owned());
         }
     }
-    for name in ["cf-challenge", "x-challenge"] {
+    for name in [
+        "cf-challenge",
+        "x-challenge",
+        "cf-chl-bypass",
+        "x-cf-challenge",
+    ] {
         if headers.contains_key(name) {
             return Some(format!("challenge header: {name}"));
         }
@@ -736,19 +776,64 @@ fn challenge_header_evidence(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+const CHALLENGE_MARKERS: &[&str] = &[
+    "just a moment",
+    "checking your browser",
+    "cf-chl",
+    "challenge-platform",
+    "captcha",
+    "verify you are human",
+    "__cf_chl",
+    "attention required! | cloudflare",
+    "cf-browser-verification",
+    "enable javascript and cookies to continue",
+    "please wait while we verify",
+];
+
+const LOGIN_MARKERS: &[&str] = &[
+    "<title>sign in",
+    "<title>log in",
+    "<title>login",
+    "type=\"password\"",
+    "type='password'",
+    "name=\"password\"",
+    "name='password'",
+    "id=\"password\"",
+    "id='password'",
+    "login required",
+    "sign in to continue",
+    "please sign in",
+    "please log in",
+    "authentication required",
+    "enter your password",
+];
+
+/// Detect a page title/body challenge or login signal without status context.
+pub(crate) fn page_challenge_signal(text: &str) -> Option<(VerificationReason, &'static str)> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(marker) = CHALLENGE_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| lower.contains(marker))
+    {
+        return Some((VerificationReason::Challenge, marker));
+    }
+    LOGIN_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| lower.contains(marker))
+        .map(|marker| (VerificationReason::Login, marker))
+}
+
+/// Detect a challenge/login page returned by a browser-only navigation.
+pub(crate) fn detect_rendered_challenge(html: &str) -> Option<(VerificationReason, &'static str)> {
+    page_challenge_signal(html)
+}
+
+#[cfg(test)]
 fn challenge_body_evidence(body: &[u8]) -> Option<&'static str> {
-    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    const MARKERS: &[&str] = &[
-        "just a moment",
-        "checking your browser",
-        "cf-chl",
-        "challenge-platform",
-        "captcha",
-        "verify you are human",
-        "__cf_chl",
-        "attention required! | cloudflare",
-    ];
-    MARKERS.iter().copied().find(|marker| text.contains(marker))
+    let text = String::from_utf8_lossy(body);
+    page_challenge_signal(&text).map(|(_, marker)| marker)
 }
 
 #[cfg(test)]

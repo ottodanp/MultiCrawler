@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use chromiumoxide::Page;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::browser::{
     PermissionDescriptor, PermissionSetting, SetDownloadBehaviorBehavior,
@@ -19,12 +20,17 @@ use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
 use chromiumoxide::cdp::browser_protocol::page::{
     EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
 };
+use chromiumoxide::cdp::browser_protocol::storage::GetCookiesParams as StorageGetCookiesParams;
 use futures_util::StreamExt;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
 
+use super::session::{
+    BrowserCookie, ProfileHarvestRequest, SessionSnapshot, VerificationBrowserRequest,
+    map_cdp_cookie,
+};
 use super::{
     BoxFuture, BrowserGateway, BrowserRenderError, BrowserRequest, BrowserRequestPolicy,
     BrowserResourceType, InstalledBrowser, InterceptDecision, RenderOutcome, RenderRequest,
@@ -141,6 +147,8 @@ struct BrowserSession {
     browser: Browser,
     handler_task: JoinHandle<()>,
     _profile_guard: OwnedMutexGuard<()>,
+    visible: bool,
+    _verification_page: Option<Page>,
 }
 
 static PROFILE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
@@ -192,6 +200,8 @@ impl ChromiumGateway {
     async fn launch_session(
         &self,
         profile_guard: OwnedMutexGuard<()>,
+        visible: bool,
+        origin: Option<&Url>,
     ) -> Result<BrowserSession, BrowserRenderError> {
         std::fs::create_dir_all(&self.profile_dir).map_err(|error| {
             BrowserRenderError::LaunchFailed(format!(
@@ -203,8 +213,6 @@ impl ChromiumGateway {
         let mut builder = BrowserConfig::builder()
             .chrome_executable(&self.installation.executable)
             .user_data_dir(&self.profile_dir)
-            .new_headless_mode()
-            .enable_request_intercept()
             .disable_cache()
             .launch_timeout(LAUNCH_TIMEOUT)
             .request_timeout(COMMAND_TIMEOUT)
@@ -218,6 +226,11 @@ impl ChromiumGateway {
                 "PasswordManagerOnboarding,AutofillServerCommunication",
             ))
             .arg("no-first-run");
+        if visible {
+            builder = builder.with_head();
+        } else {
+            builder = builder.new_headless_mode().enable_request_intercept();
+        }
         for raw_arg in super::test_launch_args() {
             let raw_arg = raw_arg.strip_prefix("--").unwrap_or(&raw_arg).to_owned();
             if let Some((key, value)) = raw_arg.split_once('=') {
@@ -277,10 +290,37 @@ impl ChromiumGateway {
             )
             .await;
         }
+        let verification_page = if visible {
+            let Some(origin) = origin else {
+                return Err(BrowserRenderError::LaunchFailed(
+                    "verification browser requires an origin URL".to_owned(),
+                ));
+            };
+            let page = tokio::time::timeout(
+                Duration::from_secs(15),
+                browser.new_page(origin.to_string()),
+            )
+            .await
+            .map_err(|_| {
+                BrowserRenderError::LaunchFailed(
+                    "timed out opening verification browser page".to_owned(),
+                )
+            })?
+            .map_err(|error| {
+                BrowserRenderError::LaunchFailed(format!(
+                    "failed to open verification browser page: {error}"
+                ))
+            })?;
+            Some(page)
+        } else {
+            None
+        };
         Ok(BrowserSession {
             browser,
             handler_task,
             _profile_guard: profile_guard,
+            visible,
+            _verification_page: verification_page,
         })
     }
 
@@ -572,7 +612,7 @@ impl BrowserGateway for ChromiumGateway {
             }
             if guard.is_none() {
                 let profile_guard = self.profile_lock.clone().lock_owned().await;
-                *guard = Some(self.launch_session(profile_guard).await?);
+                *guard = Some(self.launch_session(profile_guard, false, None).await?);
             }
             let session = guard.as_mut().expect("session launched");
             let result = Self::render_in_session(session, request).await;
@@ -597,29 +637,214 @@ impl BrowserGateway for ChromiumGateway {
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
         Box::pin(async move {
             let mut guard = self.session.lock().await;
-            if let Some(mut session) = guard.take() {
-                let close_result =
-                    tokio::time::timeout(CLOSE_TIMEOUT, session.browser.close()).await;
-                if matches!(&close_result, Ok(Ok(_))) {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(3), session.browser.wait()).await;
-                }
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(3), &mut session.handler_task).await;
-                session.handler_task.abort();
-                return match close_result {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(BrowserRenderError::Failed(format!(
-                        "browser close failed: {error}"
-                    ))),
-                    Err(_) => Err(BrowserRenderError::Timeout(
-                        "browser close timed out".to_owned(),
-                    )),
-                };
+            if let Some(session) = guard.take() {
+                return close_browser_session(session).await;
             }
             Ok(())
         })
     }
+
+    fn launch_verification_browser<'a>(
+        &'a self,
+        request: VerificationBrowserRequest,
+    ) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
+        Box::pin(async move {
+            let mut guard = self.session.lock().await;
+            if let Some(existing) = guard.as_ref()
+                && existing.visible
+            {
+                return Ok(());
+            }
+            if let Some(existing) = guard.take() {
+                let _ = close_browser_session(existing).await;
+            }
+            let profile_guard = self.profile_lock.clone().lock_owned().await;
+            let session = self
+                .launch_session(profile_guard, true, Some(&request.origin))
+                .await?;
+            *guard = Some(session);
+            Ok(())
+        })
+    }
+
+    fn harvest_verification_session<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
+        Box::pin(async move {
+            let guard = self.session.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return Err(BrowserRenderError::Failed(
+                    "no visible verification browser is open".to_owned(),
+                ));
+            };
+            if !session.visible {
+                return Err(BrowserRenderError::Failed(
+                    "no visible verification browser is open".to_owned(),
+                ));
+            }
+            harvest_browser(&session.browser, session._verification_page.as_ref()).await
+        })
+    }
+
+    fn close_verification_browser<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
+        Box::pin(async move {
+            let mut guard = self.session.lock().await;
+            let is_visible = guard.as_ref().is_some_and(|session| session.visible);
+            if !is_visible {
+                return Ok(());
+            }
+            let Some(session) = guard.take() else {
+                return Ok(());
+            };
+            close_browser_session(session).await
+        })
+    }
+
+    fn harvest_profile_session<'a>(
+        &'a self,
+        _request: ProfileHarvestRequest,
+    ) -> BoxFuture<'a, Result<SessionSnapshot, BrowserRenderError>> {
+        Box::pin(async move {
+            let mut guard = self.session.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                if existing.visible {
+                    return Err(BrowserRenderError::Failed(
+                        "visible verification browser is open; close it before harvesting"
+                            .to_owned(),
+                    ));
+                }
+                if existing.handler_task.is_finished() {
+                    if let Some(dead) = guard.take() {
+                        dead.handler_task.abort();
+                    }
+                    return Err(BrowserRenderError::Crashed(
+                        "browser process exited before session harvest".to_owned(),
+                    ));
+                }
+            }
+            if guard.is_none() {
+                let profile_guard = self.profile_lock.clone().lock_owned().await;
+                *guard = Some(self.launch_session(profile_guard, false, None).await?);
+            }
+            let session = guard.as_ref().expect("headless session launched");
+            harvest_browser(&session.browser, None).await
+        })
+    }
+}
+
+async fn close_browser_session(mut session: BrowserSession) -> Result<(), BrowserRenderError> {
+    let close_result = tokio::time::timeout(CLOSE_TIMEOUT, session.browser.close()).await;
+    if matches!(&close_result, Ok(Ok(_))) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), session.browser.wait()).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(3), &mut session.handler_task).await;
+    session.handler_task.abort();
+    match close_result {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(BrowserRenderError::Failed(format!(
+            "browser close failed: {error}"
+        ))),
+        Err(_) => Err(BrowserRenderError::Timeout(
+            "browser close timed out".to_owned(),
+        )),
+    }
+}
+
+async fn harvest_browser(
+    browser: &Browser,
+    existing_page: Option<&Page>,
+) -> Result<SessionSnapshot, BrowserRenderError> {
+    let cookies_response = command(
+        "reading browser cookies",
+        COMMAND_TIMEOUT,
+        browser.execute(StorageGetCookiesParams::default()),
+    )
+    .await?;
+    let cookies: Vec<BrowserCookie> = cookies_response
+        .result
+        .cookies
+        .into_iter()
+        .map(map_cdp_cookie)
+        .collect();
+    let version = command(
+        "reading browser version",
+        COMMAND_TIMEOUT,
+        browser.version(),
+    )
+    .await?;
+    let user_agent = Some(version.user_agent.trim().to_owned()).filter(|value| !value.is_empty());
+    let client_hints = read_low_entropy_client_hints(browser, existing_page).await;
+    Ok(SessionSnapshot {
+        cookies,
+        user_agent,
+        client_hints,
+    })
+}
+
+async fn read_low_entropy_client_hints(
+    browser: &Browser,
+    existing_page: Option<&Page>,
+) -> Vec<(String, String)> {
+    let script = "JSON.stringify({brands: (navigator.userAgentData && navigator.userAgentData.brands) || null, mobile: (navigator.userAgentData ? navigator.userAgentData.mobile : null), platform: (navigator.userAgentData ? navigator.userAgentData.platform : null)})";
+    let evaluation = if let Some(page) = existing_page {
+        tokio::time::timeout(Duration::from_secs(3), page.evaluate(script))
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .and_then(|value| value.into_value::<String>().ok())
+    } else if let Ok(Ok(page)) =
+        tokio::time::timeout(Duration::from_secs(5), browser.new_page("about:blank")).await
+    {
+        let value = tokio::time::timeout(Duration::from_secs(3), page.evaluate(script))
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .and_then(|evaluation| evaluation.into_value::<String>().ok());
+        let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+        value
+    } else {
+        None
+    };
+    let Some(json) = evaluation else {
+        return Vec::new();
+    };
+    client_hint_headers_from_json(&json)
+}
+
+fn client_hint_headers_from_json(json: &str) -> Vec<(String, String)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let mut headers = Vec::new();
+    if let Some(brands) = value.get("brands").and_then(|brands| brands.as_array()) {
+        let parts: Vec<String> = brands
+            .iter()
+            .filter_map(|brand| {
+                let name = brand.get("brand")?.as_str()?;
+                let version = brand.get("version")?.as_str()?;
+                Some(format!("\"{name}\";v=\"{version}\""))
+            })
+            .collect();
+        if !parts.is_empty() {
+            headers.push(("sec-ch-ua".to_owned(), parts.join(", ")));
+        }
+    }
+    if let Some(mobile) = value.get("mobile").and_then(|mobile| mobile.as_bool()) {
+        headers.push((
+            "sec-ch-ua-mobile".to_owned(),
+            if mobile {
+                "?1".to_owned()
+            } else {
+                "?0".to_owned()
+            },
+        ));
+    }
+    if let Some(platform) = value.get("platform").and_then(|platform| platform.as_str())
+        && !platform.is_empty()
+    {
+        headers.push(("sec-ch-ua-platform".to_owned(), format!("\"{platform}\"")));
+    }
+    headers
 }
 
 impl Drop for ChromiumGateway {

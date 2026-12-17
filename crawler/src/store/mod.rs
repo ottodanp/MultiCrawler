@@ -22,8 +22,9 @@ use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
 pub use queries::{
     ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
     CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, FinalPageAccount,
-    NewRun, PageCommitData, PendingArtifact, PendingArtifactOutcome, RobotsOutcome, ScanInsert,
-    StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot, max_event_seq, run_progress,
+    NewRun, OriginVerificationState, PageCommitData, PendingArtifact, PendingArtifactOutcome,
+    RobotsOutcome, ScanInsert, SessionMetadata, StoredRun, UrlCompletion, UrlKind, load_run,
+    load_run_snapshot, max_event_seq, run_progress,
 };
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -201,6 +202,31 @@ impl Store {
                     .filter(|value| !value.is_empty()),
             );
         }
+    }
+
+    /// Add more secret values (for example harvested cookie values) to the
+    /// redaction set without replacing imported-cookie redactions.
+    pub fn add_redaction_values(&self, values: Vec<String>) {
+        if let Ok(mut current) = self.inner.redaction_values.write() {
+            for value in values {
+                let trimmed = value.trim().to_owned();
+                if !trimmed.is_empty() && !current.contains(&trimmed) {
+                    current.push(trimmed);
+                }
+            }
+        }
+    }
+
+    /// Redact any known secret values and sensitive header lines from text.
+    #[must_use]
+    pub fn redact_text(&self, message: &str) -> String {
+        let values = self
+            .inner
+            .redaction_values
+            .read()
+            .map(|values| values.clone())
+            .unwrap_or_default();
+        crate::cookies::redact_sensitive_text(message, &values)
     }
 
     /// Convenience helper deriving redaction values from in-memory run secrets.
@@ -591,6 +617,7 @@ impl Store {
         at: &str,
     ) -> Result<(), CrawlError> {
         let at = at.to_owned();
+        let error_summary = error_summary.map(|summary| self.redact_text(&summary));
         self.write(move |connection| {
             queries::set_run_state(
                 connection,
@@ -601,6 +628,66 @@ impl Store {
             )
         })
         .await
+    }
+
+    /// Persist or clear the run's pending verification record.
+    pub async fn set_pending_verification(
+        &self,
+        pending: Option<crate::events::PendingVerification>,
+    ) -> Result<(), CrawlError> {
+        self.write(move |connection| {
+            queries::set_pending_verification(connection, pending.as_ref())
+        })
+        .await
+    }
+
+    /// Load persisted challenge state for one origin.
+    pub fn load_origin_verification(
+        &self,
+        origin: &str,
+    ) -> Result<Option<OriginVerificationState>, CrawlError> {
+        let origin = origin.to_owned();
+        self.read(move |connection| queries::load_origin_verification(connection, &origin))
+    }
+
+    /// Persist challenge state for one origin.
+    pub async fn set_origin_verification(
+        &self,
+        state: OriginVerificationState,
+        at: &str,
+    ) -> Result<(), CrawlError> {
+        let at = at.to_owned();
+        self.write(move |connection| queries::upsert_origin_verification(connection, &state, &at))
+            .await
+    }
+
+    /// Skip queued and in-flight URLs belonging to one origin.
+    pub async fn skip_origin_queued_urls(
+        &self,
+        origin: &str,
+        host: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<u64, CrawlError> {
+        let origin = origin.to_owned();
+        let host = host.to_owned();
+        let reason = reason.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            queries::skip_origin_queued_urls(connection, &origin, &host, &reason, &now)
+        })
+        .await
+    }
+
+    /// Persist secret-free browser session metadata.
+    pub async fn set_session_metadata(&self, metadata: SessionMetadata) -> Result<(), CrawlError> {
+        self.write(move |connection| queries::set_session_metadata(connection, &metadata))
+            .await
+    }
+
+    /// Load secret-free browser session metadata.
+    pub fn session_metadata(&self) -> Result<SessionMetadata, CrawlError> {
+        self.read(queries::load_session_metadata)
     }
 
     /// Update manifest export generation.
