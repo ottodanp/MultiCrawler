@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Button,
   Column,
   Feedback,
   Line,
@@ -206,7 +207,7 @@ function RouteView({
 
 export function AppShell() {
   const { route, navigate } = useHashRoute();
-  const { state } = useAppStore();
+  const { state, resubscribeEvents } = useAppStore();
   const activeNav = routeNavKey(route);
   const pendingCount = state.runs.filter(
     (run) => run.pending_verification !== null,
@@ -299,6 +300,25 @@ export function AppShell() {
           </Row>
           <Line />
           <Column maxWidth="xl" paddingX="24" paddingY="24" gap="24" fitHeight>
+            {state.subscriptionError ? (
+              <Column gap="8" fillWidth>
+                <Feedback
+                  tone="warning"
+                  title="Live updates are unavailable"
+                  description={`${state.subscriptionError}. Commands still work; resubscribe to restore live updates.`}
+                />
+                <Row>
+                  <Button
+                    variant="secondary"
+                    size="s"
+                    label="Retry live updates"
+                    onClick={() => {
+                      void resubscribeEvents();
+                    }}
+                  />
+                </Row>
+              </Column>
+            ) : null}
             <RouteView route={route} state={state} navigate={navigate} />
           </Column>
         </Column>

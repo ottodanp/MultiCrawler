@@ -35,6 +35,41 @@ export function mergeLogEntries(
   return merged.length > capacity ? merged.slice(-capacity) : merged;
 }
 
+/**
+ * Merges entries loaded from log commands without dropping older pages.
+ * Explicitly paged older entries stay retained even when the live event ring
+ * is full.
+ */
+export function mergeRetainedLogEntries(
+  existing: readonly LogEntry[],
+  incoming: readonly LogEntry[],
+): LogEntry[] {
+  if (incoming.length === 0) {
+    return existing as LogEntry[];
+  }
+  const bySeq = new Map<number, LogEntry>();
+  for (const entry of existing) {
+    bySeq.set(entry.seq, entry);
+  }
+  for (const entry of incoming) {
+    bySeq.set(entry.seq, entry);
+  }
+  return [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+}
+
+/** Combines retained loaded pages with the bounded live event ring. */
+export function combineLogEntries(
+  ...sources: readonly (readonly LogEntry[])[]
+): LogEntry[] {
+  const bySeq = new Map<number, LogEntry>();
+  for (const source of sources) {
+    for (const entry of source) {
+      bySeq.set(entry.seq, entry);
+    }
+  }
+  return [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+}
+
 export function isTerminalRunState(state: RunSummary["state"]): boolean {
   return (
     state === "cancelled" ||
@@ -165,6 +200,12 @@ export function applyAppEvent<S extends EventReducerState>(
       return { ...nextBase, runs };
     }
     case "verification_resolved": {
+      // A failed verification keeps the run awaiting verification with the
+      // same pending record and attempt count so retry/skip/pause/cancel stay
+      // available. Other outcomes resolve the pending record.
+      if (event.outcome === "failed") {
+        return nextBase;
+      }
       const runs = updateRun(state.runs, runId, (run) =>
         run.pending_verification?.host === event.host
           ? { ...run, pending_verification: null }

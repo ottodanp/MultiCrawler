@@ -46,14 +46,14 @@ function withDefined(args: InvokeArgs): InvokeArgs {
 /** The only module that imports Tauri's invoke and Channel APIs. */
 export class TauriApi implements MultiCrawlerApi {
   private stopActiveSubscription: (() => void) | null = null;
+  private subscriptionGeneration = 0;
 
   getAppInfo(): Promise<AppInfo> {
     return invoke<AppInfo>("get_app_info", {});
   }
 
-  subscribeEvents(handler: (event: AppEvent) => void): () => void {
-    this.stopActiveSubscription?.();
-
+  async subscribeEvents(handler: (event: AppEvent) => void): Promise<() => void> {
+    const generation = ++this.subscriptionGeneration;
     const channel = new Channel<AppEvent>();
     let active = true;
     channel.onmessage = (event: AppEvent) => {
@@ -62,17 +62,34 @@ export class TauriApi implements MultiCrawlerApi {
       }
     };
 
-    const stop = () => {
+    const stopThis = () => {
       active = false;
       channel.onmessage = () => undefined;
-      if (this.stopActiveSubscription === stop) {
+      if (this.stopActiveSubscription === stopThis) {
         this.stopActiveSubscription = null;
       }
     };
-    this.stopActiveSubscription = stop;
 
-    void invoke<null>("subscribe_events", { channel }).catch(() => undefined);
-    return stop;
+    const previous = this.stopActiveSubscription;
+    try {
+      // Keep the previous channel forwarding until the backend confirms the
+      // replacement, so events cannot fall into a handshake gap.
+      await invoke<null>("subscribe_events", { channel });
+    } catch (error) {
+      stopThis();
+      throw error;
+    }
+
+    if (generation !== this.subscriptionGeneration) {
+      // A newer subscribe call superseded this one while it was in flight.
+      stopThis();
+      return stopThis;
+    }
+    this.stopActiveSubscription = stopThis;
+    if (previous !== null && previous !== stopThis) {
+      previous();
+    }
+    return stopThis;
   }
 
   listSites(): Promise<SiteSummary[]> {

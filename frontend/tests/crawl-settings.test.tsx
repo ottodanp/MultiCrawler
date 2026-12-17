@@ -116,7 +116,7 @@ describe("Crawl settings", () => {
     vi.spyOn(api, "getRunConfig").mockResolvedValueOnce({
       ...fixtureRunConfigSnapshot,
       registrable_domain: "foo.github.io",
-      scope: "foo.github.io and all subdomains",
+      scope: "registrable_domain",
       respect_robots_txt: true,
     });
     render(
@@ -130,6 +130,12 @@ describe("Crawl settings", () => {
     ).toBeTruthy();
     expect(screen.getByText("Configuration snapshot")).toBeTruthy();
     expect(screen.getByText("Effective scope")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "foo.github.io: Registrable domain and all subdomains; the root host cannot be excluded.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getAllByText("Registrable domain and all subdomains").length).toBeGreaterThan(0);
     expect(screen.getByText("robots.txt is on")).toBeTruthy();
     expect(screen.getByText("URL patterns are active")).toBeTruthy();
     expect(screen.getByText("1 pattern set(s) active")).toBeTruthy();

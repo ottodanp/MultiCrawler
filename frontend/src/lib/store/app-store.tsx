@@ -25,7 +25,8 @@ import type {
 } from "@/lib/ipc/types";
 import {
   applyAppEvent,
-  mergeLogEntries,
+  combineLogEntries,
+  mergeRetainedLogEntries,
   type EventReducerState,
 } from "./event-reducer";
 
@@ -37,9 +38,13 @@ export interface AppStoreState extends EventReducerState {
   runs: RunSummary[];
   loading: boolean;
   error: string | null;
+  subscriptionError: string | null;
   lastEvent: AppEvent | null;
   runSeq: Record<string, number>;
+  /** Bounded live ring of `run_log` event entries (newest 500). */
   runLogs: Record<string, LogEntry[]>;
+  /** Entries fetched explicitly through `list_run_logs`, including older pages. */
+  runFetchedLogs: Record<string, LogEntry[]>;
   runLogCursors: Record<string, string | null>;
   runLogsLoaded: Record<string, boolean>;
   runConfigs: Record<string, RunConfigSnapshot>;
@@ -54,9 +59,11 @@ export const initialAppStoreState: AppStoreState = {
   runs: [],
   loading: true,
   error: null,
+  subscriptionError: null,
   lastEvent: null,
   runSeq: {},
   runLogs: {},
+  runFetchedLogs: {},
   runLogCursors: {},
   runLogsLoaded: {},
   runConfigs: {},
@@ -74,6 +81,8 @@ export type AppStoreAction =
       runs: RunSummary[];
     }
   | { type: "load_failed"; message: string }
+  | { type: "subscription_failed"; message: string }
+  | { type: "subscription_succeeded" }
   | { type: "event_received"; event: AppEvent }
   | { type: "site_saved"; site: SiteSummary }
   | { type: "site_deleted"; siteId: string }
@@ -127,6 +136,12 @@ export function appStoreReducer(
     }
     case "load_failed":
       return { ...state, loading: false, error: action.message };
+    case "subscription_failed":
+      return { ...state, subscriptionError: action.message };
+    case "subscription_succeeded":
+      return state.subscriptionError === null
+        ? state
+        : { ...state, subscriptionError: null };
     case "event_received": {
       const applied = applyAppEvent(state, action.event);
       if (applied === state) {
@@ -167,11 +182,11 @@ export function appStoreReducer(
         runConfigs: { ...state.runConfigs, [action.runId]: action.config },
       };
     case "run_log_page_loaded": {
-      const existing = state.runLogs[action.runId] ?? [];
-      const merged = mergeLogEntries(existing, action.items);
+      const existing = state.runFetchedLogs[action.runId] ?? [];
+      const merged = mergeRetainedLogEntries(existing, action.items);
       return {
         ...state,
-        runLogs: { ...state.runLogs, [action.runId]: merged },
+        runFetchedLogs: { ...state.runFetchedLogs, [action.runId]: merged },
         runLogCursors: {
           ...state.runLogCursors,
           [action.runId]: action.nextCursor,
@@ -196,9 +211,21 @@ export function appStoreReducer(
   }
 }
 
+/** All loaded log lines for a run: explicitly fetched pages plus live ring. */
+export function selectRunLogs(state: AppStoreState, runId: string): LogEntry[] {
+  return combineLogEntries(
+    state.runFetchedLogs[runId] ?? [],
+    state.runLogs[runId] ?? [],
+  );
+}
+
 export function describeError(error: unknown): string {
   if (isCmdError(error)) {
     return error.message;
+  }
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    return trimmed.length > 0 ? trimmed : "Unexpected backend error";
   }
   if (error instanceof Error) {
     return error.message;
@@ -206,10 +233,29 @@ export function describeError(error: unknown): string {
   return "Unexpected backend error";
 }
 
+function replayBufferedEvents(
+  events: readonly AppEvent[],
+  dispatch: React.Dispatch<AppStoreAction>,
+) {
+  const indexed = events.map((event, index) => ({ event, index }));
+  indexed.sort((left, right) => {
+    if (
+      left.event.type === "batch_progress" ||
+      right.event.type === "batch_progress"
+    ) {
+      return left.index - right.index;
+    }
+    return left.event.seq - right.event.seq || left.index - right.index;
+  });
+  for (const { event } of indexed) {
+    dispatch({ type: "event_received", event });
+  }
+}
+
 interface AppStoreContextValue {
   state: AppStoreState;
   dispatch: React.Dispatch<AppStoreAction>;
-  resubscribeEvents: () => void;
+  resubscribeEvents: () => Promise<void>;
 }
 
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
@@ -218,36 +264,52 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const api = useMultiCrawlerApi();
   const [state, dispatch] = useReducer(appStoreReducer, initialAppStoreState);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const pendingEventsRef = useRef<AppEvent[] | null>(null);
+  const generationRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const attachEvents = useCallback(
-    (force: boolean) => {
-      if (!force && unsubscribeRef.current) {
-        return;
-      }
-      unsubscribeRef.current?.();
-      unsubscribeRef.current = api.subscribeEvents((event) => {
+  const subscribe = useCallback(async () => {
+    const generation = ++generationRef.current;
+    try {
+      const unsubscribe = await api.subscribeEvents((event) => {
+        if (pendingEventsRef.current !== null) {
+          pendingEventsRef.current.push(event);
+          return;
+        }
         dispatch({ type: "event_received", event });
       });
-    },
-    [api],
-  );
+      if (!mountedRef.current || generation !== generationRef.current) {
+        unsubscribe();
+        return;
+      }
+      const previous = unsubscribeRef.current;
+      unsubscribeRef.current = unsubscribe;
+      // The backend (or TauriApi) kept the old channel active until the new
+      // one was accepted; only now retire the previous local handle.
+      if (previous !== null && previous !== unsubscribe) {
+        previous();
+      }
+      dispatch({ type: "subscription_succeeded" });
+    } catch (error: unknown) {
+      if (!mountedRef.current || generation !== generationRef.current) {
+        return;
+      }
+      dispatch({ type: "subscription_failed", message: describeError(error) });
+    }
+  }, [api]);
 
-  const resubscribeEvents = useCallback(() => {
-    attachEvents(true);
-  }, [attachEvents]);
+  const resubscribeEvents = useCallback(() => subscribe(), [subscribe]);
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
+    pendingEventsRef.current = [];
     dispatch({ type: "load_started" });
-    attachEvents(false);
-    Promise.all([
-      api.getAppInfo(),
-      api.getAppSettings(),
-      api.listSites(),
-      api.listPatternSets(),
-      api.listRuns(),
-    ])
-      .then(([appInfo, settings, sites, patternSets, runPage]) => {
+    void subscribe();
+
+    const optional = Promise.allSettled([api.listPatternSets(), api.listRuns()]);
+    void Promise.all([api.getAppInfo(), api.getAppSettings(), api.listSites(), optional])
+      .then(([appInfo, settings, sites, [patternSetsResult, runsResult]]) => {
         if (cancelled) {
           return;
         }
@@ -256,23 +318,32 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           appInfo,
           settings,
           sites,
-          patternSets,
-          runs: runPage.items,
+          patternSets:
+            patternSetsResult.status === "fulfilled" ? patternSetsResult.value : [],
+          runs:
+            runsResult.status === "fulfilled" ? runsResult.value.items : [],
         });
+        const buffered = pendingEventsRef.current ?? [];
+        pendingEventsRef.current = null;
+        replayBufferedEvents(buffered, dispatch);
       })
       .catch((error: unknown) => {
         if (cancelled) {
           return;
         }
+        pendingEventsRef.current = null;
         dispatch({ type: "load_failed", message: describeError(error) });
       });
 
     return () => {
       cancelled = true;
+      mountedRef.current = false;
+      generationRef.current += 1;
+      pendingEventsRef.current = null;
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
     };
-  }, [api, attachEvents]);
+  }, [api, subscribe]);
 
   const value = useMemo(
     () => ({ state, dispatch, resubscribeEvents }),

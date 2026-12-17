@@ -19,9 +19,9 @@ import type {
   RunConfigSnapshot,
 } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
-import { describeError, useAppStore } from "@/lib/store/app-store";
+import { describeError, selectRunLogs, useAppStore } from "@/lib/store/app-store";
 import { OverviewWarnings } from "./OverviewWarnings";
-import { pauseReasonLabel, RUN_STATE_META } from "./run-state";
+import { pauseReasonLabel, RUN_STATE_META, scopeLabel } from "./run-state";
 
 function defaultNavigate(route: Route) {
   if (typeof window !== "undefined") {
@@ -87,7 +87,7 @@ function SnapshotSummary({
   const rows: Array<[string, string]> = [
     ["Root URL", config.root_url],
     ["Registrable domain", config.registrable_domain],
-    ["Scope", config.scope],
+    ["Scope", scopeLabel(config.scope)],
     ["Per-site concurrency", String(config.per_site_concurrency)],
     ["Request delay (ms)", String(config.request_delay_ms)],
     [
@@ -191,12 +191,14 @@ export function RunOverview({
     // resubscription for run routes. Resubscribing here too would replace the
     // store's event channel twice on mount.
     if (!embedded) {
-      resubscribeEvents();
+      void resubscribeEvents();
     }
 
     async function load() {
       const [runResult, configResult, logResult] = await Promise.allSettled([
-        api.getRun(runId),
+        // RunDetail owns the run snapshot fetch when embedded; re-fetching it
+        // here would duplicate get_run on every overview mount.
+        embedded ? Promise.resolve(null) : api.getRun(runId),
         api.getRunConfig(runId),
         api.listRunLogs(runId),
       ]);
@@ -204,7 +206,9 @@ export function RunOverview({
         return;
       }
       if (runResult.status === "fulfilled") {
-        dispatch({ type: "run_snapshot_loaded", run: runResult.value });
+        if (runResult.value !== null) {
+          dispatch({ type: "run_snapshot_loaded", run: runResult.value });
+        }
       } else {
         setLoadError(describeError(runResult.reason));
       }
@@ -238,7 +242,7 @@ export function RunOverview({
 
   const run = state.runs.find((candidate) => candidate.run_id === runId) ?? null;
   const config = state.runConfigs[runId] ?? null;
-  const logs = state.runLogs[runId] ?? [];
+  const logs = selectRunLogs(state, runId);
   const nextLogCursor = state.runLogCursors[runId] ?? null;
   const hasOlderLogs = nextLogCursor !== null;
 

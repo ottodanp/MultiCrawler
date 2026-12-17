@@ -21,7 +21,7 @@ import {
   type Route,
   type RunTab,
 } from "@/lib/routing/hash-route";
-import { describeError, useAppStore } from "@/lib/store/app-store";
+import { describeError, selectRunLogs, useAppStore } from "@/lib/store/app-store";
 import { isTerminalRunState } from "@/lib/store/event-reducer";
 import { CancelRunDialog } from "./CancelRunDialog";
 import { LinksTab } from "./LinksTab";
@@ -60,7 +60,7 @@ function RunLogTab({ runId }: { runId: string }) {
   const [loading, setLoading] = useState(!loaded);
   const [error, setError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const logs = state.runLogs[runId] ?? [];
+  const logs = selectRunLogs(state, runId);
   const nextCursor = state.runLogCursors[runId] ?? null;
 
   useEffect(() => {
@@ -156,7 +156,7 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
 
   useEffect(() => {
     let cancelled = false;
-    resubscribeEvents();
+    void resubscribeEvents();
     (async () => {
       try {
         const run = await api.getRun(runId);

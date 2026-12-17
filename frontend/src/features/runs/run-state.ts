@@ -1,4 +1,13 @@
-import type { RunState, RunSummary } from "@/lib/ipc/types";
+import type { RunState, RunSummary, Scope } from "@/lib/ipc/types";
+
+export function scopeLabel(scope: Scope): string {
+  switch (scope) {
+    case "registrable_domain":
+      return "Registrable domain and all subdomains";
+    case "host_exact":
+      return "Exact host only";
+  }
+}
 
 export const RUN_STATE_META: Record<
   RunState,

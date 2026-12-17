@@ -169,6 +169,38 @@ describe("LogPanel", () => {
     expect(screen.getByText("line 7")).toBeTruthy();
   });
 
+  it("retains and pages an explicitly loaded older page when entries exceed capacity", () => {
+    scrollHeightValue = 120;
+    const api = new MockApi();
+    const newer = [entry(2), entry(3), entry(4), entry(5)];
+    const { rerender } = render(
+      panel(api, <LogPanel entries={newer} maxEntries={3} />),
+    );
+    expect(screen.getByText("line 3")).toBeTruthy();
+    expect(screen.queryByText("line 2")).toBeNull();
+
+    // Capacity + 1 live entries plus an explicitly loaded older page.
+    rerender(
+      panel(api, <LogPanel entries={[entry(1), ...newer]} maxEntries={3} />),
+    );
+    expect(screen.getByText("line 1")).toBeTruthy();
+    expect(screen.getByText(/3 of 5 loaded lines/)).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Newer loaded" }),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Newer loaded" }));
+    expect(screen.queryByText("line 1")).toBeNull();
+    expect(screen.getByText("line 3")).toBeTruthy();
+    expect(screen.getByText("line 5")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Newer loaded" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Older loaded" }),
+    ).toBeTruthy();
+  });
+
   it("loads older pages through the Load older control", () => {
     const onLoadOlder = vi.fn();
     scrollHeightValue = 300;

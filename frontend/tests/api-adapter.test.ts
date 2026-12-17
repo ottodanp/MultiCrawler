@@ -334,7 +334,7 @@ describe("TauriApi", () => {
   it("subscribes through one Channel, forwards payloads in order, and replaces on resubscribe", async () => {
     const api = new TauriApi();
     const firstEvents: AppEvent[] = [];
-    const stopFirst = api.subscribeEvents((event) => {
+    const stopFirst = await api.subscribeEvents((event) => {
       firstEvents.push(event);
     });
 
@@ -350,7 +350,7 @@ describe("TauriApi", () => {
     expect(firstEvents).toEqual([fixtureEvents[0], fixtureEvents[1]]);
 
     const secondEvents: AppEvent[] = [];
-    api.subscribeEvents((event) => {
+    await api.subscribeEvents((event) => {
       secondEvents.push(event);
     });
     expect(tauri.channels).toHaveLength(2);
@@ -376,10 +376,73 @@ describe("TauriApi", () => {
     ]);
   });
 
-  it("stops forwarding after the active subscription unsubscribes", () => {
+  it("keeps the old channel delivering until the replacement subscription is accepted", async () => {
+    const api = new TauriApi();
+    const firstEvents: AppEvent[] = [];
+    const secondEvents: AppEvent[] = [];
+    await api.subscribeEvents((event) => {
+      firstEvents.push(event);
+    });
+    const firstChannel = tauri.channels[0];
+
+    let resolveSubscribe!: (value: null) => void;
+    tauri.invoke.mockImplementationOnce(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveSubscribe = resolve;
+        }),
+    );
+    const pending = api.subscribeEvents((event) => {
+      secondEvents.push(event);
+    });
+    const secondChannel = tauri.channels[1];
+
+    // During the handshake both channels forward: no event-drop gap.
+    firstChannel.onmessage(fixtureEvents[0]);
+    secondChannel.onmessage(fixtureEvents[0]);
+    expect(firstEvents).toEqual([fixtureEvents[0]]);
+    expect(secondEvents).toEqual([fixtureEvents[0]]);
+
+    resolveSubscribe(null);
+    const stopSecond = await pending;
+
+    firstChannel.onmessage(fixtureEvents[1]);
+    expect(firstEvents).toEqual([fixtureEvents[0]]);
+    secondChannel.onmessage(fixtureEvents[1]);
+    expect(secondEvents).toEqual([fixtureEvents[0], fixtureEvents[1]]);
+
+    stopSecond();
+    secondChannel.onmessage(fixtureEvents[2]);
+    expect(secondEvents).toEqual([fixtureEvents[0], fixtureEvents[1]]);
+  });
+
+  it("surfaces subscribe failures and keeps the previous subscription alive", async () => {
+    const api = new TauriApi();
+    const firstEvents: AppEvent[] = [];
+    const secondEvents: AppEvent[] = [];
+    await api.subscribeEvents((event) => {
+      firstEvents.push(event);
+    });
+    const firstChannel = tauri.channels[0];
+
+    tauri.invoke.mockRejectedValueOnce("Command subscribe_events not found");
+    await expect(
+      api.subscribeEvents((event) => {
+        secondEvents.push(event);
+      }),
+    ).rejects.toBe("Command subscribe_events not found");
+
+    // The failed channel is inert and the original channel still delivers.
+    tauri.channels[1].onmessage(fixtureEvents[0]);
+    expect(secondEvents).toEqual([]);
+    firstChannel.onmessage(fixtureEvents[0]);
+    expect(firstEvents).toEqual([fixtureEvents[0]]);
+  });
+
+  it("stops forwarding after the active subscription unsubscribes", async () => {
     const api = new TauriApi();
     const events: AppEvent[] = [];
-    const stop = api.subscribeEvents((event) => {
+    const stop = await api.subscribeEvents((event) => {
       events.push(event);
     });
     const channel = tauri.channels[0];
@@ -391,7 +454,7 @@ describe("TauriApi", () => {
 
     // stop() twice is harmless and a fresh subscribe still works.
     stop();
-    api.subscribeEvents((event) => {
+    await api.subscribeEvents((event) => {
       events.push(event);
     });
     tauri.channels[1].onmessage(fixtureEvents[2]);
@@ -450,10 +513,10 @@ describe("MockApi", () => {
     });
   });
 
-  it("emits deterministic AppEvent sequences through its subscription", () => {
+  it("emits deterministic AppEvent sequences through its subscription", async () => {
     const api = new MockApi();
     const received: AppEvent[] = [];
-    const unsubscribe = api.subscribeEvents((event) => {
+    const unsubscribe = await api.subscribeEvents((event) => {
       received.push(event);
     });
     api.replayFixtureEvents();
@@ -469,11 +532,35 @@ describe("MockApi", () => {
 
     const other = new MockApi();
     const otherReceived: AppEvent[] = [];
-    other.subscribeEvents((event) => {
+    await other.subscribeEvents((event) => {
       otherReceived.push(event);
     });
     other.emitSequence(fixtureEvents);
     expect(otherReceived).toEqual(received.slice(0, fixtureEvents.length));
+  });
+
+  it("uses first 8 run-id characters in MockApi run directories and enum scopes", async () => {
+    const api = new MockApi();
+    const started = await api.startRun({ site_id: fixtureSiteIds.xss });
+    expect(started.run.output_dir).toMatch(
+      new RegExp(`_${started.run.run_id.slice(0, 8)}$`),
+    );
+    expect(started.run.output_dir).not.toMatch(
+      new RegExp(`_${started.run.run_id.slice(-8)}$`),
+    );
+    const config = await api.getRunConfig(started.run.run_id);
+    expect(config.scope).toBe("registrable_domain");
+
+    const localSite = await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: null,
+      name: "Localhost site",
+      root_url: "http://localhost:8123/",
+    });
+    const localRun = await api.startRun({ site_id: localSite.site_id });
+    expect((await api.getRunConfig(localRun.run.run_id)).scope).toBe(
+      "host_exact",
+    );
   });
 
   it("covers state-changing commands with typed fixture data", async () => {

@@ -284,6 +284,49 @@ describe("event reducer", () => {
     expect(logs.at(-1)?.seq).toBe(1000 + LOG_RING_CAPACITY + 24);
   });
 
+  it("keeps pending_verification when verification_resolved reports failed", () => {
+    const run = makeRun({ state: "awaiting_verification" });
+    let state = makeState(run);
+    state = applyAppEvent(state, {
+      type: "verification_required",
+      run_id: run.run_id,
+      seq: 1,
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 2,
+      reason: "login",
+    });
+    expect(state.runs[0]?.pending_verification).toMatchObject({
+      host: "login.example.test",
+      attempt: 2,
+    });
+
+    state = applyAppEvent(state, {
+      type: "verification_resolved",
+      run_id: run.run_id,
+      seq: 2,
+      host: "login.example.test",
+      outcome: "failed",
+    });
+    expect(state.runSeq[run.run_id]).toBe(2);
+    expect(state.runs[0]?.state).toBe("awaiting_verification");
+    expect(state.runs[0]?.pending_verification).toMatchObject({
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 2,
+      reason: "login",
+    });
+
+    state = applyAppEvent(state, {
+      type: "verification_resolved",
+      run_id: run.run_id,
+      seq: 3,
+      host: "login.example.test",
+      outcome: "skipped",
+    });
+    expect(state.runs[0]?.pending_verification).toBeNull();
+  });
+
   it("keeps batch_progress outside the per-run seq gate", () => {
     const state = makeState();
     const batchEvent = {
