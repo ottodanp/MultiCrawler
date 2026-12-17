@@ -183,6 +183,10 @@ describe("Chart fullscreen and run chooser", () => {
     expect(
       screen.queryByRole("navigation", { name: "Workspace" }),
     ).toBeNull();
+    expect(document.getElementById("mc-chart-fullscreen-header")).toBeTruthy();
+    expect(document.getElementById("mc-chart-fullscreen-exit")).toBeTruthy();
+    expect(document.getElementById("mc-chart-canvas")).toBeTruthy();
+    expect(document.getElementById("chart-run-chooser")).toBeTruthy();
     expect(
       await screen.findByRole("heading", { level: 1, name: "Link chart" }),
     ).toBeTruthy();
@@ -201,11 +205,13 @@ describe("Chart fullscreen and run chooser", () => {
     const pagesTable = await screen.findByRole("table", {
       name: "Chart pages",
     });
+    expect(document.getElementById("mc-chart-pages-table")).toBe(pagesTable);
     await waitFor(() => {
       expect(
         within(pagesTable).getByText("https://docs.example.test/"),
       ).toBeTruthy();
     });
+    expect(document.getElementById("mc-chart-links-table")).toBeTruthy();
     expect(getRunSpy).toHaveBeenCalledWith(fixtureRunIds.completed);
     expect(getConfigSpy).toHaveBeenCalledWith(fixtureRunIds.completed);
     expect(view.container.querySelector(".mc-chart-tab-fullscreen")).toBeTruthy();
@@ -230,6 +236,9 @@ describe("Chart fullscreen and run chooser", () => {
     const api = new MockApi();
     renderAppAt(api, `#/runs/${fixtureRunIds.primary}/chart`);
     await screen.findByRole("table", { name: "Chart pages" });
+    expect(document.getElementById("mc-chart-fullscreen-open")).toBeTruthy();
+    expect(document.getElementById("mc-chart-include-external")).toBeTruthy();
+    expect(document.getElementById("mc-chart-canvas")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     await waitFor(() => {
@@ -270,6 +279,7 @@ describe("Chart fullscreen and run chooser", () => {
     expect(
       screen.getByRole("button", { name: "Retry run" }),
     ).toBeTruthy();
+    expect(document.getElementById("mc-chart-fullscreen-retry")).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Exit full screen" }),
     ).toBeTruthy();

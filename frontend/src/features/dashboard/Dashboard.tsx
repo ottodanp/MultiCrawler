@@ -21,10 +21,12 @@ function SummaryTile({
   label,
   value,
   title,
+  valueId,
 }: {
   label: string;
   value: string | number;
   title?: string;
+  valueId?: string;
 }) {
   return (
     <Column
@@ -40,7 +42,9 @@ function SummaryTile({
       <Text textVariant="label-default-s" onBackground="neutral-weak">
         {label}
       </Text>
-      <Text textVariant="display-strong-xs">{value}</Text>
+      <Text textVariant="display-strong-xs">
+        {valueId ? <span id={valueId}>{value}</span> : value}
+      </Text>
     </Column>
   );
 }
@@ -89,6 +93,7 @@ export function Dashboard({ navigate }: DashboardProps) {
           label="Downloaded this session"
           value={formatBytes(sessionDownloadedTotal)}
           title={downloadedTitle}
+          valueId="mc-dashboard-downloaded-value"
         />
         <SummaryTile
           label="Contract"

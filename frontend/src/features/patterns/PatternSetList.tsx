@@ -225,6 +225,7 @@ export function PatternSetList() {
               {state.patternSets.length === 1 ? "set" : "sets"}
             </Text>
             <Button
+              id="mc-pattern-new"
               variant="primary"
               prefixIcon="plus"
               label="New pattern set"

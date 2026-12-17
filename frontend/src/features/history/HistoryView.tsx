@@ -418,6 +418,7 @@ export function HistoryView({ navigate }: HistoryViewProps = {}) {
                           }}
                         />
                         <Button
+                          id={`mc-history-chart-${run.run_id}`}
                           type="button"
                           variant="secondary"
                           size="s"

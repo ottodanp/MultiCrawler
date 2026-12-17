@@ -11,7 +11,7 @@ export function RunTabs() {
   return (
     <TabList aria-label="Run sections">
       {RUN_TABS.map((tab) => (
-        <Tab key={tab} value={tab}>
+        <Tab key={tab} id={`mc-run-tab-${tab}`} value={tab}>
           {TAB_LABELS[tab] ?? tab}
         </Tab>
       ))}

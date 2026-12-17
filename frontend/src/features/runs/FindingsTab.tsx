@@ -308,7 +308,11 @@ export function FindingsTab({ runId }: FindingsTabProps) {
       {rows.length > 0 ? (
         <Column fillWidth gap="12">
           <div className="mc-table-scroll" style={tableWrapperStyle}>
-            <table aria-label="Findings" style={tableStyle}>
+            <table
+              id="mc-findings-table"
+              aria-label="Findings"
+              style={tableStyle}
+            >
               <thead>
                 <tr>
                   <th scope="col" style={thStyle}>Pattern set</th>

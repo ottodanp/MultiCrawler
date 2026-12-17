@@ -76,14 +76,21 @@ export function PatternRow({
       >
         <Text textVariant="label-strong-s">{groupLabel}</Text>
         <Row gap="8" vertical="center" wrap>
-          <Row gap="4" role="group" aria-label={`${groupLabel} kind`}>
+          <Row
+            id={`mc-pattern-kind-${index}`}
+            gap="4"
+            role="group"
+            aria-label={`${groupLabel} kind`}
+          >
             <ToggleButton
+              id={`mc-pattern-kind-${index}-literal`}
               label="Literal"
               selected={row.kind === "literal"}
               disabled={disabled}
               onClick={() => changeKind("literal")}
             />
             <ToggleButton
+              id={`mc-pattern-kind-${index}-regex`}
               label="Regex"
               selected={row.kind === "regex"}
               disabled={disabled}
@@ -91,6 +98,7 @@ export function PatternRow({
             />
           </Row>
           <Button
+            id={`mc-pattern-remove-${index}`}
             type="button"
             variant="secondary"
             tone="danger"
@@ -103,32 +111,36 @@ export function PatternRow({
         </Row>
       </Row>
 
-      <Input
-        id={textId}
-        label="Pattern text"
-        value={row.pattern}
-        disabled={disabled}
-        onChange={(event) => onChange({ pattern: event.target.value })}
-        error={Boolean(error)}
-        errorMessage={error ?? undefined}
-        description={
-          row.kind === "regex"
-            ? "Rust regex syntax; linear-time, no look-around or backreferences."
-            : "Exact literal text to find in scanned pages."
-        }
-        spellCheck={false}
-        autoComplete="off"
-      />
+      <div id={textId}>
+        <Input
+          id={`mc-pattern-text-${index}`}
+          label="Pattern text"
+          value={row.pattern}
+          disabled={disabled}
+          onChange={(event) => onChange({ pattern: event.target.value })}
+          error={Boolean(error)}
+          errorMessage={error ?? undefined}
+          description={
+            row.kind === "regex"
+              ? "Rust regex syntax; linear-time, no look-around or backreferences."
+              : "Exact literal text to find in scanned pages."
+          }
+          spellCheck={false}
+          autoComplete="off"
+        />
+      </div>
 
       {row.kind === "literal" ? (
-        <Switch
-          id={caseId}
-          checked={row.case_sensitive}
-          disabled={disabled}
-          onCheckedChange={(checked) => onChange({ case_sensitive: checked })}
-          label="Case sensitive"
-          description="Off by default: literal patterns match case-insensitively."
-        />
+        <div id={`mc-pattern-case-${index}`}>
+          <Switch
+            id={caseId}
+            checked={row.case_sensitive}
+            disabled={disabled}
+            onCheckedChange={(checked) => onChange({ case_sensitive: checked })}
+            label="Case sensitive"
+            description="Off by default: literal patterns match case-insensitively."
+          />
+        </div>
       ) : (
         <Text textVariant="body-default-xs" onBackground="neutral-weak">
           {REGEX_INLINE_CASE_HELP}

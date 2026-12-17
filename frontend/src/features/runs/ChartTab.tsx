@@ -477,12 +477,14 @@ export function ChartTab({
             />
           ) : null}
           <ToggleButton
+            id="mc-chart-include-external"
             label="Include external links"
             selected={includeExternal}
             onClick={() => setIncludeExternal((current) => !current)}
           />
           {!fullscreen ? (
             <Button
+              id="mc-chart-fullscreen-open"
               type="button"
               variant="secondary"
               size="s"
@@ -925,7 +927,11 @@ export function ChartTab({
             ) : (
               <Column fillWidth gap="16">
                 <div className="mc-table-scroll mc-chart-table-scroll">
-                  <table aria-label="Chart pages" style={tableStyle}>
+                  <table
+                    id="mc-chart-pages-table"
+                    aria-label="Chart pages"
+                    style={tableStyle}
+                  >
                     <thead>
                       <tr>
                         <th scope="col" style={thStyle}>Page URL</th>
@@ -979,7 +985,11 @@ export function ChartTab({
                 </div>
 
                 <div className="mc-table-scroll mc-chart-table-scroll">
-                  <table aria-label="Chart links" style={tableStyle}>
+                  <table
+                    id="mc-chart-links-table"
+                    aria-label="Chart links"
+                    style={tableStyle}
+                  >
                     <thead>
                       <tr>
                         <th scope="col" style={thStyle}>Source URL</th>

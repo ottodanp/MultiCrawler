@@ -325,6 +325,7 @@ export function SettingsView() {
 
           <Row gap="8" wrap vertical="center">
             <Button
+              id="mc-settings-save"
               type="button"
               variant="primary"
               label="Save"

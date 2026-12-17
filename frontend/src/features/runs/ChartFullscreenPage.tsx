@@ -120,7 +120,10 @@ export function ChartFullscreenPage({
 
   return (
     <main className="mc-chart-fullscreen" aria-label="Full screen chart">
-      <header className="mc-chart-fullscreen-header">
+      <header
+        id="mc-chart-fullscreen-header"
+        className="mc-chart-fullscreen-header"
+      >
         <Row
           fillWidth
           gap="12"
@@ -171,6 +174,7 @@ export function ChartFullscreenPage({
           <Row gap="8" vertical="end" wrap>
             <ChartRunChooser runId={runId} fullscreen navigate={go} />
             <Button
+              id="mc-chart-fullscreen-exit"
               type="button"
               variant="secondary"
               size="s"
@@ -191,6 +195,7 @@ export function ChartFullscreenPage({
             />
             <Row>
               <Button
+                id="mc-chart-fullscreen-retry"
                 type="button"
                 variant="secondary"
                 size="s"

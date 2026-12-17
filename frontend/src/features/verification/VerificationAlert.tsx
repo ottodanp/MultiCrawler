@@ -23,6 +23,7 @@ export function VerificationAlert({
   return (
     <Button
       ref={buttonRef}
+      id="mc-verification-alert"
       type="button"
       variant="secondary"
       size="s"

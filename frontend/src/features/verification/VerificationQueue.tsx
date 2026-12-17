@@ -74,6 +74,11 @@ export function pendingVerificationSummary(pending: PendingVerification): string
 
 type BusyAction = "begin" | "complete" | "skip" | "pause" | null;
 
+/** Deterministic UIA-friendly id segment for a pending host. */
+export function verificationHostHandle(host: string): string {
+  return host.replace(/[^a-zA-Z0-9_-]/g, "-");
+}
+
 function VerificationRow({
   run,
   pending,
@@ -95,6 +100,7 @@ function VerificationRow({
     };
   }, []);
 
+  const hostHandle = verificationHostHandle(pending.host);
   const waiting = state.verificationWaiting[run.run_id] === pending.host;
   const outcomeRecord = state.verificationOutcomes[run.run_id]?.[pending.host];
   const failedOutcome = outcomeRecord?.outcome === "failed";
@@ -284,6 +290,7 @@ function VerificationRow({
 
       <Row gap="8" wrap>
         <Button
+          id={`mc-verification-open-${hostHandle}`}
           type="button"
           variant="primary"
           size="s"
@@ -294,6 +301,7 @@ function VerificationRow({
           onClick={handleOpenBrowser}
         />
         <Button
+          id={`mc-verification-finished-${hostHandle}`}
           type="button"
           variant="secondary"
           size="s"
@@ -304,6 +312,7 @@ function VerificationRow({
           onClick={handleFinished}
         />
         <Button
+          id={`mc-verification-skip-${hostHandle}`}
           type="button"
           variant="secondary"
           size="s"
@@ -314,6 +323,7 @@ function VerificationRow({
           onClick={handleSkip}
         />
         <Button
+          id={`mc-verification-pause-${hostHandle}`}
           type="button"
           variant="secondary"
           size="s"
@@ -324,6 +334,7 @@ function VerificationRow({
           onClick={handlePause}
         />
         <Button
+          id={`mc-verification-cancel-${hostHandle}`}
           type="button"
           variant="tertiary"
           tone="danger"

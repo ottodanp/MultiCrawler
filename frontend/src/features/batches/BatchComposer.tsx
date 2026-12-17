@@ -258,6 +258,7 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
                   }}
                 >
                   <input
+                    id={`mc-batch-site-${site.site_id}`}
                     type="checkbox"
                     aria-label={site.name}
                     checked={selectedIds.includes(site.site_id)}
@@ -349,6 +350,7 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
 
       <Row gap="8" wrap vertical="center">
         <Button
+          id="mc-batch-start"
           type="button"
           variant="primary"
           prefixIcon="play"

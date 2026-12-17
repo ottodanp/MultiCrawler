@@ -1305,6 +1305,7 @@ export function GraphCanvas({
     <div ref={wrapperRef} className="mc-chart-canvas-wrap">
       <canvas
         ref={canvasRef}
+        id="mc-chart-canvas"
         className="mc-chart-canvas"
         role="img"
         tabIndex={0}

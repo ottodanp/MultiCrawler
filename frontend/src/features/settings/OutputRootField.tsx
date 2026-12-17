@@ -35,16 +35,18 @@ export function OutputRootField({
 
   return (
     <Column fillWidth gap="8">
-      <Input
-        id="settings-output-root"
-        label="Output root"
-        value={value}
-        readOnly
-        disabled={disabled}
-        error={Boolean(error)}
-        errorMessage={error ?? undefined}
-        description={OUTPUT_ROOT_COPY}
-      />
+      <div id="settings-output-root">
+        <Input
+          id="mc-settings-output-root"
+          label="Output root"
+          value={value}
+          readOnly
+          disabled={disabled}
+          error={Boolean(error)}
+          errorMessage={error ?? undefined}
+          description={OUTPUT_ROOT_COPY}
+        />
+      </div>
       <Row gap="8" wrap vertical="center">
         <Button
           type="button"

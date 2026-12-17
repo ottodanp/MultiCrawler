@@ -319,6 +319,7 @@ export function LinksTab({ runId }: LinksTabProps) {
         <Column fillWidth gap="12">
           <div className="mc-table-scroll" style={tableWrapperStyle}>
             <table
+              id="mc-links-table"
               aria-label={`${capitalize(classification)} links`}
               style={tableStyle}
             >
@@ -389,6 +390,7 @@ export function LinksTab({ runId }: LinksTabProps) {
             </Text>
             {nextCursor ? (
               <Button
+                id="mc-links-load-more"
                 variant="secondary"
                 label="Load more"
                 aria-label="Load more"

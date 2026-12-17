@@ -397,6 +397,7 @@ export function FilesTab({ runId }: FilesTabProps) {
           ) : (
             <div className="mc-table-scroll" style={tableWrapperStyle}>
               <table
+                id="mc-files-table"
                 aria-label={`Files in ${locationLabel}`}
                 style={tableStyle}
               >

@@ -33,6 +33,7 @@ export function SiteList({ navigate }: { navigate?: (route: Route) => void }) {
           {state.sites.length} saved {state.sites.length === 1 ? "site" : "sites"}
         </Text>
         <Button
+          id="mc-site-new"
           variant="primary"
           prefixIcon="plus"
           label="New site"
@@ -81,12 +82,14 @@ export function SiteList({ navigate }: { navigate?: (route: Route) => void }) {
                 </Column>
                 <Row gap="8" vertical="center">
                   <Button
+                    id={`mc-site-edit-${site.site_id}`}
                     variant="secondary"
                     size="s"
                     label="Edit"
                     onClick={() => go({ view: "site", siteId: site.site_id })}
                   />
                   <Button
+                    id={`mc-site-delete-${site.site_id}`}
                     variant="secondary"
                     tone="danger"
                     size="s"

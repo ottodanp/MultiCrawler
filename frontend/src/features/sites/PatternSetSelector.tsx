@@ -159,6 +159,7 @@ export function PatternSetSelector({
             return (
               <ToggleButton
                 key={set.pattern_set_id}
+                id={`mc-pattern-select-${set.pattern_set_id}`}
                 label={set.name}
                 selected={selected}
                 disabled={disabled}

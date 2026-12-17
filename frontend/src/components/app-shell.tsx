@@ -231,6 +231,7 @@ export function AppShell() {
                   return (
                     <NavItem
                       key={item.key}
+                      id={`mc-nav-${item.key}`}
                       icon={item.icon}
                       label={item.label}
                       selected={selected}
@@ -306,6 +307,7 @@ export function AppShell() {
                 onOpen={() => setVerificationOpen(true)}
               />
               <Button
+                id="mc-active-runs-status"
                 type="button"
                 variant="secondary"
                 size="s"
