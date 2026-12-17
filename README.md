@@ -2,20 +2,20 @@
 
 MultiCrawler is a local Windows desktop web crawler. It lets you queue several sites at once, crawl every hostname under each site's registrable domain, collect internal and external links, search pages for literal and regex "flags", save raw pages or mirror site structure, and keep every run in its own output directory.
 
-Planned stack: **Rust** crawl engine, **Tauri 2** desktop shell and orchestration, **Next.js + Once UI** frontend, and **SQLite**-backed resumable run state.
+Stack: **Rust** crawl engine (`reqwest`, `chromiumoxide`, `rusqlite`), **Tauri 2** desktop shell and orchestration, **Next.js 16 + Once UI 3** static frontend, and per-run **SQLite** state.
 
 ## Status
 
-Planning stage. Implementation plans live in `docs/plans/` on each working branch; there is no application code on `main` yet.
+Stages 0 and 1 are implemented on `main`: the Tauri desktop shell launches, sites can be saved and validated, and a single-page HTTP run completes through the crawler, client, and UI layers with live events, logs, and output files. Stage 2 (recursive crawl, links, robots, subdomains, exclusion) and later stages are in progress according to the plans in `docs/plans/`.
 
 ## Branches
 
 | Branch | Owns | Plan |
 |---|---|---|
 | `main` | Integration, shared contracts, README, license | [Stage contracts](docs/architecture/stage-contracts.md) |
-| `crawler` | `crawler/` Rust crate: crawl engine, store, fetchers, extractors, output writers | `docs/plans/` on `crawler` |
-| `client` | `client/` Tauri app: site persistence, secrets, run orchestration, commands, packaging | `docs/plans/` on `client` |
-| `frontend` | `frontend/` Next.js + Once UI app: configuration, live runs, results viewers | `docs/plans/` on `frontend` |
+| `crawler` | `crawler/` Rust crate: crawl engine, store, fetchers, extractors, output writers | [crawler engine plan](docs/plans/2026-12-16-2221-feat-crawler-engine-plan.md) |
+| `client` | `client/` Tauri app: site persistence, secrets, run orchestration, commands, packaging | [client orchestration plan](docs/plans/2026-12-16-2221-feat-client-orchestration-plan.md) |
+| `frontend` | `frontend/` Next.js + Once UI app: configuration, live runs, results viewers | [frontend desktop UI plan](docs/plans/2026-12-16-2221-feat-frontend-desktop-ui-plan.md) |
 
 ## Stage Model
 
@@ -29,6 +29,23 @@ Each branch ships one PR per stage to `main`. A stage is done when all three bra
 | 3 | Flag search, raw saving, site mirroring, auto browser rendering |
 | 4 | Browser-assisted sessions, per-site and global concurrency, batches, pause/resume |
 | 5 | Hardening, security, Windows installer |
+
+## Development Checks
+
+Run from the repository root on Windows (use `npm.cmd` if PowerShell blocks `npm.ps1`):
+
+```powershell
+cargo test --manifest-path crawler/Cargo.toml
+cargo test --manifest-path client/src-tauri/Cargo.toml
+npm.cmd --prefix frontend run typecheck
+npm.cmd --prefix frontend run lint
+npm.cmd --prefix frontend run test
+npm.cmd --prefix frontend run build
+npm.cmd --prefix frontend run check:export
+npm.cmd --prefix client run tauri -- build --debug --no-bundle
+```
+
+The client build runs the frontend build first and embeds `frontend/out`; the debug binary is written to `client/src-tauri/target/debug/multicrawler-client.exe`. Rust fmt and clippy are part of the branch plans' verification contracts.
 
 ## Core Behavior
 
