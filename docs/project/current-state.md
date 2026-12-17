@@ -4,9 +4,15 @@
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
 **Fresh manager:** read [handover-for-new-manager.md](handover-for-new-manager.md), [orchestration-handbook.md](orchestration-handbook.md), and the [constitution](ai-software-development-constitution.md), then verify live state with the commands at the bottom.
 
-## Right Now — No Active Subagents
+## Right Now — Stage 3 Agents Running
 
-All Stage 2 recovery work is complete and reviewed. No subagents are running. The previous quota exhaustion (Go 5-hour limit) is resolved for the orchestrator and DeepSeek-reviewer subagents; do not spawn expensive models (the old Gemini reviewer cost $2.24 and did not finish—never rerun it).
+Stage 2 is complete and merged. Stage 3 implementation is running in isolated worktrees (all using DeepSeek V4.1 Flash, same model as the orchestrator):
+- **crawler Stage 3 agent** on `...\mc-worktrees\crawler` (branch `crawler`): U7 flags/matches/coverage, U8 raw save + URL-path mirror + files queries + pending artifacts, U9 JS shell detection + Chromium rendering/request interception/opt-in real-browser tests. Commits/pushes to `origin crawler`; read-only review required before merge.
+- **frontend Stage 3 agent** on `...\mc-worktrees\frontend` (branch `frontend`): U5 Pattern Sets library/editor/delete/validation/site selector, U6 Findings + coverage, output toggles/JS mode, Files tab. Commits/pushes to `origin frontend`; read-only review required before merge.
+- **client Stage 3 (U5)** is queued until crawler matches/files APIs are merged to `main`; sync `...\mc-worktrees\client` with main first, then implement pattern-set persistence/validation, matches/files commands, resolved pattern-set snapshots (removing the KI-10 placeholder), registrations/permissions, tests; review/merge.
+- **Stage 3 gate** after all three merge: full suites on `main`, opt-in real Chrome/Edge render test, Tauri debug build/launch, bounded GeeksforGeeks smoke per Handbook §8, docs updates.
+
+Earlier Stage 2 recovery note (historical): the quota exhausted earlier agents; work was recovered, reviewed, merged, and the Stage 2 gate passed (see below). Do not rerun the expensive Gemini reviewer ($2.24, incomplete).
 
 **Main code state:** Stage 0, Stage 1, and Stage 2 are merged on `main`:
 - Crawler Stage 2: `f52d8c6` + review fixes `5c1866b` + `c043195` (branch `crawler`), merged at `4193593`.

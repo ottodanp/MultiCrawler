@@ -40,7 +40,7 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-**No active subagents.**
+**Stage 3 implementation in progress (DeepSeek V4.1 Flash agents):** crawler U7–U9 in `...\mc-worktrees\crawler` (branch `crawler`), frontend U5–U6 in `...\mc-worktrees\frontend` (branch `frontend`), both pushed to origin branches pending review/merge; client U5 queued until crawler Stage 3 merges (then sync client worktree, implement, review, merge). See `current-state.md` for live state.
 
 ## Blocked Work
 
