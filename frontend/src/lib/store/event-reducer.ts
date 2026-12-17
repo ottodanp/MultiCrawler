@@ -19,6 +19,8 @@ export interface EventReducerState {
   runSeq: Record<string, number>;
   runLogs: Record<string, LogEntry[]>;
   lastEvent: AppEvent | null;
+  /** Session-cumulative maximum decoded download bytes per run_id. */
+  sessionDownloadedBytes?: Record<string, number>;
   /** Latest verification outcome per run and host, ordered by event seq. */
   verificationOutcomes?: Record<
     string,
@@ -87,6 +89,44 @@ export function combineLogEntries(
     }
   }
   return [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+}
+
+export function recordSessionDownloadedBytes(
+  current: Record<string, number> | undefined,
+  runId: string,
+  reported: number | null | undefined,
+): Record<string, number> | undefined {
+  if (
+    typeof reported !== "number" ||
+    !Number.isFinite(reported) ||
+    reported < 0
+  ) {
+    return current;
+  }
+  const base = current ?? {};
+  const existing = base[runId] ?? 0;
+  if (reported <= existing) {
+    return current;
+  }
+  return { ...base, [runId]: reported };
+}
+
+export function mergeSessionDownloadedBytesForRuns(
+  current: Record<string, number>,
+  runs: readonly RunSummary[],
+): Record<string, number> {
+  let next = current;
+  for (const run of runs) {
+    const candidate = recordSessionDownloadedBytes(
+      next,
+      run.run_id,
+      run.progress?.downloaded_bytes,
+    );
+    if (candidate !== undefined) {
+      next = candidate;
+    }
+  }
+  return next;
 }
 
 export function isTerminalRunState(state: RunSummary["state"]): boolean {
@@ -244,7 +284,23 @@ export function applyAppEvent<S extends EventReducerState>(
               : (run.progress.uploaded_bytes ?? 0),
         },
       }));
-      return { ...nextBase, runs };
+      const updatedRun = runs.find((run) => run.run_id === runId);
+      const reportedBytes =
+        event.downloaded_bytes !== undefined
+          ? event.downloaded_bytes
+          : updatedRun?.progress.downloaded_bytes;
+      const sessionDownloadedBytes = recordSessionDownloadedBytes(
+        state.sessionDownloadedBytes,
+        runId,
+        reportedBytes,
+      );
+      return {
+        ...nextBase,
+        runs,
+        ...(sessionDownloadedBytes !== undefined
+          ? { sessionDownloadedBytes }
+          : {}),
+      };
     }
     case "run_log": {
       const existing = state.runLogs[runId] ?? [];
@@ -266,7 +322,18 @@ export function applyAppEvent<S extends EventReducerState>(
         pause_reason: null,
         pending_verification: null,
       }));
-      return { ...nextBase, runs };
+      const sessionDownloadedBytes = recordSessionDownloadedBytes(
+        state.sessionDownloadedBytes,
+        runId,
+        event.progress.downloaded_bytes,
+      );
+      return {
+        ...nextBase,
+        runs,
+        ...(sessionDownloadedBytes !== undefined
+          ? { sessionDownloadedBytes }
+          : {}),
+      };
     }
     case "run_data_changed":
       return nextBase;

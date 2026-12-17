@@ -35,6 +35,8 @@ import {
   combineLogEntries,
   isTerminalRunState,
   mergeRetainedLogEntries,
+  mergeSessionDownloadedBytesForRuns,
+  recordSessionDownloadedBytes,
   type EventReducerState,
   type VerificationOutcomeRecord,
 } from "./event-reducer";
@@ -115,6 +117,8 @@ export interface AppStoreState extends EventReducerState {
   runLogsLoaded: Record<string, boolean>;
   runConfigs: Record<string, RunConfigSnapshot>;
   runDataSeq: Record<string, Partial<Record<DataKind, number>>>;
+  /** Session-cumulative maximum decoded download bytes per run_id. */
+  sessionDownloadedBytes: Record<string, number>;
 }
 
 let runSnapshotRequestSequence = 0;
@@ -183,6 +187,7 @@ export const initialAppStoreState: AppStoreState = {
   runLogsLoaded: {},
   runConfigs: {},
   runDataSeq: {},
+  sessionDownloadedBytes: {},
 };
 
 export type AppStoreAction =
@@ -687,6 +692,10 @@ export function appStoreReducer(
           : state.patternSetsError,
         runs: mergedRuns,
         runEpochs,
+        sessionDownloadedBytes: mergeSessionDownloadedBytesForRuns(
+          state.sessionDownloadedBytes,
+          mergedRuns,
+        ),
         activeBatchId: deriveActiveBatchId(
           state.batches,
           mergedRuns,
@@ -909,12 +918,22 @@ export function appStoreReducer(
         action.baseEpoch ??
         (queryBase && queryBase.runId === runId ? queryBase.epoch : undefined);
       const currentEpoch = state.runEpochs[runId] ?? 0;
+      const reportedSessionBytes =
+        recordSessionDownloadedBytes(
+          state.sessionDownloadedBytes,
+          runId,
+          action.run.progress.downloaded_bytes,
+        ) ?? state.sessionDownloadedBytes;
       if (expectedEpoch !== undefined && currentEpoch > expectedEpoch) {
         // A newer event or command state arrived after this get_run query
         // started; ignore the stale snapshot instead of overwriting it.
         return nextQueryBases === state.runSnapshotQueryBases
           ? state
-          : { ...state, runSnapshotQueryBases: nextQueryBases };
+          : {
+              ...state,
+              sessionDownloadedBytes: reportedSessionBytes,
+              runSnapshotQueryBases: nextQueryBases,
+            };
       }
       const existingRun = state.runs.find(
         (candidate) => candidate.run_id === runId,
@@ -971,6 +990,7 @@ export function appStoreReducer(
           ? withoutWaiting(state.verificationWaiting, runId)
           : state.verificationWaiting,
         runEpochs: bumpRunEpoch(state.runEpochs, runId),
+        sessionDownloadedBytes: reportedSessionBytes,
         runSnapshotQueryBases: nextQueryBases,
         batches,
         activeBatchId,
@@ -1110,6 +1130,10 @@ export function appStoreReducer(
         ...state,
         runs,
         runEpochs,
+        sessionDownloadedBytes: mergeSessionDownloadedBytesForRuns(
+          state.sessionDownloadedBytes,
+          [...memberRuns, ...action.batch.runs],
+        ),
         batches,
         activeBatchId,
         batchProgress: withoutBatchProgress(state.batchProgress, batchId),
@@ -1157,6 +1181,10 @@ export function appStoreReducer(
         ...state,
         runs,
         runEpochs,
+        sessionDownloadedBytes: mergeSessionDownloadedBytesForRuns(
+          state.sessionDownloadedBytes,
+          persistedRuns,
+        ),
         batches,
         activeBatchId: action.batchId,
         batchProgress: withoutBatchProgress(
@@ -1237,6 +1265,10 @@ export function appStoreReducer(
         runs,
         runEpochs: merged.runEpochs,
         runRefreshEpochs: merged.runRefreshEpochs,
+        sessionDownloadedBytes: mergeSessionDownloadedBytesForRuns(
+          state.sessionDownloadedBytes,
+          [...runs, ...action.runs],
+        ),
         runsRefreshApplied: nextApplied,
         runsRefreshBaseEpochs: nextBaseEpochs,
         batches,
@@ -1393,6 +1425,10 @@ export function appStoreReducer(
         ...state,
         runs,
         runEpochs,
+        sessionDownloadedBytes: mergeSessionDownloadedBytesForRuns(
+          state.sessionDownloadedBytes,
+          [...runs, ...action.runs],
+        ),
         batches,
         activeBatchId,
         activeRunsRefreshApplied: requestId,
