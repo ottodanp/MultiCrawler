@@ -179,6 +179,7 @@ impl Store {
                 }
             })
             .collect();
+        crate::test_hooks::point("export_before_manifest", &hook_context)?;
         let manifest = RunManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             run_id: export_data.run.run_id,

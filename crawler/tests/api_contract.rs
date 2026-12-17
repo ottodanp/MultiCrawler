@@ -151,6 +151,9 @@ async fn frozen_api_signature_check(
     let handle: CrawlHandle = CrawlRun::resume(run_dir, spec, secrets, gate, events).await?;
 
     let _: RunSnapshot = handle.pause().await?;
+    let _: RunSnapshot = handle
+        .pause_with_reason(multicrawler_crawler::PauseReason::AppClose)
+        .await?;
     let _: RunSnapshot = handle.cancel().await?;
     let _: SubdomainRecord = handle.exclude_subdomain("blog.example.com").await?;
     let _: () = handle.begin_verification().await?;

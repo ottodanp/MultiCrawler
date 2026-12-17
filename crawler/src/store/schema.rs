@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use crate::error::CrawlError;
 
 /// Current schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE run (
@@ -288,6 +288,24 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Crawl
             .execute_batch(SCHEMA_V5)
             .map_err(|error| storage_error(db_path, error))?;
     }
+    if version < 6 {
+        // Migration is idempotent for databases whose user_version was
+        // downgraded after the columns were already present.
+        if !column_exists(&transaction, "run", "pending_trigger_url_key")
+            .map_err(|error| storage_error(db_path, error))?
+        {
+            transaction
+                .execute_batch("ALTER TABLE run ADD COLUMN pending_trigger_url_key TEXT;")
+                .map_err(|error| storage_error(db_path, error))?;
+        }
+        if !column_exists(&transaction, "run", "pending_trigger_url")
+            .map_err(|error| storage_error(db_path, error))?
+        {
+            transaction
+                .execute_batch("ALTER TABLE run ADD COLUMN pending_trigger_url TEXT;")
+                .map_err(|error| storage_error(db_path, error))?;
+        }
+    }
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|error| storage_error(db_path, error))?;
@@ -295,6 +313,17 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Crawl
         .commit()
         .map_err(|error| storage_error(db_path, error))?;
     Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn storage_error(db_path: &Path, error: impl std::fmt::Display) -> CrawlError {

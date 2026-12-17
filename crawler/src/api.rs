@@ -313,6 +313,12 @@ impl CrawlRun {
     }
 
     /// Resume a paused or interrupted run from durable state.
+    ///
+    /// Terminal runs (`cancelled`, `completed`, `completed_with_errors`,
+    /// `failed`) are rejected with `InvalidStateTransition`. As an intentional
+    /// KI-15 recovery side effect, if a terminal run's manifest/outputs are
+    /// stale or missing, `resume` repairs them under the ownership lock before
+    /// returning that rejection; `RunReader` itself never writes.
     pub async fn resume(
         run_dir: &Path,
         spec: CrawlRunSpec,
@@ -349,27 +355,59 @@ impl fmt::Debug for CrawlHandle {
 }
 
 impl CrawlHandle {
-    /// Pause the run and return its updated snapshot.
+    /// Pause the run by user request and return its updated snapshot.
+    ///
+    /// Equivalent to `pause_with_reason(PauseReason::User)`. A paused or
+    /// interrupted run rejects this command because no active supervisor is
+    /// running; `wait()` on a paused handle still resolves with its paused
+    /// snapshot for compatibility with run monitors.
     pub async fn pause(&self) -> Result<RunSnapshot, CrawlError> {
+        self.pause_with_reason(crate::events::PauseReason::User)
+            .await
+    }
+
+    /// Pause an active run with an explicit pause reason and return its
+    /// updated snapshot.
+    ///
+    /// Active queued/running/awaiting-verification runs are accepted; paused,
+    /// interrupted, and terminal runs return `InvalidStateTransition`.
+    pub async fn pause_with_reason(
+        &self,
+        reason: crate::events::PauseReason,
+    ) -> Result<RunSnapshot, CrawlError> {
         let snapshot = self.inner.store.snapshot()?;
-        if snapshot.state.is_terminal() {
-            return Err(CrawlError::InvalidStateTransition {
-                state: snapshot.state,
-                action: "pause a terminal run".to_owned(),
-            });
+        match snapshot.state {
+            crate::RunState::Queued | crate::RunState::Running => {}
+            crate::RunState::AwaitingVerification => {}
+            crate::RunState::Paused => {
+                return Err(CrawlError::InvalidStateTransition {
+                    state: snapshot.state,
+                    action: "pause an already paused run".to_owned(),
+                });
+            }
+            crate::RunState::Interrupted => {
+                return Err(CrawlError::InvalidStateTransition {
+                    state: snapshot.state,
+                    action: "pause an interrupted run while no supervisor is active".to_owned(),
+                });
+            }
+            _ => {
+                return Err(CrawlError::InvalidStateTransition {
+                    state: snapshot.state,
+                    action: "pause a terminal run".to_owned(),
+                });
+            }
         }
-        if matches!(
-            snapshot.state,
-            crate::RunState::Paused | crate::RunState::Interrupted
-        ) {
-            return Ok(snapshot);
-        }
-        self.inner.control.request_pause();
+        self.inner.control.request_pause(reason);
         self.await_completion().await?;
         self.inner.store.snapshot()
     }
 
     /// Cancel the run, finalize partial outputs as cancelled, and return the snapshot.
+    ///
+    /// A handle whose supervisor already exited (paused/interrupted) performs
+    /// an inactive cancellation under the run ownership lock. If a paused run
+    /// was resumed through a new handle, use the new handle for controls.
     pub async fn cancel(&self) -> Result<RunSnapshot, CrawlError> {
         let snapshot = self.inner.store.snapshot()?;
         if snapshot.state.is_terminal() {
@@ -431,6 +469,12 @@ impl CrawlHandle {
             .pending_verification
             .as_ref()
             .is_some_and(|pending| scope_host_key(&pending.host) == normalized);
+        let active_supervisor = matches!(
+            run.state,
+            crate::RunState::Queued
+                | crate::RunState::Running
+                | crate::RunState::AwaitingVerification
+        );
         let now = now_timestamp();
         let mut handled_rx = self.inner.control.subscribe();
         let outcome = self
@@ -439,7 +483,10 @@ impl CrawlHandle {
             .exclude_host(&normalized, &root_host, &now)
             .await?;
         self.inner.control.mark_host_excluded(&normalized);
-        if pending_was_this_host {
+        if pending_was_this_host && !active_supervisor {
+            self.inner.control.mark_host_exclusion_handled(&normalized);
+        }
+        if pending_was_this_host && active_supervisor {
             // Wait for the supervisor acknowledgement after it closed any
             // visible verification browser and left awaiting_verification.
             let wait = async {
@@ -517,6 +564,7 @@ impl CrawlHandle {
             ],
         )
         .await?;
+        self.inner.emitter.flush_pending(&self.inner.store).await?;
         Ok(outcome.record)
     }
 
@@ -571,7 +619,12 @@ impl CrawlHandle {
         self.inner.store.snapshot()
     }
 
-    /// Wait for the run to reach a terminal state and return its snapshot.
+    /// Wait for the run supervisor to end and return the persisted snapshot.
+    ///
+    /// The supervisor ends for terminal runs and for paused runs; a paused
+    /// run's `wait()` returns its `paused` snapshot rather than blocking until
+    /// a resume creates a new handle. Old handles after resume do not control
+    /// the new supervisor.
     pub async fn wait(&self) -> Result<RunSnapshot, CrawlError> {
         self.await_completion().await?;
         self.inner.store.snapshot()

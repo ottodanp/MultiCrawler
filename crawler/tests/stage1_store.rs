@@ -173,7 +173,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 user_version,
                 multicrawler_crawler::store::schema::SCHEMA_VERSION
             );
-            assert_eq!(user_version, 5);
+            assert_eq!(user_version, 6);
 
             let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
             let tables = statement
@@ -241,7 +241,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(user_version, 5);
+    assert_eq!(user_version, 6);
     let logs = reopened.list_logs(None, 10).expect("logs");
     assert_eq!(logs.items.len(), 1);
     assert_eq!(logs.items[0].message, "persisted marker");
@@ -311,7 +311,7 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let run = upgraded.load_run().expect("run preserved");
     assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
     let logs = upgraded.list_logs(None, 10).expect("logs preserved");
@@ -421,7 +421,7 @@ async fn upgrading_v2_and_v3_databases_applies_v4_migration_preserving_rows_and_
                     .map_err(db_err)
             })
             .expect("user_version");
-        assert_eq!(version, 5, "target version {target_version}");
+        assert_eq!(version, 6, "target version {target_version}");
         let run = upgraded.load_run().expect("run preserved");
         assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
         let logs = upgraded.list_logs(None, 10).expect("logs preserved");

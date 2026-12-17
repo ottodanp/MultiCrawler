@@ -617,12 +617,67 @@ async fn service_unavailable_retries_are_parked_with_backoff_and_attempt_limit()
 }
 
 #[tokio::test]
+async fn robots_pacing_reserves_after_gate_permit_contention() {
+    let fixture = FixtureServer::start().await;
+    let host_a = "conc-robots.test";
+    let host_b = "conc-gatehold.test";
+    let root_a = base_url(&fixture, host_a, "/");
+    let root_b = base_url(&fixture, host_b, "/hold");
+    fixture.set_robots(host_a, 200, "User-agent: *\nAllow: /\n");
+    fixture.set_page(host_a, "/", "<html><body>robots paced</body></html>");
+    fixture.set_route(
+        host_b,
+        "/hold",
+        RouteSpec::html("<html><body>hold</body></html>").delay_ms(250),
+    );
+    let gate = RequestGate::new(1);
+    let temp = TempDir::new("stage4-conc-robots-pace");
+    let mut spec_b = spec_for(&root_b);
+    spec_b.run_id = Some("01900000-0000-7000-8000-000000000921".to_owned());
+    spec_b.per_site_concurrency = 1;
+    spec_b.js_mode = JsMode::Never;
+    let (handle_b, _rx_b) = start_run(&temp.run_dir("run-b"), spec_b, Arc::clone(&gate)).await;
+    let hold_deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture
+        .requests_for_host(host_b)
+        .iter()
+        .any(|request| request.path == "/hold")
+        && Instant::now() < hold_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fixture.request_count("/hold"), 1);
+    let mut spec_a = spec_for(&root_a);
+    spec_a.run_id = Some("01900000-0000-7000-8000-000000000922".to_owned());
+    spec_a.per_site_concurrency = 1;
+    spec_a.js_mode = JsMode::Never;
+    spec_a.respect_robots_txt = true;
+    spec_a.request_delay_ms = 250;
+    let (handle_a, _rx_a) = start_run(&temp.run_dir("run-a"), spec_a, gate).await;
+    let snap_a = wait_run(&handle_a, Duration::from_secs(8)).await;
+    assert_eq!(snap_a.state, RunState::Completed);
+    let snap_b = wait_run(&handle_b, Duration::from_secs(8)).await;
+    assert_eq!(snap_b.state, RunState::Completed);
+    let host_a_requests = fixture.requests_for_host(host_a);
+    let paths: Vec<&str> = host_a_requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["/robots.txt", "/"]);
+    let spacing = host_a_requests[1].at.duration_since(host_a_requests[0].at);
+    assert!(
+        spacing >= Duration::from_millis(230),
+        "robots pacing must stamp after gate acquisition; spacing was {spacing:?}"
+    );
+}
+
+#[tokio::test]
 async fn events_are_coalesced_batched_sequenced_and_live_queries_match_reader() {
     let fixture = FixtureServer::start().await;
     let host = "conc-events.test";
     let root = base_url(&fixture, host, "/");
     let mut links = String::new();
-    for index in 0..16 {
+    for index in 0..24 {
         links.push_str(&format!(r#"<a href="/page/{index}">p{index}</a>"#));
         fixture.set_route(
             host,
@@ -632,14 +687,14 @@ async fn events_are_coalesced_batched_sequenced_and_live_queries_match_reader() 
     }
     fixture.set_page(host, "/", &format!("<html><body>{links}</body></html>"));
     let mut spec = spec_for(&root);
-    spec.per_site_concurrency = 4;
+    spec.per_site_concurrency = 8;
     spec.js_mode = JsMode::Never;
     let temp = TempDir::new("stage4-conc-events");
     let run_dir = temp.run_dir("run");
     let (handle, mut rx) = start_run(&run_dir, spec, RequestGate::new(4)).await;
     let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
     assert_eq!(snapshot.state, RunState::Completed);
-    assert_eq!(snapshot.progress.done, 17);
+    assert_eq!(snapshot.progress.done, 25);
     let events = drain_events(&mut rx);
     assert!(!events.is_empty());
     let seqs: Vec<u64> = events.iter().map(RunEvent::seq).collect();

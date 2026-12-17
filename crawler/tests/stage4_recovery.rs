@@ -12,14 +12,15 @@ use multicrawler_crawler::browser::session::{BrowserCookie, SessionSnapshot};
 use multicrawler_crawler::browser::{BrowserGateway, register_test_browser_gateway};
 use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::store::Store;
-use multicrawler_crawler::store::queries::OriginVerificationState;
+use multicrawler_crawler::store::queries::{OriginVerificationState, SessionMetadata};
 use multicrawler_crawler::{
     CrawlError, CrawlHandle, CrawlRun, CrawlRunSpec, JsMode, LinkClassification, LinkQuery,
     MatchQuery, PauseReason, PendingVerification, RequestGate, RunEvent, RunReader, RunSecrets,
     RunSnapshot, RunState, TestHookAction, VerificationOutcome, install_test_hook,
 };
 use rusqlite::OpenFlags;
-use session_gateway::{FakePage, SessionGateway};
+use session_gateway::{FakePage, FakeSessionError, SessionGateway};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -105,6 +106,40 @@ async fn wait_for_count(fixture: &FixtureServer, path: &str, count: usize, timeo
         "expected {count} requests to {path}, got {}",
         fixture.request_count(path)
     );
+}
+
+async fn wait_for_host_path(
+    fixture: &FixtureServer,
+    host: &str,
+    path: &str,
+    count: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let seen = fixture
+            .requests_for_host(host)
+            .into_iter()
+            .filter(|request| request.path == path)
+            .count();
+        if seen >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {count} requests for {host}{path}, saw {seen}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
 }
 
 async fn wait_for_snapshot<F>(handle: &CrawlHandle, timeout: Duration, predicate: F) -> RunSnapshot
@@ -1263,4 +1298,967 @@ async fn resume_preserves_browser_only_origin_state() {
     assert!(state.browser_only);
     assert_eq!(state.consecutive_attempts, 2);
     assert!(!state.blocked_challenge);
+}
+
+#[tokio::test]
+async fn pause_with_reason_app_close_updates_snapshot_manifest_events_and_errors_on_invalid_states()
+{
+    let fixture = FixtureServer::start().await;
+    let host = "rec-appclose.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_route(
+        host,
+        "/",
+        RouteSpec::html("<html><body>slow</body></html>").delay_ms(5000),
+    );
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-appclose");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host, "/", 1, Duration::from_secs(5)).await;
+    let paused = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle.pause_with_reason(PauseReason::AppClose),
+    )
+    .await
+    .expect("pause timeout")
+    .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pause_reason, Some(PauseReason::AppClose));
+    let manifest = read_manifest(&run_dir);
+    assert_eq!(manifest.state, RunState::Paused);
+    assert_eq!(manifest.pause_reason, Some(PauseReason::AppClose));
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunEvent::RunStateChanged {
+            state: RunState::Paused,
+            pause_reason: Some(PauseReason::AppClose),
+            ..
+        }
+    )));
+    assert_eq!(
+        handle.wait().await.expect("wait paused").pause_reason,
+        Some(PauseReason::AppClose),
+        "paused handle wait returns paused snapshot for monitors"
+    );
+    for error in [
+        handle.pause().await.expect_err("pause paused rejected"),
+        handle
+            .pause_with_reason(PauseReason::User)
+            .await
+            .expect_err("pause_with_reason paused rejected"),
+    ] {
+        assert!(matches!(
+            error,
+            CrawlError::InvalidStateTransition {
+                state: RunState::Paused,
+                ..
+            }
+        ));
+    }
+    fixture.set_page(host, "/", "<html><body>resumed</body></html>");
+    let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume app_close run");
+    let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.pause_reason, None);
+    assert_eq!(read_manifest(&run_dir).pause_reason, None);
+    let error = resumed
+        .pause_with_reason(PauseReason::AppClose)
+        .await
+        .expect_err("pause terminal rejected");
+    assert!(matches!(
+        error,
+        CrawlError::InvalidStateTransition {
+            state: RunState::Completed,
+            ..
+        }
+    ));
+
+    let host2 = "rec-appclose-await.test";
+    let root2 = base_url(&fixture, host2, "/start");
+    fixture.set_route(host2, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host2, &gateway);
+    let mut spec2 = spec_for(&root2);
+    spec2.per_site_concurrency = 1;
+    let run_dir2 = temp.run_dir("awaiting");
+    let (handle2, mut rx2) = start_run(&run_dir2, spec2, RunSecrets::default()).await;
+    let mut events2 = Vec::new();
+    let pending = wait_for_required(&mut rx2, &mut events2, Duration::from_secs(5)).await;
+    handle2.begin_verification().await.expect("begin");
+    assert!(gateway.is_open());
+    let paused2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle2.pause_with_reason(PauseReason::AppClose),
+    )
+    .await
+    .expect("pause awaiting timeout")
+    .expect("pause awaiting result");
+    assert_eq!(paused2.state, RunState::Paused);
+    assert_eq!(paused2.pause_reason, Some(PauseReason::AppClose));
+    assert_eq!(paused2.pending_verification, Some(pending));
+    assert!(!gateway.is_open());
+    assert!(gateway.close_verification_calls() >= 1);
+    let manifest2 = read_manifest(&run_dir2);
+    assert_eq!(manifest2.state, RunState::Paused);
+    assert_eq!(manifest2.pause_reason, Some(PauseReason::AppClose));
+}
+
+#[tokio::test]
+async fn exclude_pending_host_on_paused_and_interrupted_runs_returns_promptly() {
+    let fixture = FixtureServer::start().await;
+    let temp = TempDir::new("stage4-rec-exclude-inactive");
+    for (domain, interrupted) in [("rec-excl-paused.test", false), ("rec-excl-int.test", true)] {
+        let blocked_host = format!("blocked.{domain}");
+        let root = base_url(&fixture, domain, "/");
+        let blocked_url = base_url(&fixture, &blocked_host, "/challenge");
+        fixture.set_page(
+            domain,
+            "/",
+            &format!(r#"<html><body><a href="{blocked_url}">blocked</a></body></html>"#),
+        );
+        fixture.set_route(&blocked_host, "/challenge", challenge_route());
+        let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+        register_gateway(domain, &gateway);
+        let mut spec = spec_for(&root);
+        spec.per_site_concurrency = 1;
+        let run_dir = temp.run_dir(if interrupted { "interrupted" } else { "paused" });
+        let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
+        let mut events = Vec::new();
+        let pending = wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+        assert_eq!(pending.host, blocked_host);
+        let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+            .await
+            .expect("pause timeout")
+            .expect("pause result");
+        assert_eq!(paused.state, RunState::Paused);
+        if interrupted {
+            Store::open_in_run_dir(&run_dir)
+                .expect("store")
+                .set_state(
+                    RunState::Interrupted,
+                    None,
+                    None,
+                    "2026-12-16T00:00:02.000Z",
+                )
+                .await
+                .expect("mark interrupted");
+        }
+        let started = Instant::now();
+        let record = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.exclude_subdomain(&blocked_host),
+        )
+        .await
+        .expect("exclude on inactive run must not wait for supervisor ack")
+        .expect("exclude result");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "inactive exclusion must return promptly: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(record.host, blocked_host);
+        let reader = RunReader::open(&run_dir).expect("reader");
+        assert_eq!(
+            reader.snapshot().expect("snapshot").pending_verification,
+            None
+        );
+        let manifest = read_manifest(&run_dir);
+        assert_eq!(
+            manifest.state,
+            if interrupted {
+                RunState::Interrupted
+            } else {
+                RunState::Paused
+            }
+        );
+        assert!(manifest.counts.links_excluded >= 1);
+        let mut all_events = events;
+        while let Ok(event) = rx.try_recv() {
+            all_events.push(event);
+        }
+        assert!(all_events.iter().any(|event| matches!(
+            event,
+            RunEvent::RunDataChanged { kinds, .. } if kinds.contains(&multicrawler_crawler::DataKind::Links)
+        )));
+    }
+}
+
+#[tokio::test]
+async fn resume_restores_profile_cookie_for_js_never_and_retries_failed_restore() {
+    let fixture = FixtureServer::start().await;
+    let temp = TempDir::new("stage4-rec-restore");
+    let host = "rec-never.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_route(
+        host,
+        "/",
+        RouteSpec::html("<html><body>slow</body></html>").delay_ms(5000),
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host, &gateway);
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let run_dir = temp.run_dir("never");
+    let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host, "/", 1, Duration::from_secs(5)).await;
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    {
+        let store = Store::open_in_run_dir(&run_dir).expect("store");
+        store
+            .set_session_metadata(SessionMetadata {
+                harvested_at: Some("2026-12-16T00:00:02.000Z".to_owned()),
+                user_agent: Some("PersistedUA/1.0".to_owned()),
+            })
+            .await
+            .expect("set session metadata");
+    }
+    fixture.set_page(host, "/", "<html><body>never restored</body></html>");
+    gateway.push_profile_harvest(Ok(snapshot(vec![cookie(
+        "session",
+        "never-restored-cookie",
+        host,
+    )])));
+    let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume js never");
+    let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.progress.done, 1);
+    assert!(
+        gateway.profile_harvest_calls() >= 1,
+        "js_mode=never resume must still attempt the profile harvest"
+    );
+    let requests: Vec<_> = fixture
+        .requests_for_host(host)
+        .into_iter()
+        .filter(|request| request.path == "/")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    let cookie_header = requests[1].cookie.as_deref().unwrap_or_default();
+    assert!(
+        cookie_header.contains("never-restored-cookie"),
+        "resumed js_mode=never request must use restored cookie: {cookie_header}"
+    );
+    assert_eq!(
+        requests[1].user_agent.as_deref(),
+        Some("SessionFixture/1.0")
+    );
+    let logs = resumed
+        .logs(None, 1000)
+        .await
+        .expect("logs")
+        .items
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!logs.contains("never-restored-cookie"));
+
+    let host2 = "rec-retryrestore.test";
+    let root2 = base_url(&fixture, host2, "/");
+    fixture.set_route(
+        host2,
+        "/",
+        RouteSpec::html("<html><body>slow</body></html>").delay_ms(5000),
+    );
+    let gateway2 = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host2, &gateway2);
+    let mut spec2 = spec_for(&root2);
+    spec2.run_id = Some("01900000-0000-7000-8000-000000000b11".to_owned());
+    spec2.per_site_concurrency = 1;
+    spec2.js_mode = JsMode::Never;
+    let run_dir2 = temp.run_dir("retry-restore");
+    let (handle2, _rx2) = start_run(&run_dir2, spec2.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host2, "/", 1, Duration::from_secs(5)).await;
+    let paused2 = tokio::time::timeout(Duration::from_secs(5), handle2.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused2.state, RunState::Paused);
+    {
+        let store = Store::open_in_run_dir(&run_dir2).expect("store");
+        store
+            .set_session_metadata(SessionMetadata {
+                harvested_at: Some("2026-12-16T00:00:02.000Z".to_owned()),
+                user_agent: Some("FallbackUA/1.0".to_owned()),
+            })
+            .await
+            .expect("metadata");
+    }
+    fixture.set_page(host2, "/", "<html><body>retried harvest</body></html>");
+    gateway2.push_profile_harvest(Err(FakeSessionError::Failed));
+    gateway2.push_profile_harvest(Ok(snapshot(vec![cookie(
+        "session",
+        "retried-restore-cookie",
+        host2,
+    )])));
+    let (resumed2, _resume_rx2) = resume_run(&run_dir2, spec2, RunSecrets::default())
+        .await
+        .expect("resume failed-restore run");
+    let completed2 = wait_run(&resumed2, Duration::from_secs(8)).await;
+    assert_eq!(completed2.state, RunState::Completed);
+    assert!(
+        gateway2.profile_harvest_calls() >= 2,
+        "failed restore must be retried before the next request"
+    );
+    let requests2: Vec<_> = fixture
+        .requests_for_host(host2)
+        .into_iter()
+        .filter(|request| request.path == "/")
+        .collect();
+    assert_eq!(requests2.len(), 2);
+    let cookie2 = requests2[1].cookie.as_deref().unwrap_or_default();
+    assert!(
+        cookie2.contains("retried-restore-cookie"),
+        "next request after failed restore must use retried harvest: {cookie2}"
+    );
+}
+
+#[tokio::test]
+async fn terminal_resume_repairs_truncated_and_missing_outputs() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-staleout.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(host, "/", "<html><body>outputs</body></html>");
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-staleout");
+    let run_dir = temp.run_dir("run");
+    let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    let completed = wait_run(&handle, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    let initial = read_manifest(&run_dir);
+    fs::write(run_dir.join("links/internal.csv"), b"corrupt").expect("corrupt csv");
+    let error = resume_run(&run_dir, spec.clone(), RunSecrets::default())
+        .await
+        .expect_err("terminal resume still rejects");
+    assert!(matches!(
+        error,
+        CrawlError::InvalidStateTransition {
+            state: RunState::Completed,
+            ..
+        }
+    ));
+    let repaired = read_manifest(&run_dir);
+    assert!(repaired.export_generation > initial.export_generation);
+    let internal = repaired
+        .outputs
+        .iter()
+        .find(|output| output.path == "links/internal.csv")
+        .expect("internal output");
+    let bytes = fs::read(run_dir.join("links/internal.csv")).expect("repaired csv");
+    assert_eq!(bytes.len() as u64, internal.size_bytes);
+    assert_eq!(sha256_hex(&bytes), internal.sha256);
+
+    fs::remove_file(run_dir.join("flags/matches.jsonl")).expect("remove jsonl");
+    let error = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect_err("terminal resume still rejects after missing output");
+    assert!(matches!(
+        error,
+        CrawlError::InvalidStateTransition {
+            state: RunState::Completed,
+            ..
+        }
+    ));
+    let repaired_jsonl = fs::read(run_dir.join("flags/matches.jsonl")).expect("repaired jsonl");
+    let manifest_after = read_manifest(&run_dir);
+    let jsonl_output = manifest_after
+        .outputs
+        .iter()
+        .find(|output| output.path == "flags/matches.jsonl")
+        .expect("jsonl output");
+    assert_eq!(sha256_hex(&repaired_jsonl), jsonl_output.sha256);
+}
+
+#[tokio::test]
+async fn pause_cleanup_retains_pending_artifact_row_when_removal_fails() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-cleanup.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_route(
+        host,
+        "/",
+        RouteSpec::html("<html><body>slow</body></html>").delay_ms(5000),
+    );
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-cleanup");
+    let run_dir = temp.run_dir("run");
+    let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host, "/", 1, Duration::from_secs(5)).await;
+    let url_key = {
+        let connection = rusqlite::Connection::open_with_flags(
+            run_dir.join("run.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open db");
+        connection
+            .query_row(
+                "SELECT url_key FROM urls WHERE canonical_url = ?1",
+                [&root],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("url key")
+    };
+    fs::create_dir_all(run_dir.join("saved")).expect("saved dir");
+    {
+        let store = Store::open_in_run_dir(&run_dir).expect("store");
+        store
+            .write(move |connection| {
+                connection
+                    .execute(
+                        "INSERT INTO artifacts (
+                            artifact_id, url_key, kind, relative_path, temp_path, sha256,
+                            size_bytes, state, host, excluded, created_at, committed_at, content_type
+                         ) VALUES ('pending-dir', ?1, 'raw', 'saved', NULL, 'hash', 1, 'pending', ?2, 0, '2026-12-16T00:00:01.000Z', NULL, NULL)",
+                        rusqlite::params![url_key, host],
+                    )
+                    .map_err(|error| CrawlError::Storage {
+                        path: None,
+                        message: error.to_string(),
+                    })?;
+                Ok(())
+            })
+            .await
+            .expect("insert pending artifact");
+    }
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(
+        query_i64(
+            &run_dir,
+            "SELECT COUNT(*) FROM artifacts WHERE state = 'pending'"
+        ),
+        1,
+        "failed deletion must retain the pending artifact row for retry"
+    );
+    fs::remove_dir(run_dir.join("saved")).expect("remove blocking dir");
+    fixture.set_page(host, "/", "<html><body>resumed</body></html>");
+    let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume cleanup run");
+    let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(
+        query_i64(
+            &run_dir,
+            "SELECT COUNT(*) FROM artifacts WHERE state = 'pending'"
+        ),
+        0
+    );
+    assert_eq!(
+        query_i64(
+            &run_dir,
+            "SELECT COUNT(*) FROM artifacts WHERE artifact_id = 'pending-dir' AND state = 'removed'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn ownership_lock_rejects_contention_and_recovers_from_stale_lock_file() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-lock.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_route(
+        host,
+        "/",
+        RouteSpec::html("<html><body>slow</body></html>").delay_ms(5000),
+    );
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-lock");
+    let run_dir = temp.run_dir("run");
+    let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host, "/", 1, Duration::from_secs(5)).await;
+    let error = resume_run(&run_dir, spec.clone(), RunSecrets::default())
+        .await
+        .expect_err("active run lock rejects concurrent resume");
+    assert!(matches!(error, CrawlError::InvalidStateTransition { .. }));
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    fs::write(run_dir.join(".crawler.lock"), b"stale lock content").expect("write stale lock");
+    fixture.set_page(host, "/", "<html><body>resumed lock</body></html>");
+    let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("stale lock file does not block resume");
+    let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::Completed);
+}
+
+#[tokio::test]
+async fn storage_failures_during_pause_and_cancel_finalization_move_to_paused_storage_error() {
+    let fixture = FixtureServer::start().await;
+    let temp = TempDir::new("stage4-rec-finalize-fail");
+    for (domain, cancel) in [
+        ("rec-pause-exportfail.test", false),
+        ("rec-cancel-exportfail.test", true),
+    ] {
+        let root = base_url(&fixture, domain, "/");
+        fixture.set_route(
+            domain,
+            "/",
+            RouteSpec::html("<html><body>slow</body></html>").delay_ms(5000),
+        );
+        let mut spec = spec_for(&root);
+        spec.run_id = Some(format!(
+            "01900000-0000-7000-8000-{:012x}",
+            if cancel { 12 } else { 13 }
+        ));
+        spec.per_site_concurrency = 1;
+        spec.js_mode = JsMode::Never;
+        let run_dir = temp.run_dir(if cancel { "cancel" } else { "pause" });
+        let target = run_dir.display().to_string();
+        let failed = Arc::new(AtomicBool::new(false));
+        let hook_failed = Arc::clone(&failed);
+        let guard = install_test_hook(Arc::new(move |point, context| {
+            if point == "export" && context == target && !hook_failed.swap(true, Ordering::SeqCst) {
+                return TestHookAction::FailStorage("finalize export disk full".to_owned());
+            }
+            TestHookAction::Continue
+        }));
+        let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+        wait_for_host_path(&fixture, domain, "/", 1, Duration::from_secs(5)).await;
+        let result = if cancel {
+            tokio::time::timeout(Duration::from_secs(5), handle.cancel()).await
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), handle.pause()).await
+        };
+        let error = result
+            .expect("finalization timeout")
+            .expect_err("finalization export failure surfaces");
+        assert!(matches!(error, CrawlError::Storage { .. }));
+        assert!(failed.load(Ordering::SeqCst));
+        let snapshot = handle.snapshot().await.expect("paused snapshot");
+        assert_eq!(snapshot.state, RunState::Paused);
+        assert_eq!(snapshot.pause_reason, Some(PauseReason::StorageError));
+        assert!(
+            snapshot
+                .error_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("finalization failed"))
+        );
+        drop(guard);
+        fixture.set_page(domain, "/", "<html><body>recovered</body></html>");
+        let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+            .await
+            .expect("resume finalization failure");
+        let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+        assert_eq!(completed.state, RunState::Completed);
+    }
+}
+
+#[tokio::test]
+async fn crash_between_terminal_state_and_partial_manifest_repairs_outputs() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-partial.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(host, "/", "<html><body>partial export</body></html>");
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-partial");
+    let run_dir = temp.run_dir("run");
+    let target = run_dir.display().to_string();
+    let crashed = Arc::new(AtomicBool::new(false));
+    let hook_crashed = Arc::clone(&crashed);
+    let guard = install_test_hook(Arc::new(move |point, context| {
+        if point == "export_before_manifest"
+            && context == target
+            && !hook_crashed.swap(true, Ordering::SeqCst)
+        {
+            return TestHookAction::Crash;
+        }
+        TestHookAction::Continue
+    }));
+    let (_handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crashed.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(crashed.load(Ordering::SeqCst));
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader")
+            .snapshot()
+            .expect("snapshot")
+            .state,
+        RunState::Completed
+    );
+    assert!(!run_dir.join("run.json").exists());
+    assert!(run_dir.join("links/internal.csv").is_file());
+    let error = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect_err("terminal run rejects resume after partial export");
+    assert!(matches!(
+        error,
+        CrawlError::InvalidStateTransition {
+            state: RunState::Completed,
+            ..
+        }
+    ));
+    let manifest = read_manifest(&run_dir);
+    assert_eq!(manifest.state, RunState::Completed);
+    for output in &manifest.outputs {
+        let bytes = fs::read(run_dir.join(&output.path)).expect("output file");
+        assert_eq!(bytes.len() as u64, output.size_bytes);
+        assert_eq!(sha256_hex(&bytes), output.sha256);
+    }
+}
+
+#[tokio::test]
+async fn storage_failures_at_pending_artifact_insert_and_commit_clean_staged_files() {
+    let fixture = FixtureServer::start().await;
+    let temp = TempDir::new("stage4-rec-artifact-stage-fail");
+    for (domain, point_name) in [
+        ("rec-pendingfail.test", "artifact_pending_inserted"),
+        ("rec-commitfail.test", "commit"),
+    ] {
+        let root = base_url(&fixture, domain, "/");
+        fixture.set_page(domain, "/", "<html><body>raw</body></html>");
+        let mut spec = spec_for(&root);
+        spec.run_id = Some(format!(
+            "01900000-0000-7000-8000-{:012x}",
+            if point_name == "commit" { 22 } else { 21 }
+        ));
+        spec.per_site_concurrency = 1;
+        spec.js_mode = JsMode::Never;
+        spec.save_raw_responses = true;
+        let run_dir = temp.run_dir(if point_name == "commit" {
+            "commit"
+        } else {
+            "pending"
+        });
+        let target = run_dir.display().to_string();
+        let failed = Arc::new(AtomicBool::new(false));
+        let hook_failed = Arc::clone(&failed);
+        let guard = install_test_hook(Arc::new(move |point, context| {
+            if point == point_name && context == target && !hook_failed.swap(true, Ordering::SeqCst)
+            {
+                return TestHookAction::FailStorage("artifact stage disk full".to_owned());
+            }
+            TestHookAction::Continue
+        }));
+        let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+        let error = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("wait timeout")
+            .expect_err("artifact storage failure surfaces");
+        assert!(matches!(error, CrawlError::Storage { .. }));
+        assert!(failed.load(Ordering::SeqCst));
+        let paused = handle.snapshot().await.expect("paused snapshot");
+        assert_eq!(paused.state, RunState::Paused);
+        assert_eq!(paused.pause_reason, Some(PauseReason::StorageError));
+        assert_eq!(
+            query_i64(
+                &run_dir,
+                "SELECT COUNT(*) FROM artifacts WHERE state = 'pending'"
+            ),
+            0
+        );
+        assert!(
+            temp_files(&run_dir).is_empty(),
+            "staged temp files must be cleaned after failure"
+        );
+        drop(guard);
+        let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+            .await
+            .expect("resume artifact stage failure");
+        let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+        assert_eq!(completed.state, RunState::Completed);
+        assert_eq!(
+            resumed
+                .files(Some("saved"))
+                .await
+                .expect("files")
+                .total_files,
+            1
+        );
+        assert!(temp_files(&run_dir).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pause_resume_keeps_high_frequency_events_rate_limited() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-throttle.test";
+    let root = base_url(&fixture, host, "/");
+    let mut links = String::new();
+    for index in 0..8 {
+        links.push_str(&format!(r#"<a href="/p{index}">p{index}</a>"#));
+        fixture.set_route(
+            host,
+            &format!("/p{index}"),
+            RouteSpec::html("<html><body>p</body></html>").delay_ms(400),
+        );
+    }
+    fixture.set_page(host, "/", &format!("<html><body>{links}</body></html>"));
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 4;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-throttle");
+    let run_dir = temp.run_dir("run");
+    let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host, "/", 1, Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume throttle run");
+    let completed = wait_run(&resumed, Duration::from_secs(10)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.progress.done, 9);
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open db");
+    for kind in ["run_progress", "run_data_changed"] {
+        let mut statement = connection
+            .prepare("SELECT at FROM run_events WHERE kind = ?1 ORDER BY seq ASC")
+            .expect("prepare");
+        let times: Vec<i64> = statement
+            .query_map([kind], |row| row.get::<_, String>(0))
+            .expect("query")
+            .map(|row| {
+                chrono::DateTime::parse_from_rfc3339(&row.expect("row"))
+                    .expect("timestamp")
+                    .timestamp_millis()
+            })
+            .collect();
+        for window in times.windows(2) {
+            assert!(
+                window[1] - window[0] >= 250,
+                "{kind} events must stay coalesced across pause/resume: {times:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn upgrading_v5_database_to_v6_preserves_pending_verification() {
+    let temp = TempDir::new("stage4-upgrade-v6");
+    let run_dir = temp.run_dir("run");
+    let spec = spec_for("https://migrate-v6.example.test/");
+    {
+        let store = Store::open_in_run_dir(&run_dir).expect("store");
+        store
+            .initialize_run(multicrawler_crawler::store::queries::NewRun {
+                run_id: spec.run_id.clone().expect("run id"),
+                site_id: spec.site_id.clone(),
+                batch_id: spec.batch_id.clone(),
+                original_root_url: spec.root_url.clone(),
+                config: spec.snapshot().expect("snapshot"),
+                created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+            })
+            .await
+            .expect("initialize");
+        store
+            .set_pending_verification(Some(PendingVerification {
+                host: "migrate-v6.example.test".to_owned(),
+                origin: "https://migrate-v6.example.test".to_owned(),
+                attempt: 2,
+                reason: multicrawler_crawler::VerificationReason::Challenge,
+            }))
+            .await
+            .expect("set pending");
+    }
+    {
+        let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open");
+        connection
+            .execute_batch(
+                "ALTER TABLE run DROP COLUMN pending_trigger_url_key;
+                 ALTER TABLE run DROP COLUMN pending_trigger_url;
+                 PRAGMA user_version = 5;",
+            )
+            .expect("downgrade to v5 shape");
+    }
+    let upgraded = Store::open_in_run_dir(&run_dir).expect("upgrade store");
+    let version: i64 = upgraded
+        .read(|connection| {
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })
+        })
+        .expect("user_version");
+    assert_eq!(version, 6);
+    let run = upgraded.load_run().expect("run");
+    assert_eq!(
+        run.pending_verification.expect("pending preserved").attempt,
+        2
+    );
+    assert_eq!(run.pending_trigger_url_key, None);
+    let columns: Vec<String> = upgraded
+        .read(|connection| {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(run)")
+                .map_err(|error| CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|error| CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })?;
+            let mut names = Vec::new();
+            for row in rows {
+                names.push(row.map_err(|error| CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })?);
+            }
+            Ok(names)
+        })
+        .expect("columns");
+    assert!(columns.iter().any(|name| name == "pending_trigger_url_key"));
+    assert!(columns.iter().any(|name| name == "pending_trigger_url"));
+}
+
+#[tokio::test]
+async fn pause_during_verification_retry_window_preserves_pending_for_resume() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-pause-retry.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_sequence(
+        host,
+        "/",
+        vec![
+            challenge_route(),
+            RouteSpec::html("<html><body>slow retry</body></html>").delay_ms(5000),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    gateway.push_verification_harvest(Ok(snapshot(vec![cookie(
+        "clearance",
+        "pause-retry-cookie",
+        host,
+    )])));
+    register_gateway(host, &gateway);
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    let temp = TempDir::new("stage4-rec-pause-retry");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    let pending = wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    handle.begin_verification().await.expect("begin");
+    let complete_handle = handle.clone();
+    let complete_task = tokio::spawn(async move { complete_handle.complete_verification().await });
+    wait_for_host_path(&fixture, host, "/", 2, Duration::from_secs(5)).await;
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pending_verification, Some(pending.clone()));
+    let complete_result = tokio::time::timeout(Duration::from_secs(3), complete_task)
+        .await
+        .expect("complete task did not resolve after pause")
+        .expect("complete task joined");
+    assert!(
+        complete_result.is_err(),
+        "paused verification retry command should not report success"
+    );
+    fixture.set_page(host, "/", "<html><body>resumed pending</body></html>");
+    let (resumed, mut resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume paused retry run");
+    let mut resume_events = Vec::new();
+    let reemitted =
+        wait_for_required(&mut resume_rx, &mut resume_events, Duration::from_secs(5)).await;
+    assert_eq!(reemitted, pending);
+    resumed.skip_verification().await.expect("skip resumed");
+    let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::CompletedWithErrors);
+    assert_eq!(completed.pending_verification, None);
+}
+
+#[tokio::test]
+async fn critical_events_survive_briefly_saturated_event_channel() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-sat.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(host, "/", "<html><body>saturated</body></html>");
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    let temp = TempDir::new("stage4-rec-saturated");
+    let run_dir = temp.run_dir("run");
+    let (events_tx, mut events_rx) = mpsc::channel(1);
+    let handle = CrawlRun::start(
+        &run_dir,
+        spec,
+        RunSecrets::default(),
+        RequestGate::new(4),
+        events_tx,
+    )
+    .await
+    .expect("start saturated run");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "saturated channel stalled supervisor");
+        match tokio::time::timeout(remaining, events_rx.recv()).await {
+            Ok(Some(event)) => {
+                let finished = matches!(event, RunEvent::RunFinished { .. });
+                events.push(event);
+                if finished {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => panic!("saturated channel stalled supervisor"),
+        }
+    }
+    let snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunEvent::RunStateChanged {
+            state: RunState::Completed,
+            ..
+        }
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RunEvent::RunFinished { .. }))
+    );
 }

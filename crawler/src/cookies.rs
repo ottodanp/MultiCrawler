@@ -277,6 +277,16 @@ impl RunCookieJar {
         }
     }
 
+    /// Mark an origin's harvested snapshot as immediately TTL-expired so the
+    /// next request retries a profile harvest instead of never refreshing.
+    pub(crate) fn mark_ttl_due(&self, origin: &str, now: DateTime<Utc>) {
+        let ttl = chrono::Duration::from_std(SESSION_SNAPSHOT_TTL)
+            .unwrap_or_else(|_| chrono::Duration::minutes(15));
+        if let Ok(mut times) = self.harvest_times.write() {
+            times.insert(origin.to_owned(), now - ttl - chrono::Duration::seconds(1));
+        }
+    }
+
     pub(crate) fn replay_user_agent(&self) -> Option<String> {
         self.profile.read().ok().and_then(|p| p.user_agent.clone())
     }

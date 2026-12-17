@@ -390,10 +390,66 @@ impl Store {
         self.read(queries::load_pending_artifact_paths)
     }
 
+    /// Pending artifact rows including artifact IDs for retry-safe cleanup.
+    pub(crate) fn pending_artifact_cleanup_rows(
+        &self,
+    ) -> Result<Vec<(String, queries::ArtifactPath)>, CrawlError> {
+        self.read(queries::load_pending_artifact_cleanup_rows)
+    }
+
+    /// Claim the URL bound to a verification retry when it is due.
+    pub async fn claim_url_by_key_fenced(
+        &self,
+        url_key: &str,
+        lease_token: &str,
+        now: &str,
+        lease_expires_at: &str,
+    ) -> Result<Option<ClaimedUrl>, CrawlError> {
+        let url_key = url_key.to_owned();
+        let lease_token = lease_token.to_owned();
+        let now = now.to_owned();
+        let lease_expires_at = lease_expires_at.to_owned();
+        self.write(move |connection| {
+            queries::claim_url_by_key_fenced(
+                connection,
+                &url_key,
+                &lease_token,
+                &now,
+                &lease_expires_at,
+            )
+        })
+        .await
+    }
+
+    /// Read a URL's state and next-attempt time for verification recovery.
+    pub fn url_claim_schedule(
+        &self,
+        url_key: &str,
+    ) -> Result<Option<(String, Option<String>)>, CrawlError> {
+        let url_key = url_key.to_owned();
+        self.read(move |connection| queries::url_claim_schedule(connection, &url_key))
+    }
+
+    /// Find a queued or in-flight URL for a verification origin.
+    pub fn find_url_for_origin(
+        &self,
+        origin: &str,
+    ) -> Result<Option<(String, String)>, CrawlError> {
+        let origin = origin.to_owned();
+        self.read(move |connection| queries::find_url_for_origin(connection, &origin))
+    }
+
     /// Mark pending artifacts removed after crash cleanup.
     pub async fn mark_pending_artifacts_removed(&self) -> Result<u64, CrawlError> {
         self.write(|connection| queries::mark_pending_artifacts_removed(connection))
             .await
+    }
+
+    /// Latest persisted timestamps for rate-limited high-frequency events.
+    pub(crate) fn latest_rate_event_times(
+        &self,
+    ) -> Result<(Option<String>, Option<String>), CrawlError> {
+        self.read(queries::latest_rate_event_times)
     }
 
     /// Load distinct HTTP origins present in the URL frontier.
@@ -753,6 +809,24 @@ impl Store {
     ) -> Result<(), CrawlError> {
         self.write(move |connection| {
             queries::set_pending_verification(connection, pending.as_ref())
+        })
+        .await
+    }
+
+    /// Persist a pending verification record together with its triggering URL.
+    pub(crate) async fn set_pending_verification_with_trigger(
+        &self,
+        pending: Option<crate::events::PendingVerification>,
+        trigger_url_key: Option<String>,
+        trigger_url: Option<String>,
+    ) -> Result<(), CrawlError> {
+        self.write(move |connection| {
+            queries::set_pending_verification_with_trigger(
+                connection,
+                pending.as_ref(),
+                trigger_url_key.as_deref(),
+                trigger_url.as_deref(),
+            )
         })
         .await
     }
