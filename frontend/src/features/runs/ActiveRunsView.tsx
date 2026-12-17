@@ -166,12 +166,18 @@ export function ActiveRunsView({ navigate }: ActiveRunsViewProps) {
     }
     if (
       initialRevisionRef.current > 0 ||
-      state.activeRunsLoadedRevision > 0
+      state.activeRunsLoadedRevision > 0 ||
+      state.activeRunsQuerying
     ) {
       return;
     }
     void refreshActiveRuns();
-  }, [refreshActiveRuns, state.activeRunsLoadedRevision, state.loading]);
+  }, [
+    refreshActiveRuns,
+    state.activeRunsLoadedRevision,
+    state.activeRunsQuerying,
+    state.loading,
+  ]);
 
   useEffect(() => {
     const event = state.lastEvent;

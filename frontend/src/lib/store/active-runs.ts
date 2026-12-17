@@ -54,6 +54,51 @@ export function isActiveRunState(state: RunState): state is ActiveRunState {
   );
 }
 
+const ACTIVE_STATE_ADVANCEMENT: Record<ActiveRunState, number> = {
+  queued: 0,
+  paused: 1,
+  interrupted: 1,
+  running: 2,
+  awaiting_verification: 3,
+};
+
+function processedCount(run: RunSummary): number {
+  const progress = run.progress;
+  return progress.done + progress.failed + progress.skipped + progress.excluded;
+}
+
+/**
+ * Chooses between duplicate per-state summaries for the same run_id. Higher
+ * progress wins, then a more advanced active state (paused -> running prefers
+ * running), then the later summary on an exact tie.
+ */
+export function selectPreferredActiveRunSummary(
+  current: RunSummary,
+  candidate: RunSummary,
+): RunSummary {
+  if (candidate.run_id !== current.run_id) {
+    return candidate;
+  }
+  if (candidate.progress.done !== current.progress.done) {
+    return candidate.progress.done > current.progress.done ? candidate : current;
+  }
+  const currentProcessed = processedCount(current);
+  const candidateProcessed = processedCount(candidate);
+  if (candidateProcessed !== currentProcessed) {
+    return candidateProcessed > currentProcessed ? candidate : current;
+  }
+  const currentRank = isActiveRunState(current.state)
+    ? ACTIVE_STATE_ADVANCEMENT[current.state]
+    : -1;
+  const candidateRank = isActiveRunState(candidate.state)
+    ? ACTIVE_STATE_ADVANCEMENT[candidate.state]
+    : -1;
+  if (candidateRank !== currentRank) {
+    return candidateRank > currentRank ? candidate : current;
+  }
+  return candidate;
+}
+
 async function fetchActiveRunsForState(
   api: MultiCrawlerApi,
   state: ActiveRunState,
@@ -117,9 +162,11 @@ export async function fetchActiveRunsSnapshot(
       if (!isActiveRunState(run.state)) {
         continue;
       }
-      // Later per-state results win for duplicate run_id entries; callers
-      // still get one deduped summary.
-      deduped.set(run.run_id, run);
+      const existing = deduped.get(run.run_id);
+      deduped.set(
+        run.run_id,
+        existing ? selectPreferredActiveRunSummary(existing, run) : run,
+      );
     }
   }
 

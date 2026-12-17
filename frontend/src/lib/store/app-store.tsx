@@ -14,6 +14,7 @@ import { describeError } from "@/lib/ipc/api";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import {
   fetchActiveRunsSnapshot,
+  selectPreferredActiveRunSummary,
   type ActiveRunsSnapshot,
 } from "./active-runs";
 import type {
@@ -80,10 +81,14 @@ export interface AppStoreState extends EventReducerState {
   subscriptionRetained: boolean;
   lastEvent: AppEvent | null;
   runSeq: Record<string, number>;
-  /** Monotonic local revision per run, bumped on events, snapshots, and
-   *  exclusion changes so older list_runs responses cannot overwrite newer
-   *  authoritative state. */
+  /** Monotonic local revision per run, bumped on every run mutation
+   *  (events, snapshots, commands, list/active refreshes, exclusions) so older
+   *  queries cannot overwrite newer authoritative state. */
   runEpochs: Record<string, number>;
+  /** Last runEpochs value produced by an applied runs_refreshed response, so
+   *  overlapping list refreshes in newer request generations still apply while
+   *  events/snapshots/commands remain protected. */
+  runRefreshEpochs: Record<string, number>;
   /** Highest applied list_runs request generation; older responses are ignored. */
   runsRefreshApplied: number;
   /** Per-request epoch baselines captured when a list_runs refresh starts. */
@@ -162,6 +167,7 @@ export const initialAppStoreState: AppStoreState = {
   lastEvent: null,
   runSeq: {},
   runEpochs: {},
+  runRefreshEpochs: {},
   runsRefreshApplied: 0,
   runsRefreshBaseEpochs: {},
   activeRunsRefreshApplied: 0,
@@ -315,7 +321,10 @@ function sameRunProgress(
     left.skipped === right.skipped &&
     left.excluded === right.excluded &&
     left.pages_per_second === right.pages_per_second &&
-    left.active_hosts === right.active_hosts
+    left.active_hosts === right.active_hosts &&
+    left.in_flight_requests === right.in_flight_requests &&
+    left.downloaded_bytes === right.downloaded_bytes &&
+    left.uploaded_bytes === right.uploaded_bytes
   );
 }
 
@@ -402,22 +411,45 @@ function mergeAuthoritativeRun(
  * after the request started are left untouched, unknown runs are added with
  * sanitized summaries, and terminal/excluded pending invariants are enforced.
  */
+interface MergeRefreshedResult {
+  runs: RunSummary[];
+  runEpochs: Record<string, number>;
+  runRefreshEpochs: Record<string, number>;
+}
+
 function mergeRefreshedRuns(
   existing: readonly RunSummary[],
   refreshed: readonly RunSummary[],
   excludedHosts: Record<string, string[]>,
   runEpochs: Record<string, number>,
   baseEpochs: Record<string, number>,
-): RunSummary[] {
+  refreshEpochs: Record<string, number>,
+): MergeRefreshedResult {
   let changed = false;
+  let nextRunEpochs = runEpochs;
+  let nextRefreshEpochs = refreshEpochs;
+  const protectedFromRefresh = (runId: string): boolean => {
+    const localEpoch = runEpochs[runId] ?? 0;
+    const baseEpoch = baseEpochs[runId] ?? 0;
+    if (localEpoch <= baseEpoch) {
+      return false;
+    }
+    // A previous runs_refreshed application in a newer generation may bump
+    // the epoch; only events/snapshots/commands/batch/active mutations protect.
+    return refreshEpochs[runId] !== localEpoch;
+  };
+  const recordRefresh = (runId: string): void => {
+    const nextEpoch = (nextRunEpochs[runId] ?? 0) + 1;
+    nextRunEpochs = { ...nextRunEpochs, [runId]: nextEpoch };
+    nextRefreshEpochs = { ...nextRefreshEpochs, [runId]: nextEpoch };
+  };
+
   const next = existing.map((run) => {
     const incomingRaw = refreshed.find((candidate) => candidate.run_id === run.run_id);
     if (!incomingRaw) {
       return run;
     }
-    const localEpoch = runEpochs[run.run_id] ?? 0;
-    const baseEpoch = baseEpochs[run.run_id] ?? 0;
-    if (localEpoch > baseEpoch) {
+    if (protectedFromRefresh(run.run_id)) {
       // A newer event/snapshot/command state arrived after this list request
       // started; do not let the older response overwrite it.
       return run;
@@ -431,15 +463,16 @@ function mergeRefreshedRuns(
       return run;
     }
     changed = true;
+    recordRefresh(run.run_id);
     return merged;
   });
+  const knownIds = new Set(existing.map((run) => run.run_id));
   for (const incomingRaw of refreshed) {
-    if (existing.some((run) => run.run_id === incomingRaw.run_id)) {
+    if (knownIds.has(incomingRaw.run_id)) {
       continue;
     }
-    const localEpoch = runEpochs[incomingRaw.run_id] ?? 0;
-    const baseEpoch = baseEpochs[incomingRaw.run_id] ?? 0;
-    if (localEpoch > baseEpoch) {
+    knownIds.add(incomingRaw.run_id);
+    if (protectedFromRefresh(incomingRaw.run_id)) {
       // An event for this not-yet-known run arrived after the list request
       // started; do not insert the older summary over that newer state.
       continue;
@@ -448,8 +481,13 @@ function mergeRefreshedRuns(
     next.push(
       sanitizeIncomingRun(incomingRaw, excludedHosts[incomingRaw.run_id] ?? []),
     );
+    recordRefresh(incomingRaw.run_id);
   }
-  return changed ? next : (existing as RunSummary[]);
+  return {
+    runs: changed ? next : (existing as RunSummary[]),
+    runEpochs: nextRunEpochs,
+    runRefreshEpochs: nextRefreshEpochs,
+  };
 }
 
 function batchCounts(runs: readonly RunSummary[]): Pick<
@@ -620,7 +658,17 @@ export function appStoreReducer(
         patternSetsError: null,
       };
     case "snapshot_loaded": {
+      const previousById = new Map(
+        state.runs.map((run) => [run.run_id, run]),
+      );
       const mergedRuns = mergeRunLists(action.runs, state.runs);
+      let runEpochs = state.runEpochs;
+      for (const run of mergedRuns) {
+        const previous = previousById.get(run.run_id);
+        if (!previous || !sameRunSummary(previous, run)) {
+          runEpochs = bumpRunEpoch(runEpochs, run.run_id);
+        }
+      }
       const patternSetsCurrent =
         action.patternSetsBaseRevision === state.patternSetsRevision;
       return {
@@ -638,6 +686,7 @@ export function appStoreReducer(
           ? action.patternSetsError
           : state.patternSetsError,
         runs: mergedRuns,
+        runEpochs,
         activeBatchId: deriveActiveBatchId(
           state.batches,
           mergedRuns,
@@ -1071,6 +1120,7 @@ export function appStoreReducer(
     case "batch_started": {
       const nextRuns = [...action.runs];
       let runs = state.runs;
+      let runEpochs = state.runEpochs;
       const persistedRuns: RunSummary[] = [];
       for (const incomingRaw of nextRuns) {
         const incoming = sanitizeIncomingRun(
@@ -1085,10 +1135,12 @@ export function appStoreReducer(
           persistedRuns.push(merged);
           if (!sameRunSummary(existing, merged)) {
             runs = upsertById(runs, "run_id", merged);
+            runEpochs = bumpRunEpoch(runEpochs, merged.run_id);
           }
         } else {
           persistedRuns.push(incoming);
           runs = upsertById(runs, "run_id", incoming);
+          runEpochs = bumpRunEpoch(runEpochs, incoming.run_id);
         }
       }
       const batch = buildBatchSummary(
@@ -1104,6 +1156,7 @@ export function appStoreReducer(
       return {
         ...state,
         runs,
+        runEpochs,
         batches,
         activeBatchId: action.batchId,
         batchProgress: withoutBatchProgress(
@@ -1153,13 +1206,15 @@ export function appStoreReducer(
           ? state.runsRefreshBaseEpochs[requestId]
           : undefined) ??
         state.runEpochs;
-      const runs = mergeRefreshedRuns(
+      const merged = mergeRefreshedRuns(
         state.runs,
         action.runs,
         state.excludedHosts,
         state.runEpochs,
         baseEpochs,
+        state.runRefreshEpochs,
       );
+      const runs = merged.runs;
       const nextApplied =
         requestId !== undefined && requestId > state.runsRefreshApplied
           ? requestId
@@ -1180,6 +1235,8 @@ export function appStoreReducer(
       return {
         ...state,
         runs,
+        runEpochs: merged.runEpochs,
+        runRefreshEpochs: merged.runRefreshEpochs,
         runsRefreshApplied: nextApplied,
         runsRefreshBaseEpochs: nextBaseEpochs,
         batches,
@@ -1227,11 +1284,17 @@ export function appStoreReducer(
         action.baseEpochs ?? state.activeRunsQueryBases[requestId] ?? state.runEpochs;
       let runs = state.runs;
       let runEpochs = state.runEpochs;
-      // Prefer the later summary when concurrent per-state queries return the
-      // same run_id with differing summaries.
+      // Prefer the more current/higher-progress/advanced-state summary when
+      // concurrent per-state queries return the same run_id.
       const incomingById = new Map<string, RunSummary>();
       for (const incoming of action.runs) {
-        incomingById.set(incoming.run_id, incoming);
+        const existingIncoming = incomingById.get(incoming.run_id);
+        incomingById.set(
+          incoming.run_id,
+          existingIncoming
+            ? selectPreferredActiveRunSummary(existingIncoming, incoming)
+            : incoming,
+        );
       }
       let runsChanged = false;
       for (const incomingRaw of incomingById.values()) {
@@ -1265,6 +1328,7 @@ export function appStoreReducer(
           runsChanged = true;
         }
       }
+      const removedRunIds = new Set<string>();
       if (action.complete) {
         // A complete active-state snapshot is authoritative: remove stale
         // active cache entries that are absent unless a newer event/command
@@ -1280,6 +1344,7 @@ export function appStoreReducer(
             const baseEpoch = baseEpochs[run.run_id] ?? 0;
             if (localEpoch <= baseEpoch) {
               runEpochs = bumpRunEpoch(runEpochs, run.run_id);
+              removedRunIds.add(run.run_id);
               removed = true;
               continue;
             }
@@ -1291,9 +1356,30 @@ export function appStoreReducer(
           runsChanged = true;
         }
       }
-      const batches = runsChanged
+      let batches = runsChanged
         ? syncBatchesWithRuns(state.batches, runs)
         : state.batches;
+      if (removedRunIds.size > 0) {
+        let batchesChanged = false;
+        const nextBatches = { ...batches };
+        for (const [batchId, batch] of Object.entries(batches)) {
+          if (!batch.runs.some((run) => removedRunIds.has(run.run_id))) {
+            continue;
+          }
+          const remaining = batch.runs.filter(
+            (run) => !removedRunIds.has(run.run_id),
+          );
+          nextBatches[batchId] = {
+            ...batch,
+            ...batchCounts(remaining),
+            runs: remaining,
+          };
+          batchesChanged = true;
+        }
+        if (batchesChanged) {
+          batches = nextBatches;
+        }
+      }
       const activeBatchId = deriveActiveBatchId(
         batches,
         runs,
@@ -1552,51 +1638,80 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [api]);
 
-  const activeRunsQueryRef = useRef<Promise<ActiveRunsSnapshot> | null>(null);
+  const activeRunsRunRef = useRef<Promise<ActiveRunsSnapshot> | null>(null);
+  const activeRunsTailRef = useRef<Promise<ActiveRunsSnapshot> | null>(null);
+  const activeRunsCoalesceRef = useRef(false);
 
-  const refreshActiveRuns = useCallback(async (): Promise<ActiveRunsSnapshot> => {
-    // Coalesce concurrent callers (bootstrap, resubscribe, Active runs view)
-    // so one active-state snapshot is in flight at a time.
-    if (activeRunsQueryRef.current) {
-      return activeRunsQueryRef.current;
-    }
-    const requestId = nextActiveRunsRequestId();
-    dispatch({ type: "active_runs_query_started", requestId });
-    const promise = (async (): Promise<ActiveRunsSnapshot> => {
-      try {
-        const result = await fetchActiveRunsSnapshot(api);
-        if (mountedRef.current) {
-          dispatch({
-            type: "active_runs_loaded",
-            requestId,
-            runs: result.runs,
-            complete: result.complete,
-            errors: result.errors,
-          });
+  const refreshActiveRuns = useCallback((): Promise<ActiveRunsSnapshot> => {
+    const execute = (): Promise<ActiveRunsSnapshot> => {
+      const requestId = nextActiveRunsRequestId();
+      dispatch({ type: "active_runs_query_started", requestId });
+      // Same-tick callers (bootstrap + initial view mount) share this query.
+      activeRunsCoalesceRef.current = true;
+      void Promise.resolve().then(() => {
+        activeRunsCoalesceRef.current = false;
+      });
+      const run = (async (): Promise<ActiveRunsSnapshot> => {
+        try {
+          const result = await fetchActiveRunsSnapshot(api);
+          if (mountedRef.current) {
+            dispatch({
+              type: "active_runs_loaded",
+              requestId,
+              runs: result.runs,
+              complete: result.complete,
+              errors: result.errors,
+            });
+          }
+          return result;
+        } catch (caught: unknown) {
+          const message = describeError(caught);
+          if (mountedRef.current) {
+            dispatch({
+              type: "active_runs_loaded",
+              requestId,
+              runs: [],
+              complete: false,
+              errors: [message],
+            });
+          }
+          return { runs: [], errors: [message], complete: false };
         }
-        return result;
-      } catch (caught: unknown) {
-        const message = describeError(caught);
-        if (mountedRef.current) {
-          dispatch({
-            type: "active_runs_loaded",
-            requestId,
-            runs: [],
-            complete: false,
-            errors: [message],
-          });
+      })();
+      const wrapped = run.finally(() => {
+        if (activeRunsRunRef.current === wrapped) {
+          activeRunsRunRef.current = null;
         }
-        return { runs: [], errors: [message], complete: false };
+      });
+      activeRunsRunRef.current = wrapped;
+      return wrapped;
+    };
+
+    const current = activeRunsRunRef.current;
+    if (current) {
+      if (activeRunsCoalesceRef.current) {
+        return current;
       }
-    })();
-    activeRunsQueryRef.current = promise;
-    try {
-      return await promise;
-    } finally {
-      if (activeRunsQueryRef.current === promise) {
-        activeRunsQueryRef.current = null;
+      // A later refresh/resubscribe/event request arrived while a query was
+      // in flight: queue one trailing follow-up snapshot and coalesce all
+      // further callers onto it.
+      if (activeRunsTailRef.current) {
+        return activeRunsTailRef.current;
       }
+      const tail = current.then(
+        () => {
+          activeRunsTailRef.current = null;
+          return execute();
+        },
+        () => {
+          activeRunsTailRef.current = null;
+          return execute();
+        },
+      );
+      activeRunsTailRef.current = tail;
+      return tail;
     }
+    return execute();
   }, [api]);
 
   const resubscribeEvents = useCallback(async () => {

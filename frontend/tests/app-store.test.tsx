@@ -1273,7 +1273,7 @@ describe("AppStore Stage 4 verification state", () => {
       requestId: 4,
       runId,
     });
-    expect(state.runSnapshotQueryBases[4]).toEqual({ runId, epoch: 0 });
+    expect(state.runSnapshotQueryBases[4]).toEqual({ runId, epoch: 1 });
     state = appStoreReducer(state, {
       type: "run_snapshot_query_failed",
       requestId: 4,
@@ -1300,7 +1300,7 @@ describe("AppStore Stage 4 verification state", () => {
     expect(run?.progress.done).toBe(77);
     expect(run?.pending_verification?.host).toBe(pendingLogin.host);
     expect(state.runSnapshotQueryBases[5]).toBeUndefined();
-    expect(state.runEpochs[runId]).toBe(1);
+    expect(state.runEpochs[runId]).toBe(2);
   });
 
   it("keeps command-origin snapshots authoritative without query fencing", () => {
@@ -1333,7 +1333,7 @@ describe("AppStore Stage 4 verification state", () => {
     expect(run?.output_dir).toBe("C:\\Runs\\command-finished");
     expect(run?.progress.done).toBe(88);
     expect(run?.pending_verification).toBeNull();
-    expect(state.runEpochs[runId]).toBe(2);
+    expect(state.runEpochs[runId]).toBe(3);
   });
 
   it("does not insert a stale list_runs summary over an event for an unknown run", () => {
@@ -1881,7 +1881,7 @@ describe("AppStore Stage 4 batch state", () => {
         ],
       },
     });
-    expect(accepted.runEpochs["accept-a"]).toBe(1);
+    expect(accepted.runEpochs["accept-a"]).toBe(2);
     expect(
       accepted.runs.find((run) => run.run_id === "accept-a")?.progress.done,
     ).toBe(44);

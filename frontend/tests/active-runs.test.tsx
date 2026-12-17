@@ -27,6 +27,7 @@ import {
 import {
   appStoreReducer,
   initialAppStoreState,
+  useAppStore,
 } from "@/lib/store/app-store";
 
 function progress(
@@ -1174,5 +1175,362 @@ describe("Active runs", () => {
     expect(
       await screen.findByRole("button", { name: "1 active run" }),
     ).toBeTruthy();
+  });
+
+  it("preserves newly started batch runs when a stale complete active snapshot arrives", () => {
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    const batchRun = makeRun({
+      run_id: "run-new-batch",
+      site_name: "New Batch Run",
+      state: "queued",
+      batch_id: "batch-new",
+    });
+    state = appStoreReducer(state, {
+      type: "batch_started",
+      batchId: "batch-new",
+      runs: [batchRun],
+      globalConcurrency: 4,
+    });
+    expect(state.runEpochs["run-new-batch"]).toBeGreaterThan(0);
+
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [],
+      complete: true,
+    });
+    expect(state.runs.some((run) => run.run_id === "run-new-batch")).toBe(true);
+    expect(
+      state.batches["batch-new"]?.runs.some(
+        (run) => run.run_id === "run-new-batch",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not let a stale complete active snapshot overwrite newer runs_refreshed progress", () => {
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "run_snapshot_loaded",
+      run: makeRun(
+        {
+          run_id: "run-refreshed-progress",
+          site_name: "Refreshed Progress Site",
+          state: "running",
+        },
+        { done: 1 },
+      ),
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "runs_refreshed",
+      requestId: 1,
+      runs: [
+        makeRun(
+          {
+            run_id: "run-refreshed-progress",
+            site_name: "Refreshed Progress Site",
+            state: "running",
+          },
+          { done: 25 },
+        ),
+      ],
+    });
+    expect(
+      state.runs.find((run) => run.run_id === "run-refreshed-progress")
+        ?.progress.done,
+    ).toBe(25);
+    expect(state.runEpochs["run-refreshed-progress"]).toBeGreaterThan(1);
+
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [
+        makeRun(
+          {
+            run_id: "run-refreshed-progress",
+            site_name: "Refreshed Progress Site",
+            state: "running",
+          },
+          { done: 2 },
+        ),
+      ],
+      complete: true,
+    });
+    expect(
+      state.runs.find((run) => run.run_id === "run-refreshed-progress")
+        ?.progress.done,
+    ).toBe(25);
+  });
+
+  it("reconciles cached batch members and counts when a complete active snapshot removes stale runs", () => {
+    const runA = makeRun({
+      run_id: "run-cached-batch-a",
+      site_name: "Cached Batch A",
+      state: "running",
+      batch_id: "batch-cached",
+    });
+    const runB = makeRun({
+      run_id: "run-cached-batch-b",
+      site_name: "Cached Batch B",
+      state: "running",
+      batch_id: "batch-cached",
+    });
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-cached",
+      runs: [runA, runB],
+      globalConcurrency: 4,
+    });
+    expect(state.batches["batch-cached"]?.active_runs).toBe(2);
+    expect(state.activeBatchId).toBe("batch-cached");
+
+    state = appStoreReducer(state, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [runB],
+      complete: true,
+    });
+    expect(state.runs.some((run) => run.run_id === "run-cached-batch-a")).toBe(
+      false,
+    );
+    const cachedAfterFirst = state.batches["batch-cached"];
+    expect(
+      cachedAfterFirst?.runs.some((run) => run.run_id === "run-cached-batch-a"),
+    ).toBe(false);
+    expect(
+      cachedAfterFirst?.runs.some((run) => run.run_id === "run-cached-batch-b"),
+    ).toBe(true);
+    expect(cachedAfterFirst?.active_runs).toBe(1);
+    expect(cachedAfterFirst?.total_runs).toBe(1);
+    expect(state.activeBatchId).toBe("batch-cached");
+
+    state = appStoreReducer(state, {
+      type: "active_runs_query_started",
+      requestId: 2,
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 2,
+      runs: [],
+      complete: true,
+    });
+    expect(state.runs.some((run) => run.run_id === "run-cached-batch-b")).toBe(
+      false,
+    );
+    expect(state.batches["batch-cached"]?.runs).toHaveLength(0);
+    expect(state.batches["batch-cached"]?.active_runs).toBe(0);
+    expect(state.activeBatchId).toBeNull();
+  });
+
+  it("prefers a running duplicate summary over a paused duplicate with equal progress", async () => {
+    const api = new MockApi();
+    const paused = makeRun(
+      {
+        run_id: "run-paused-running-duplicate",
+        site_name: "Paused Running Duplicate",
+        state: "paused",
+        pause_reason: "user",
+      },
+      { done: 4 },
+    );
+    const running = makeRun(
+      {
+        run_id: "run-paused-running-duplicate",
+        site_name: "Paused Running Duplicate",
+        state: "running",
+        pause_reason: null,
+      },
+      { done: 4 },
+    );
+    vi.spyOn(api, "listRuns").mockImplementation(
+      async (query?: ListRunsQuery): Promise<RunPage> => {
+        if (!query?.state) {
+          return { items: [], next_cursor: null };
+        }
+        if (query.state === "running") {
+          return { items: [running], next_cursor: null };
+        }
+        if (query.state === "paused") {
+          return { items: [paused], next_cursor: null };
+        }
+        return { items: [], next_cursor: null };
+      },
+    );
+    renderView(api);
+
+    const table = await screen.findByRole("table", { name: "Active runs" });
+    await waitFor(() => {
+      expect(within(table).getByText("Running")).toBeTruthy();
+    });
+    expect(within(table).queryByText("Paused")).toBeNull();
+    expect(within(table).getAllByText("Paused Running Duplicate")).toHaveLength(
+      1,
+    );
+
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "active_runs_query_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "active_runs_loaded",
+      requestId: 1,
+      runs: [paused, running],
+      complete: true,
+    });
+    expect(
+      state.runs.find(
+        (run) => run.run_id === "run-paused-running-duplicate",
+      )?.state,
+    ).toBe("running");
+  });
+
+  it("tracks telemetry-only RunProgress changes as run mutations", () => {
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "run_snapshot_loaded",
+      run: makeRun({
+        run_id: "run-telemetry-only",
+        site_name: "Telemetry Site",
+        state: "running",
+      }),
+    });
+    const epochBefore = state.runEpochs["run-telemetry-only"];
+    state = appStoreReducer(state, {
+      type: "runs_refreshed",
+      requestId: 1,
+      runs: [
+        makeRun(
+          {
+            run_id: "run-telemetry-only",
+            site_name: "Telemetry Site",
+            state: "running",
+          },
+          { downloaded_bytes: 1234, uploaded_bytes: 321, in_flight_requests: 2 },
+        ),
+      ],
+    });
+    const updated = state.runs.find(
+      (run) => run.run_id === "run-telemetry-only",
+    );
+    expect(updated?.progress.downloaded_bytes).toBe(1234);
+    expect(updated?.progress.uploaded_bytes).toBe(321);
+    expect(updated?.progress.in_flight_requests).toBe(2);
+    expect(state.runEpochs["run-telemetry-only"]).toBeGreaterThan(epochBefore);
+  });
+
+  it("queues one trailing active snapshot for requests during an in-flight query and coalesces same-tick callers", async () => {
+    const api = new MockApi();
+    const firstRun = makeRun({
+      run_id: "run-snapshot-first",
+      site_name: "First Snapshot Site",
+      state: "running",
+    });
+    const secondRun = makeRun({
+      run_id: "run-snapshot-second",
+      site_name: "Second Snapshot Site",
+      state: "running",
+    });
+    const thirdRun = makeRun({
+      run_id: "run-snapshot-third",
+      site_name: "Third Snapshot Site",
+      state: "running",
+    });
+    let resolveFirst!: (page: RunPage) => void;
+    let resolveSecond!: (page: RunPage) => void;
+    let resolveThird!: (page: RunPage) => void;
+    const firstDeferred = new Promise<RunPage>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const secondDeferred = new Promise<RunPage>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const thirdDeferred = new Promise<RunPage>((resolve) => {
+      resolveThird = resolve;
+    });
+    let runningCalls = 0;
+    vi.spyOn(api, "listRuns").mockImplementation(
+      async (query?: ListRunsQuery): Promise<RunPage> => {
+        if (!query?.state) {
+          return { items: [], next_cursor: null };
+        }
+        if (query.state === "running") {
+          runningCalls += 1;
+          if (runningCalls === 1) return firstDeferred;
+          if (runningCalls === 2) return secondDeferred;
+          return thirdDeferred;
+        }
+        return { items: [], next_cursor: null };
+      },
+    );
+    function RefreshProbe() {
+      const { state, refreshActiveRuns } = useAppStore();
+      return (
+        <div>
+          <span data-testid="sites">
+            {state.runs
+              .filter((run) => run.state === "running")
+              .map((run) => run.site_name)
+              .join(",")}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              void refreshActiveRuns();
+              void refreshActiveRuns();
+            }}
+          >
+            Refresh twice
+          </button>
+        </div>
+      );
+    }
+    render(
+      <Providers api={api}>
+        <RefreshProbe />
+      </Providers>,
+    );
+    await waitFor(() => {
+      expect(runningCalls).toBe(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh twice" }));
+    await act(async () => {
+      resolveFirst({ items: [firstRun], next_cursor: null });
+    });
+    await waitFor(() => {
+      expect(runningCalls).toBe(2);
+    });
+    await act(async () => {
+      resolveSecond({ items: [secondRun], next_cursor: null });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("sites").textContent).toBe(
+        "Second Snapshot Site",
+      );
+    });
+    expect(runningCalls).toBe(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh twice" }));
+    await waitFor(() => {
+      expect(runningCalls).toBe(3);
+    });
+    expect(runningCalls).toBe(3);
+    await act(async () => {
+      resolveThird({ items: [thirdRun], next_cursor: null });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("sites").textContent).toBe(
+        "Third Snapshot Site",
+      );
+    });
+    expect(runningCalls).toBe(3);
   });
 });
