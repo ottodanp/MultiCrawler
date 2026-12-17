@@ -1,7 +1,10 @@
 mod support;
 
 use multicrawler_client_lib::db::{AppDb, AppSettings, NewRunRecord};
-use multicrawler_crawler::{CrawlRunSpec, PauseReason, RunProgress, RunSnapshot, RunState};
+use multicrawler_crawler::{
+    CrawlRunSpec, PauseReason, PendingVerification, RunProgress, RunSnapshot, RunState,
+    VerificationOutcome, VerificationReason,
+};
 use support::{TempDir, site_input};
 
 fn root_spec() -> CrawlRunSpec {
@@ -417,4 +420,143 @@ async fn pause_reason_authority_and_resume_fencing_follow_contract() {
     assert_eq!(finished.state, RunState::Completed);
     assert_eq!(finished.progress.done, 5);
     assert_eq!(finished.last_event_seq, 8);
+}
+
+#[tokio::test]
+async fn verification_required_sets_awaiting_and_resolved_matches_pending_host() {
+    let temp = TempDir::new("db-verification-mirror");
+    let (db, run_id) = seeded_run(&temp).await;
+    let at = "2026-12-17T00:00:01.000Z";
+    assert!(
+        db.update_run_state_from_event(&run_id, 1, RunState::Running, None, None, at)
+            .await
+            .expect("running event")
+    );
+    let pending = PendingVerification {
+        host: "Mirror.Example.Test.".to_owned(),
+        origin: "https://mirror.example.test".to_owned(),
+        attempt: 1,
+        reason: VerificationReason::Challenge,
+    };
+    assert!(
+        db.update_run_verification_required(&run_id, 2, pending.clone())
+            .await
+            .expect("required event")
+    );
+    let stored = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(stored.state, RunState::AwaitingVerification);
+    assert_eq!(stored.pause_reason, None);
+    assert_eq!(stored.pending_verification, Some(pending.clone()));
+    assert_eq!(stored.last_event_seq, 2);
+
+    // A paused row that receives a newer VerificationRequired returns to
+    // awaiting_verification with no pause reason.
+    db.sync_run_snapshot(
+        &run_id,
+        RunSnapshot {
+            state: RunState::Paused,
+            pause_reason: Some(PauseReason::User),
+            error_summary: None,
+            progress: progress(0),
+            pending_verification: Some(pending.clone()),
+        },
+        at,
+    )
+    .await
+    .expect("paused snapshot");
+    assert!(
+        db.update_run_verification_required(&run_id, 3, pending.clone())
+            .await
+            .expect("required after pause")
+    );
+    let stored = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(stored.state, RunState::AwaitingVerification);
+    assert_eq!(stored.pause_reason, None);
+    assert_eq!(stored.pending_verification, Some(pending.clone()));
+    assert_eq!(stored.last_event_seq, 3);
+
+    // Stale and duplicate required events are ignored by the fence.
+    assert!(
+        !db.update_run_verification_required(&run_id, 3, pending.clone())
+            .await
+            .expect("stale required")
+    );
+    assert!(
+        !db.update_run_verification_required(&run_id, 2, pending.clone())
+            .await
+            .expect("older required")
+    );
+
+    // A non-failed resolution for another host advances the fence but does
+    // not clear the single pending record belonging to Mirror.Example.Test.
+    assert!(
+        db.update_run_verification_resolved(
+            &run_id,
+            4,
+            "other.example.test",
+            VerificationOutcome::Resumed,
+        )
+        .await
+        .expect("mismatched resolved")
+    );
+    let stored = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(stored.pending_verification, Some(pending.clone()));
+    assert_eq!(stored.state, RunState::AwaitingVerification);
+    assert_eq!(stored.last_event_seq, 4);
+
+    // Matching host normalization (case/trailing dot) clears pending.
+    assert!(
+        db.update_run_verification_resolved(
+            &run_id,
+            5,
+            "mirror.example.test",
+            VerificationOutcome::Skipped,
+        )
+        .await
+        .expect("matching resolved")
+    );
+    let stored = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(stored.pending_verification, None);
+    assert_eq!(stored.last_event_seq, 5);
+
+    // Failed keeps pending/attempt and advances the fence.
+    assert!(
+        db.update_run_verification_required(&run_id, 6, pending.clone())
+            .await
+            .expect("required before failure")
+    );
+    assert!(
+        db.update_run_verification_resolved(
+            &run_id,
+            7,
+            "mirror.example.test",
+            VerificationOutcome::Failed,
+        )
+        .await
+        .expect("failed resolution")
+    );
+    let stored = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(stored.pending_verification, Some(pending.clone()));
+    assert_eq!(stored.state, RunState::AwaitingVerification);
+    assert_eq!(stored.last_event_seq, 7);
+
+    // Terminal state ignores a newer VerificationRequired and clears pending.
+    assert!(
+        db.update_run_state_from_event(&run_id, 8, RunState::CompletedWithErrors, None, None, at,)
+            .await
+            .expect("terminal event")
+    );
+    let terminal = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(terminal.state, RunState::CompletedWithErrors);
+    assert_eq!(terminal.pending_verification, None);
+    assert_eq!(terminal.last_event_seq, 8);
+    assert!(
+        !db.update_run_verification_required(&run_id, 9, pending)
+            .await
+            .expect("terminal required ignored")
+    );
+    let unchanged = db.get_run(&run_id).await.expect("get").expect("row");
+    assert_eq!(unchanged.state, RunState::CompletedWithErrors);
+    assert_eq!(unchanged.pending_verification, None);
+    assert_eq!(unchanged.last_event_seq, 8);
 }

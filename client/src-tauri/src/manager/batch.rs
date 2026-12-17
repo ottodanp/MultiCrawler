@@ -477,6 +477,7 @@ impl RunManager {
             super::spawn_run_monitor(
                 self.inner.db.clone(),
                 self.inner.active.clone(),
+                self.inner.batch_progress_tx.clone(),
                 run_id,
                 handle,
                 generation,

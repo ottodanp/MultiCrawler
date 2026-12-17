@@ -434,10 +434,16 @@ pub(crate) fn reconcile_run(
     Ok(())
 }
 
+/// Transition a paused/interrupted row to running.
+///
+/// `reset_event_seq` is the documented exception to the monotonic direct
+/// transition fence: a fresh crawler store restarts event `seq` at 1, so the
+/// app-DB fence is reset to 0 in the same atomic update.
 pub(crate) fn mark_run_resumed(
     conn: &Connection,
     run_id: &str,
     at: &str,
+    reset_event_seq: bool,
 ) -> Result<bool, CmdError> {
     let changed = conn
         .execute(
@@ -445,11 +451,12 @@ pub(crate) fn mark_run_resumed(
                  state = 'running',
                  pause_reason = NULL,
                  error_summary = NULL,
+                 last_event_seq = CASE WHEN ?3 THEN 0 ELSE last_event_seq END,
                  started_at = COALESCE(started_at, ?2),
                  finished_at = NULL
              WHERE run_id = ?1
                AND state IN ('paused', 'interrupted')",
-            params![run_id, at],
+            params![run_id, at, i64::from(reset_event_seq)],
         )
         .map_err(storage_error)?;
     Ok(changed > 0)
@@ -457,8 +464,8 @@ pub(crate) fn mark_run_resumed(
 
 /// Restore a paused/interrupted app-DB row after a failed resume attempt.
 ///
-/// `last_event_seq` is intentionally left monotonic; only the direct state
-/// snapshot fields are restored.
+/// Restores the stored state, snapshot fields, and event fence so a failed
+/// fresh-store resume cannot lose its prior fence.
 pub(crate) fn restore_run_after_failed_resume(
     conn: &Connection,
     stored: &StoredRun,
@@ -479,7 +486,8 @@ pub(crate) fn restore_run_after_failed_resume(
              excluded = ?10, pages_per_second = ?11, active_hosts = ?12,
              pending_verification_json = ?13,
              started_at = ?14,
-             finished_at = ?15
+             finished_at = ?15,
+             last_event_seq = ?16
          WHERE run_id = ?1
            AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
         params![
@@ -498,6 +506,7 @@ pub(crate) fn restore_run_after_failed_resume(
             pending_json,
             stored.started_at.as_deref(),
             stored.finished_at.as_deref(),
+            i64::try_from(stored.last_event_seq).unwrap_or(i64::MAX),
         ],
     )
     .map_err(storage_error)?;
@@ -781,6 +790,9 @@ pub(crate) fn update_run_verification_required(
     let changed = conn
         .execute(
             "UPDATE runs SET
+                 state = 'awaiting_verification',
+                 pause_reason = NULL,
+                 finished_at = NULL,
                  pending_verification_json = ?2,
                  last_event_seq = ?3
              WHERE run_id = ?1
@@ -796,10 +808,52 @@ pub(crate) fn update_run_verification_resolved(
     conn: &Connection,
     run_id: &str,
     seq: u64,
-    _host: &str,
+    host: &str,
     outcome: VerificationOutcome,
 ) -> Result<bool, CmdError> {
-    let clear_pending = i64::from(outcome != VerificationOutcome::Failed);
+    // A run has at most one pending verification record. Non-failed
+    // resolutions only clear that record when the event host matches it;
+    // failed resolutions keep the record (and attempt) untouched while still
+    // advancing the event fence.
+    let clear_pending = if outcome == VerificationOutcome::Failed {
+        false
+    } else {
+        let current: Option<(String, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT state, pending_verification_json, last_event_seq
+                 FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((state_raw, pending_raw, last_seq)) = current else {
+            return Ok(false);
+        };
+        let state = RunState::parse(&state_raw).ok_or_else(|| {
+            storage_error(format!(
+                "invalid stored run state for {run_id}: {state_raw}"
+            ))
+        })?;
+        let last_seq = u64::try_from(last_seq.max(0)).unwrap_or(0);
+        if seq <= last_seq {
+            return Ok(false);
+        }
+        if state.is_terminal() {
+            true
+        } else {
+            match pending_raw {
+                None => true,
+                Some(raw) => match serde_json::from_str::<PendingVerification>(&raw) {
+                    Ok(pending) => {
+                        normalized_pending_host(&pending.host) == normalized_pending_host(host)
+                    }
+                    Err(_) => false,
+                },
+            }
+        }
+    };
+    let clear_pending = i64::from(clear_pending);
     let seq = i64::try_from(seq).unwrap_or(i64::MAX);
     let changed = conn
         .execute(

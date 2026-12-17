@@ -141,7 +141,14 @@ impl RunManager {
         // events pass the seq fence instead of being dropped against a stale
         // paused/interrupted row. Roll back to the stored state on failure.
         let at = now_timestamp();
-        let marked = self.inner.db.mark_run_resumed(run_id, &at).await?;
+        let has_run_db = run_dir.join("run.db").is_file();
+        let marked = if has_run_db {
+            self.inner.db.mark_run_resumed(run_id, &at).await?
+        } else {
+            // Fresh crawler store restarts event seq at 1; reset the app-DB
+            // fence so the restarted events pass the seq fence.
+            self.inner.db.mark_run_resumed_fresh(run_id, &at).await?
+        };
         if !marked {
             return Err(CmdError {
                 code: "invalid_state_transition".to_owned(),
@@ -151,7 +158,7 @@ impl RunManager {
         }
         self.notify_batch_progress(run_id);
 
-        let handle_result = if run_dir.join("run.db").is_file() {
+        let handle_result = if has_run_db {
             CrawlRun::resume(
                 &run_dir,
                 spec,
@@ -205,6 +212,7 @@ impl RunManager {
         spawn_run_monitor(
             self.inner.db.clone(),
             self.inner.active.clone(),
+            self.inner.batch_progress_tx.clone(),
             run_id.to_owned(),
             handle.clone(),
             generation,
@@ -261,12 +269,12 @@ impl RunManager {
                 .cancel()
                 .await
                 .map_err(|error| CmdError::from(error).with_field("run_id"))?;
-            self.remove_active(run_id);
             let at = now_timestamp();
             self.inner
                 .db
                 .sync_run_snapshot(run_id, snapshot, &at)
                 .await?;
+            self.remove_active(run_id);
             self.notify_batch_progress(run_id);
             return self.get_run(run_id).await;
         }
@@ -349,6 +357,7 @@ impl RunManager {
         spawn_run_monitor(
             self.inner.db.clone(),
             self.inner.active.clone(),
+            self.inner.batch_progress_tx.clone(),
             run_id.to_owned(),
             handle.clone(),
             generation,
@@ -357,12 +366,12 @@ impl RunManager {
             .cancel()
             .await
             .map_err(|error| CmdError::from(error).with_field("run_id"))?;
-        self.remove_active(run_id);
         let at = now_timestamp();
         self.inner
             .db
             .sync_run_snapshot(run_id, snapshot, &at)
             .await?;
+        self.remove_active(run_id);
         self.notify_batch_progress(run_id);
         self.get_run(run_id).await
     }

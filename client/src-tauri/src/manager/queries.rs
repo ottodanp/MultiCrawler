@@ -121,6 +121,7 @@ impl RunManager {
         run_id: &str,
         host: &str,
     ) -> Result<SubdomainRecord, CmdError> {
+        let _lifecycle_guard = self.inner.start_lock.lock().await;
         let stored = self.stored_run_or_not_found(run_id).await?;
         let run_id = stored.run_id.trim();
         let Some(handle) = self.active_handle(run_id) else {
@@ -140,11 +141,13 @@ impl RunManager {
         // The crawler supervisor has already acknowledged closing any visible
         // verification browser; clear the app-DB pending record for this host
         // synchronously so the follow-up command sees a closed verification
-        // flow without waiting for event-pump delivery.
+        // flow without waiting for event-pump delivery. Lifecycle locking
+        // prevents a concurrent verification snapshot sync from restoring it.
         self.inner
             .db
             .clear_pending_verification_for_host(run_id, host)
             .await?;
+        self.notify_batch_progress(run_id);
         Ok(record)
     }
 }

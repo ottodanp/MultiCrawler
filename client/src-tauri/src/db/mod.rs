@@ -380,7 +380,17 @@ impl AppDb {
     pub async fn mark_run_resumed(&self, run_id: &str, at: &str) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
         let at = at.to_owned();
-        self.call(move |connection| runs::mark_run_resumed(connection, &run_id, &at))
+        self.call(move |connection| runs::mark_run_resumed(connection, &run_id, &at, false))
+            .await
+    }
+
+    /// Resume a fresh-store run: the new crawler store restarts event seq at 1,
+    /// so reset the app-DB event fence to 0 in the same transition. This is
+    /// the documented exception to monotonic direct client transitions.
+    pub async fn mark_run_resumed_fresh(&self, run_id: &str, at: &str) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let at = at.to_owned();
+        self.call(move |connection| runs::mark_run_resumed(connection, &run_id, &at, true))
             .await
     }
 

@@ -2144,3 +2144,166 @@ async fn shutdown_dispatches_pause_to_every_active_run_within_bound() {
         assert_eq!(summary.pause_reason, Some(PauseReason::AppClose));
     }
 }
+
+#[tokio::test]
+async fn fresh_store_resume_resets_high_event_fence_for_restarted_seq() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.fencefresh.test";
+    override_hosts(&server, &[host]);
+    server.set_page(host, "/", "<html>fresh fence reset</html>");
+    let temp = TempDir::new("fresh-fence-reset");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let (_site_id, run_id, run_dir) = seed_fresh_store_run(
+        &fixture,
+        "Fresh Fence Reset",
+        host,
+        port,
+        "2026-12-17T00:00:00.000Z",
+    )
+    .await;
+    manager
+        .db()
+        .update_run_state_from_event(
+            &run_id,
+            500,
+            RunState::Interrupted,
+            None,
+            Some("high fence"),
+            "2026-12-17T00:00:02.000Z",
+        )
+        .await
+        .expect("raise event fence");
+    let stored = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored read")
+        .expect("stored row");
+    assert_eq!(stored.last_event_seq, 500);
+    let resumed = manager.resume_run(&run_id).await.expect("fresh resume");
+    assert!(matches!(
+        resumed.state,
+        RunState::Queued | RunState::Running
+    ));
+    let final_run = wait_for_terminal(manager, &run_id).await;
+    assert_eq!(final_run.state, RunState::Completed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let stored = manager
+            .db()
+            .get_run(&run_id)
+            .await
+            .expect("stored read")
+            .expect("stored row");
+        if stored.state.is_terminal()
+            && stored.pending_verification.is_none()
+            && stored.last_event_seq > 0
+        {
+            assert!(
+                stored.last_event_seq < 500,
+                "fresh store seq restarted at 1 must replace the old fence: {}",
+                stored.last_event_seq
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fresh resumed events did not apply through reset fence: {stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(run_dir.join("run.db").is_file());
+}
+
+#[tokio::test]
+async fn cancel_active_sync_failure_keeps_active_entry_for_terminal_overlay() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.cancelfail.test";
+    override_hosts(&server, &[host]);
+    server.set_page_with_delay(
+        host,
+        "/",
+        "<html>slow cancel failure</html>",
+        Duration::from_millis(1500),
+    );
+    let temp = TempDir::new("cancel-sync-failure");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let site = manager
+        .db()
+        .save_site(http_site("Cancel Sync Failure", host, port, "/"))
+        .await
+        .expect("save site");
+    let started = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start run");
+    let run_id = started.run.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.requests_for_host(host).is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "request not seen");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let connection = Connection::open(&fixture.db_path).expect("open raw app db");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_cancel_sync
+                 BEFORE UPDATE OF state ON runs
+                 WHEN NEW.state = 'cancelled'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'forced cancel sync failure');
+                 END;",
+            )
+            .expect("create failing trigger");
+    }
+    let error = manager
+        .cancel_run(&run_id)
+        .await
+        .expect_err("triggered sync failure surfaces error");
+    assert_eq!(error.code, "storage_error", "{error:?}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let live = manager
+        .get_run(&run_id)
+        .await
+        .expect("live terminal overlay");
+    assert_eq!(live.state, RunState::Cancelled);
+    let stale = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored read")
+        .expect("stored row");
+    assert!(
+        !stale.state.is_terminal(),
+        "app DB sync failed; active terminal handle must be retained instead: {stale:?}"
+    );
+    {
+        let connection = Connection::open(&fixture.db_path).expect("open raw app db");
+        connection
+            .execute_batch("DROP TRIGGER fail_cancel_sync;")
+            .expect("drop failing trigger");
+    }
+    // The retained active terminal handle lets a later command persist the
+    // terminal snapshot and clear the active entry.
+    let pause_error = manager
+        .pause_run(&run_id)
+        .await
+        .expect_err("terminal pause rejected after syncing snapshot");
+    assert_eq!(pause_error.code, "invalid_state_transition");
+    let recovered = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored read")
+        .expect("stored row");
+    assert_eq!(recovered.state, RunState::Cancelled);
+    assert_eq!(recovered.pending_verification, None);
+    assert!(manager.shutdown().await.is_ok());
+}

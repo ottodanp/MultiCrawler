@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use multicrawler_crawler::{
     CrawlHandle, LogPage, PendingVerification, RequestGate, RunConfigSnapshot, RunEvent,
-    RunProgress, RunReader, RunState,
+    RunProgress, RunReader, RunSnapshot, RunState,
 };
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
@@ -397,9 +397,50 @@ fn run_not_found(run_id: &str) -> CmdError {
     CmdError::not_found(Some("run_id"), format!("Run not found: {run_id}"))
 }
 
+async fn commit_monitor_terminal_snapshot(
+    db: &AppDb,
+    batch_progress_tx: &mpsc::UnboundedSender<Vec<String>>,
+    run_id: &str,
+    snapshot: RunSnapshot,
+    finished_at: &str,
+) -> bool {
+    match db.sync_run_snapshot(run_id, snapshot, finished_at).await {
+        Ok(()) => {
+            let _ = batch_progress_tx.send(vec![run_id.to_owned()]);
+            true
+        }
+        Err(error) => {
+            eprintln!("failed to sync terminal snapshot for run {run_id}: {error}");
+            // Keep the active entry so the terminal handle remains visible for
+            // overlays and later sync.
+            false
+        }
+    }
+}
+
+async fn commit_monitor_failed_run(
+    db: &AppDb,
+    batch_progress_tx: &mpsc::UnboundedSender<Vec<String>>,
+    run_id: &str,
+    message: &str,
+    finished_at: &str,
+) -> bool {
+    match db.mark_run_failed(run_id, message, finished_at).await {
+        Ok(()) => {
+            let _ = batch_progress_tx.send(vec![run_id.to_owned()]);
+            true
+        }
+        Err(error) => {
+            eprintln!("failed to mark run {run_id} failed: {error}");
+            false
+        }
+    }
+}
+
 pub(super) fn spawn_run_monitor(
     db: AppDb,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    batch_progress_tx: mpsc::UnboundedSender<Vec<String>>,
     monitor_run_id: String,
     handle: CrawlHandle,
     generation: u64,
@@ -416,6 +457,7 @@ pub(super) fn spawn_run_monitor(
         };
         if is_current {
             let wait_error_message = wait_result.as_ref().err().map(ToString::to_string);
+            let mut remove_active = true;
             match handle.snapshot().await {
                 Ok(snapshot) => {
                     // Non-terminal paused snapshots are checkpointed by the
@@ -423,41 +465,49 @@ pub(super) fn spawn_run_monitor(
                     // `app_close`), and their state changes are mirrored from
                     // events; only terminal snapshots are finalized here.
                     if snapshot.state.is_terminal() {
-                        if let Err(error) = db
-                            .sync_run_snapshot(&monitor_run_id, snapshot, &finished_at)
-                            .await
-                        {
-                            eprintln!(
-                                "failed to sync terminal snapshot for run {monitor_run_id}: {error}"
-                            );
-                        }
+                        remove_active = commit_monitor_terminal_snapshot(
+                            &db,
+                            &batch_progress_tx,
+                            &monitor_run_id,
+                            snapshot,
+                            &finished_at,
+                        )
+                        .await;
                     } else if let Some(message) = wait_error_message
                         && snapshot.state != RunState::Paused
-                        && let Err(sync_error) = db
-                            .mark_run_failed(&monitor_run_id, &message, &finished_at)
-                            .await
                     {
-                        eprintln!("failed to mark run {monitor_run_id} failed: {sync_error}");
+                        remove_active = commit_monitor_failed_run(
+                            &db,
+                            &batch_progress_tx,
+                            &monitor_run_id,
+                            &message,
+                            &finished_at,
+                        )
+                        .await;
                     }
                 }
                 Err(error) => {
                     let message = wait_error_message.unwrap_or_else(|| error.to_string());
-                    if let Err(sync_error) = db
-                        .mark_run_failed(&monitor_run_id, &message, &finished_at)
-                        .await
-                    {
-                        eprintln!("failed to mark run {monitor_run_id} failed: {sync_error}");
-                    }
+                    remove_active = commit_monitor_failed_run(
+                        &db,
+                        &batch_progress_tx,
+                        &monitor_run_id,
+                        &message,
+                        &finished_at,
+                    )
+                    .await;
                 }
             }
-            let mut map = active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map
-                .get(&monitor_run_id)
-                .is_some_and(|run| run.generation == generation)
-            {
-                map.remove(&monitor_run_id);
+            if remove_active {
+                let mut map = active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&monitor_run_id)
+                    .is_some_and(|run| run.generation == generation)
+                {
+                    map.remove(&monitor_run_id);
+                }
             }
         }
     });
@@ -675,5 +725,134 @@ fn emit_events_to(subscriber: &Mutex<SubscriberSlot>, events: Vec<AppEvent>) {
                 slot.channel = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod monitor_notification_tests {
+    use std::fs;
+
+    use multicrawler_crawler::{CrawlRunSpec, RunProgress, RunSnapshot, RunState};
+    use rusqlite::Connection;
+
+    use super::*;
+    use crate::db::{AppDb, AppSettings, NewBatchRecord, NewRunRecord};
+
+    fn seeded_record(db_path: &std::path::Path, run_id: &str, batch_id: &str) -> NewRunRecord {
+        let spec = CrawlRunSpec {
+            root_url: "https://one.monitornotify.test/".to_owned(),
+            ..CrawlRunSpec::default()
+        };
+        NewRunRecord {
+            run_id: run_id.to_owned(),
+            batch_id: batch_id.to_owned(),
+            site_id: uuid::Uuid::now_v7().to_string(),
+            site_name: "Monitor Notify".to_owned(),
+            root_url: spec.root_url.clone(),
+            registrable_domain: "monitornotify.test".to_owned(),
+            output_dir: db_path
+                .parent()
+                .expect("db parent")
+                .join("run")
+                .to_string_lossy()
+                .into_owned(),
+            config: spec.snapshot().expect("config snapshot"),
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            batch_global_concurrency: 8,
+            update_global_concurrency: None,
+        }
+    }
+
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("multicrawler-{label}-{}", uuid::Uuid::now_v7()))
+    }
+
+    #[tokio::test]
+    async fn monitor_helpers_notify_batch_progress_only_after_successful_writes() {
+        let root = temp_root("monitor-notify");
+        let db_path = root.join("app-data").join("app.db");
+        let db = AppDb::open(&db_path).expect("open app db");
+        db.set_app_settings(AppSettings {
+            output_root: root.join("outputs").to_string_lossy().into_owned(),
+            global_concurrency: 8,
+        })
+        .await
+        .expect("settings");
+        let batch_id = uuid::Uuid::now_v7().to_string();
+        let terminal_run = uuid::Uuid::now_v7().to_string();
+        let failed_run = uuid::Uuid::now_v7().to_string();
+        db.insert_batch(NewBatchRecord {
+            batch_id: batch_id.clone(),
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            global_concurrency: 8,
+            update_global_concurrency: None,
+            runs: vec![
+                seeded_record(&db_path, &terminal_run, &batch_id),
+                seeded_record(&db_path, &failed_run, &batch_id),
+            ],
+        })
+        .await
+        .expect("insert batch");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<String>>();
+
+        let synced = commit_monitor_terminal_snapshot(
+            &db,
+            &tx,
+            &terminal_run,
+            RunSnapshot {
+                state: RunState::Completed,
+                pause_reason: None,
+                error_summary: None,
+                progress: RunProgress::default(),
+                pending_verification: None,
+            },
+            "2026-12-17T00:00:05.000Z",
+        )
+        .await;
+        assert!(synced, "terminal snapshot commits");
+        assert_eq!(
+            rx.try_recv().expect("terminal notification"),
+            vec![terminal_run.clone()]
+        );
+        let stored = db
+            .get_run(&terminal_run)
+            .await
+            .expect("stored read")
+            .expect("stored row");
+        assert_eq!(stored.state, RunState::Completed);
+        assert_eq!(stored.pending_verification, None);
+
+        // A failed direct DB write keeps the active entry and must not claim
+        // terminal progress until a later snapshot sync succeeds.
+        {
+            let connection = Connection::open(&db_path).expect("open raw app db");
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_monitor_mark_failed
+                     BEFORE UPDATE OF state ON runs
+                     WHEN NEW.state = 'failed'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'forced monitor failure write');
+                     END;",
+                )
+                .expect("create failing trigger");
+        }
+        let failed = commit_monitor_failed_run(
+            &db,
+            &tx,
+            &failed_run,
+            "simulated wait failure",
+            "2026-12-17T00:00:06.000Z",
+        )
+        .await;
+        assert!(!failed, "failed direct write signals retention");
+        assert!(rx.try_recv().is_err(), "failed write must not notify");
+        let stored = db
+            .get_run(&failed_run)
+            .await
+            .expect("stored read")
+            .expect("stored row");
+        assert!(!stored.state.is_terminal());
+        let _ = fs::remove_dir_all(&root);
     }
 }

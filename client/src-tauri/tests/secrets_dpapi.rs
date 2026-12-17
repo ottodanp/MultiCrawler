@@ -878,3 +878,124 @@ async fn secret_storage_rejects_junctioned_cookies_directory_for_read_write_and_
         valid_blob
     );
 }
+
+#[tokio::test]
+async fn secret_storage_rejects_junctioned_local_data_root() {
+    let temp = TempDir::new("dpapi-root-junction");
+    let outside = temp.join("outside-root");
+    fs::create_dir_all(&outside).expect("outside root");
+    fs::write(outside.join("marker.txt"), b"outside marker").expect("outside marker");
+    let junction_root = temp.join("junction-root");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction_root)
+        .arg(&outside)
+        .status()
+        .expect("run mklink");
+    if !status.success() {
+        return;
+    }
+    let db_path = temp.join("app-data").join("app.db");
+    let db = AppDb::open(&db_path).expect("open app db");
+    db.set_app_settings(AppSettings {
+        output_root: temp.join("outputs").to_string_lossy().into_owned(),
+        global_concurrency: 8,
+    })
+    .await
+    .expect("settings");
+    let manager = RunManager::new_with_local_data(
+        db,
+        RequestGate::new(8),
+        Arc::new(RecordingOpener) as Arc<dyn FolderOpener>,
+        junction_root,
+    );
+    let site = manager
+        .db()
+        .save_site(site_input(
+            "Root Junction Site",
+            "https://rootjunction.example.test/",
+        ))
+        .await
+        .expect("save site");
+    let write_error = manager
+        .set_cookie_header(&site.site_id, "sid=CANARY-ROOT-JUNCTION")
+        .await
+        .expect_err("junctioned local data root rejects writes");
+    assert_eq!(write_error.code, "storage_error", "{write_error:?}");
+    let status_error = manager
+        .get_session_status(&site.site_id)
+        .await
+        .expect_err("junctioned local data root rejects reads");
+    assert_eq!(status_error.code, "storage_error", "{status_error:?}");
+    let read_error = manager
+        .secrets()
+        .read_cookie_header(&site.site_id)
+        .expect_err("junctioned local data root rejects decrypt reads");
+    assert_eq!(read_error.code, "storage_error", "{read_error:?}");
+    let clear_error = manager
+        .clear_cookie_header(&site.site_id)
+        .await
+        .expect_err("junctioned local data root rejects clears");
+    assert_eq!(clear_error.code, "storage_error", "{clear_error:?}");
+    assert!(!outside.join("secrets").exists());
+    assert!(!outside.join("browser-profiles").exists());
+    assert_eq!(
+        fs::read(outside.join("marker.txt")).expect("outside marker intact"),
+        b"outside marker"
+    );
+}
+
+#[tokio::test]
+async fn secret_storage_rejects_junctioned_secrets_root_for_read_write_and_clear() {
+    let temp = TempDir::new("dpapi-secrets-root-junction");
+    let fixture = setup_secret_manager(&temp).await;
+    let manager = &fixture.manager;
+    let outside = temp.join("outside-secrets-root");
+    fs::create_dir_all(&outside).expect("outside secrets root");
+    fs::write(outside.join("marker.txt"), b"outside secrets marker").expect("outside marker");
+    fs::create_dir_all(&fixture.local_data_root).expect("local data root");
+    let secrets_dir = fixture.local_data_root.join("secrets");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&secrets_dir)
+        .arg(&outside)
+        .status()
+        .expect("run mklink");
+    if !status.success() {
+        return;
+    }
+    let site = manager
+        .db()
+        .save_site(site_input(
+            "Secrets Root Junction Site",
+            "https://secretsrootjunction.example.test/",
+        ))
+        .await
+        .expect("save site");
+    let write_error = manager
+        .set_cookie_header(&site.site_id, "sid=CANARY-SECRETS-ROOT-JUNCTION")
+        .await
+        .expect_err("junctioned secrets root rejects writes");
+    assert_eq!(write_error.code, "storage_error", "{write_error:?}");
+    let status_error = manager
+        .get_session_status(&site.site_id)
+        .await
+        .expect_err("junctioned secrets root rejects reads");
+    assert_eq!(status_error.code, "storage_error", "{status_error:?}");
+    let read_error = manager
+        .secrets()
+        .read_cookie_header(&site.site_id)
+        .expect_err("junctioned secrets root rejects decrypt reads");
+    assert_eq!(read_error.code, "storage_error", "{read_error:?}");
+    let clear_error = manager
+        .clear_cookie_header(&site.site_id)
+        .await
+        .expect_err("junctioned secrets root rejects clears");
+    assert_eq!(clear_error.code, "storage_error", "{clear_error:?}");
+    assert!(!outside.join("cookies").exists());
+    assert!(!outside.join(format!("{}.dpapi", site.site_id)).exists());
+    assert_eq!(
+        fs::read(outside.join("marker.txt")).expect("outside marker intact"),
+        b"outside secrets marker"
+    );
+}

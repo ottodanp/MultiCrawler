@@ -215,7 +215,7 @@ impl SecretStore {
                 return Err(CmdError::storage(Some(&base), error.to_string()));
             }
         };
-        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        if is_reparse_or_symlink(&base_meta) || !base_meta.is_dir() {
             return Err(CmdError::storage(
                 Some(&base),
                 "browser profile root must be a regular directory",
@@ -239,8 +239,8 @@ impl SecretStore {
                 return Err(CmdError::storage(Some(&candidate), error.to_string()));
             }
         };
-        if meta.file_type().is_symlink() {
-            // Remove only the link entry itself, never its target.
+        if is_reparse_or_symlink(&meta) {
+            // Remove only the link/junction entry itself, never its target.
             remove_reparse_entry(&candidate)?;
             return Ok(());
         }
@@ -269,7 +269,7 @@ impl SecretStore {
             .map_err(|error| CmdError::storage(Some(&self.root), error.to_string()))?;
         let root_meta = fs::symlink_metadata(&self.root)
             .map_err(|error| CmdError::storage(Some(&self.root), error.to_string()))?;
-        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
             return Err(CmdError::storage(
                 Some(&self.root),
                 "local data root must be a regular directory",
@@ -281,7 +281,7 @@ impl SecretStore {
         for component in ["secrets", "cookies"] {
             current.push(component);
             match fs::symlink_metadata(&current) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
+                Ok(metadata) if is_reparse_or_symlink(&metadata) => {
                     return Err(CmdError::storage(
                         Some(&current),
                         "secret storage path must not be a reparse point",
@@ -331,7 +331,7 @@ impl SecretStore {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(CmdError::storage(Some(&self.root), error.to_string())),
         };
-        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
             return Err(CmdError::storage(
                 Some(&self.root),
                 "local data root must be a regular directory",
@@ -349,7 +349,7 @@ impl SecretStore {
                     return Err(CmdError::storage(Some(&current), error.to_string()));
                 }
             };
-            if metadata.file_type().is_symlink() {
+            if is_reparse_or_symlink(&metadata) {
                 return Err(CmdError::storage(
                     Some(&current),
                     "secret storage path must not be a reparse point",
@@ -450,6 +450,22 @@ fn is_site_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Default MultiCrawler local data directory: `%LOCALAPPDATA%\MultiCrawler`.

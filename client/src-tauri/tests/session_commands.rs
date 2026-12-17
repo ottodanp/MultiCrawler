@@ -976,6 +976,77 @@ async fn excluding_pending_host_clears_pending_and_rejects_followup_commands() {
 }
 
 #[tokio::test]
+async fn exclude_serializes_with_concurrent_begin_verification_and_clears_pending() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let root_host = "root.verifyexclude2.test";
+    let challenge_host = "challenge.verifyexclude2.test";
+    register_host(&server, root_host);
+    register_host(&server, challenge_host);
+    server.set_page(
+        root_host,
+        "/",
+        &format!("<html><a href=\"http://{challenge_host}:{port}/challenge\">challenge</a></html>"),
+    );
+    set_challenge(&server, challenge_host, "/challenge");
+    let gateway = FakeGateway::new();
+    register_gateway("verifyexclude2.test", &gateway);
+    let temp = TempDir::new("session-exclude-race");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let site = manager
+        .db()
+        .save_site(site_input(
+            "Verify Exclude Race",
+            &format!("http://{root_host}:{port}/"),
+        ))
+        .await
+        .expect("save site");
+    let (capture, channel) = EventCapture::new();
+    manager.subscribe_events(channel);
+    let started = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start run");
+    let run_id = started.run.run_id.clone();
+    wait_for_required(&capture, &run_id, 1).await;
+    wait_for_stored_pending(manager, &run_id, Some(1)).await;
+    let (begin_result, exclude_result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            manager.begin_verification(&run_id),
+            manager.exclude_subdomain(&run_id, challenge_host)
+        )
+    })
+    .await
+    .expect("begin/exclude must not deadlock");
+    let excluded = exclude_result.expect("exclude succeeds under lifecycle lock");
+    assert_eq!(excluded.host, challenge_host);
+    match begin_result {
+        Ok(()) => {}
+        Err(error) => assert_eq!(error.code, "invalid_state_transition", "{error:?}"),
+    }
+    assert!(!gateway.is_open());
+    let stored = manager
+        .db()
+        .get_run(&run_id)
+        .await
+        .expect("stored read")
+        .expect("stored row");
+    assert!(
+        stored.pending_verification.is_none(),
+        "concurrent exclude must leave pending cleared: {stored:?}"
+    );
+    let summary = manager.get_run(&run_id).await.expect("run summary");
+    assert_eq!(summary.pending_verification, None);
+    let finished = wait_for_terminal(manager, &run_id).await;
+    assert_eq!(finished.state, RunState::Completed);
+    assert_eq!(finished.pending_verification, None);
+}
+
+#[tokio::test]
 async fn pause_preserves_pending_and_resume_reeimits_required_without_increment() {
     let server = TestServer::start().await;
     let port = server.addr().port();
