@@ -7,16 +7,19 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod browser;
 mod clock;
 pub mod config;
 mod cookies;
 pub mod error;
 pub mod events;
 pub mod extract;
+pub mod flags;
 pub mod frontier;
 pub mod gate;
 pub mod http;
 pub mod outputs;
+pub mod paths;
 pub mod robots;
 mod run;
 pub mod run_dir;

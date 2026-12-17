@@ -19,6 +19,26 @@ pub const MAX_DEPTH: u32 = 50;
 pub const MAX_PAGES: u32 = 1_000_000;
 /// Maximum pattern length in bytes for flag pattern sets.
 pub const MAX_PATTERN_BYTES: usize = 2048;
+/// Maximum literal patterns in one pattern set.
+pub const MAX_LITERAL_PATTERNS_PER_SET: usize = 250;
+/// Maximum regex patterns in one pattern set.
+pub const MAX_REGEX_PATTERNS_PER_SET: usize = 100;
+/// Compiled regex size limit in bytes; bounds regex NFA/DFA memory.
+pub(crate) const MAX_REGEX_COMPILED_BYTES: usize = 1024 * 1024;
+
+/// Compile a Rust regex with the crate's bounded compiled-size limit.
+pub(crate) fn compile_bounded_regex(
+    field: &str,
+    pattern: &str,
+) -> Result<regex::Regex, CrawlError> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_COMPILED_BYTES)
+        .dfa_size_limit(MAX_REGEX_COMPILED_BYTES)
+        .build()
+        .map_err(|error| {
+            invalid_config(field, format!("pattern is not a valid Rust regex: {error}"))
+        })
+}
 
 /// JavaScript rendering mode for a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -56,6 +76,27 @@ pub enum PatternKind {
     Regex,
 }
 
+impl PatternKind {
+    /// Snake-case kind name matching the contract wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Literal => "literal",
+            Self::Regex => "regex",
+        }
+    }
+
+    /// Parse a snake-case pattern kind.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "literal" => Some(Self::Literal),
+            "regex" => Some(Self::Regex),
+            _ => None,
+        }
+    }
+}
+
 /// One flag pattern in a pattern set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Pattern {
@@ -86,9 +127,7 @@ impl Pattern {
             ));
         }
         if self.kind == PatternKind::Regex {
-            regex::Regex::new(&self.pattern).map_err(|error| {
-                invalid_config(field, format!("pattern is not a valid Rust regex: {error}"))
-            })?;
+            compile_bounded_regex(field, &self.pattern)?;
         }
         Ok(())
     }
@@ -115,7 +154,7 @@ impl PatternSet {
         self.validate_with_prefix("")
     }
 
-    fn validate_with_prefix(&self, prefix: &str) -> Result<(), CrawlError> {
+    pub(crate) fn validate_with_prefix(&self, prefix: &str) -> Result<(), CrawlError> {
         let field = |suffix: &str| join_field(prefix, suffix);
         if self.name.trim().is_empty() {
             return Err(invalid_config(
@@ -127,6 +166,26 @@ impl PatternSet {
             return Err(invalid_config(
                 &field("patterns"),
                 "pattern set must contain at least one pattern",
+            ));
+        }
+        let literal_count = self
+            .patterns
+            .iter()
+            .filter(|pattern| pattern.kind == PatternKind::Literal)
+            .count();
+        if literal_count > MAX_LITERAL_PATTERNS_PER_SET {
+            return Err(invalid_config(
+                &field("patterns"),
+                format!(
+                    "pattern set must not exceed {MAX_LITERAL_PATTERNS_PER_SET} literal patterns"
+                ),
+            ));
+        }
+        let regex_count = self.patterns.len() - literal_count;
+        if regex_count > MAX_REGEX_PATTERNS_PER_SET {
+            return Err(invalid_config(
+                &field("patterns"),
+                format!("pattern set must not exceed {MAX_REGEX_PATTERNS_PER_SET} regex patterns"),
             ));
         }
         for (index, pattern) in self.patterns.iter().enumerate() {
@@ -352,12 +411,16 @@ impl fmt::Debug for RunSecrets {
 
 fn validate_url_patterns(field: &str, patterns: &[String]) -> Result<(), CrawlError> {
     for (index, pattern) in patterns.iter().enumerate() {
-        regex::Regex::new(pattern).map_err(|error| {
-            invalid_config(
-                field,
-                format!("pattern at index {index} is not a valid Rust regex: {error}"),
-            )
-        })?;
+        regex::RegexBuilder::new(pattern)
+            .size_limit(MAX_REGEX_COMPILED_BYTES)
+            .dfa_size_limit(MAX_REGEX_COMPILED_BYTES)
+            .build()
+            .map_err(|error| {
+                invalid_config(
+                    field,
+                    format!("pattern at index {index} is not a valid Rust regex: {error}"),
+                )
+            })?;
     }
     Ok(())
 }

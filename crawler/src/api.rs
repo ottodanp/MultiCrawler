@@ -4,7 +4,7 @@
 //! and return a typed [`CrawlError::NotImplemented`] until wired.
 
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -456,7 +456,12 @@ impl CrawlHandle {
         emit_data_changed(
             &self.inner.store,
             &self.inner.emitter,
-            vec![DataKind::Subdomains, DataKind::Links],
+            vec![
+                DataKind::Subdomains,
+                DataKind::Links,
+                DataKind::Matches,
+                DataKind::Files,
+            ],
         )
         .await?;
         Ok(outcome.record)
@@ -523,14 +528,12 @@ impl CrawlHandle {
 
     /// Query flag matches and scan coverage.
     pub async fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
-        let _ = query;
-        Err(stub("CrawlHandle::matches"))
+        self.inner.store.query_matches(query)
     }
 
     /// List committed files under `saved/` or `mirror/`.
     pub async fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
-        let _ = directory;
-        Err(stub("CrawlHandle::files"))
+        self.inner.store.list_files(directory)
     }
 
     /// Query persisted run logs oldest-to-newest within a cursor page.
@@ -540,34 +543,13 @@ impl CrawlHandle {
 }
 
 fn remove_pending_artifact(run_dir: &Path, relative_path: &str) -> Result<(), CrawlError> {
-    let relative = Path::new(relative_path);
-    if relative.is_absolute()
-        || relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(CrawlError::Storage {
-            path: Some(relative.to_path_buf()),
-            message: "unsafe pending artifact path".to_owned(),
-        });
-    }
-    let target = run_dir.join(relative);
-    match std::fs::remove_file(&target) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CrawlError::Storage {
-            path: Some(target),
-            message: error.to_string(),
-        }),
-    }
+    crate::outputs::safe_fs::remove_relative_file(run_dir, relative_path)
 }
 
 /// Read-only access to a run directory's `run.db` without an active supervisor.
 #[derive(Debug, Clone)]
 pub struct RunReader {
+    run_dir: PathBuf,
     db_path: PathBuf,
 }
 
@@ -583,7 +565,10 @@ impl RunReader {
         }
         let connection = open_read_connection(&db_path)?;
         queries::load_run(&connection)?;
-        Ok(Self { db_path })
+        Ok(Self {
+            run_dir: run_dir.to_path_buf(),
+            db_path,
+        })
     }
 
     /// Return the persisted run snapshot.
@@ -612,14 +597,14 @@ impl RunReader {
 
     /// Query persisted flag matches and scan coverage.
     pub fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
-        let _ = query;
-        Err(stub("RunReader::matches"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::query_matches(&connection, &query)
     }
 
     /// List committed files under `saved/` or `mirror/`.
     pub fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
-        let _ = directory;
-        Err(stub("RunReader::files"))
+        let connection = open_read_connection(&self.db_path)?;
+        crate::outputs::files::list_files(&self.run_dir, &connection, directory)
     }
 
     /// Query persisted run logs oldest-to-newest within a cursor page.

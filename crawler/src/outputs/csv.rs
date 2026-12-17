@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 
-use crate::api::{ExclusionReason, LinkRow};
+use crate::api::{ExclusionReason, LinkRow, MatchRow};
 use crate::error::CrawlError;
 use crate::events::LogEntry;
 
@@ -140,9 +140,19 @@ pub fn write_log_atomic(destination: &Path, entries: &[LogEntry]) -> Result<(), 
     })
 }
 
-/// Write an empty (or future row-bearing) matches JSONL atomically.
-pub fn write_matches_jsonl_atomic(destination: &Path) -> Result<(), CrawlError> {
-    write_atomic(destination, |_file| Ok(()))
+/// Write `flags/matches.jsonl` atomically with the contract row fields.
+pub fn write_matches_jsonl_atomic(destination: &Path, rows: &[MatchRow]) -> Result<(), CrawlError> {
+    use std::io::Write as _;
+
+    write_atomic(destination, |file| {
+        for row in rows {
+            serde_json::to_writer(&mut *file, row)
+                .map_err(|error| storage_error(destination, error))?;
+            file.write_all(b"\n")
+                .map_err(|error| storage_error(destination, error))?;
+        }
+        Ok(())
+    })
 }
 
 fn storage_error(path: &Path, error: impl std::fmt::Display) -> CrawlError {

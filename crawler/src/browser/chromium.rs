@@ -1,0 +1,760 @@
+//! `chromiumoxide`-backed browser gateway with request interception, pacing
+//! extension, settle protocol, dialog dismissal, and download/permission denial.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::browser::{
+    PermissionDescriptor, PermissionSetting, SetDownloadBehaviorBehavior,
+    SetDownloadBehaviorParams, SetPermissionParams,
+};
+use chromiumoxide::cdp::browser_protocol::fetch::{
+    ContinueRequestParams, EventRequestPaused, FailRequestParams,
+};
+use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
+use chromiumoxide::cdp::browser_protocol::page::{
+    EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
+};
+use futures_util::StreamExt;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
+use url::Url;
+use uuid::Uuid;
+
+use super::{
+    BoxFuture, BrowserGateway, BrowserRenderError, BrowserRequest, BrowserRequestPolicy,
+    BrowserResourceType, InstalledBrowser, InterceptDecision, RenderOutcome, RenderRequest,
+    RequestPolicyDecision, SETTLE_HARD_CAP_MS, SETTLE_QUIET_WINDOW_MS,
+};
+
+/// Seed/merge profile preferences that disable browser password storage and
+/// autofill before the first launch, preserving unrelated existing settings.
+pub fn prepare_profile_preferences(profile_dir: &Path) -> Result<(), String> {
+    use serde_json::{Map, Value, json};
+
+    let default_dir = profile_dir.join("Default");
+    std::fs::create_dir_all(&default_dir).map_err(|error| {
+        format!(
+            "failed to create profile directory {}: {error}",
+            default_dir.display()
+        )
+    })?;
+    let preferences_path = default_dir.join("Preferences");
+    let mut root = match std::fs::read(&preferences_path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(_) | Err(_) => json!({}),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(format!(
+                "failed to read profile Preferences at {}: {error}",
+                preferences_path.display()
+            ));
+        }
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err("profile Preferences root is not an object".to_owned());
+    };
+    root_obj.insert("credentials_enable_service".to_owned(), Value::Bool(false));
+    root_obj.insert("credentials_enable_autofill".to_owned(), Value::Bool(false));
+    let autofill = root_obj
+        .entry("autofill".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !autofill.is_object() {
+        *autofill = Value::Object(Map::new());
+    }
+    if let Some(autofill_obj) = autofill.as_object_mut() {
+        autofill_obj.insert("enabled".to_owned(), Value::Bool(false));
+        autofill_obj.insert("profile_enabled".to_owned(), Value::Bool(false));
+    }
+    let profile = root_obj
+        .entry("profile".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !profile.is_object() {
+        *profile = Value::Object(Map::new());
+    }
+    if let Some(profile_obj) = profile.as_object_mut() {
+        profile_obj.insert("password_manager_enabled".to_owned(), Value::Bool(false));
+        profile_obj.insert(
+            "password_manager_leak_detection".to_owned(),
+            Value::Bool(false),
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(&root)
+        .map_err(|error| format!("failed to serialize profile Preferences: {error}"))?;
+    let temp_path = default_dir.join(format!(".Preferences.tmp-{}", Uuid::now_v7()));
+    std::fs::write(&temp_path, bytes).map_err(|error| {
+        format!(
+            "failed to write temporary profile Preferences at {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    if let Err(error) = std::fs::rename(&temp_path, &preferences_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to replace profile Preferences at {}: {error}",
+            preferences_path.display()
+        ));
+    }
+    Ok(())
+}
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(25);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTLE_POLL_INTERVAL_MS: u64 = 100;
+
+/// Run the bounded interception/robots decision under the non-pacing settle
+/// budget, then await any per-origin pacing without that wall-clock budget.
+async fn decide_request_with_budget(
+    policy: &(dyn BrowserRequestPolicy + '_),
+    request: BrowserRequest,
+    non_pacing_budget: Duration,
+) -> Result<InterceptDecision, BrowserRenderError> {
+    if non_pacing_budget.is_zero() {
+        return Err(BrowserRenderError::Timeout(
+            "render non-pacing settle budget exceeded while waiting for request policy".to_owned(),
+        ));
+    }
+    let quick = match tokio::time::timeout(non_pacing_budget, policy.quick_decision(request)).await
+    {
+        Ok(decision) => decision,
+        Err(_) => {
+            return Err(BrowserRenderError::Timeout(
+                "render non-pacing settle budget exceeded while waiting for request policy"
+                    .to_owned(),
+            ));
+        }
+    };
+    match quick {
+        RequestPolicyDecision::Decided(decision) => Ok(decision),
+        RequestPolicyDecision::Pace(plan) => Ok(policy.await_pacing(plan).await),
+    }
+}
+
+struct BrowserSession {
+    browser: Browser,
+    handler_task: JoinHandle<()>,
+    _profile_guard: OwnedMutexGuard<()>,
+}
+
+static PROFILE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+
+fn profile_lock_for(profile_dir: &Path) -> Arc<AsyncMutex<()>> {
+    let key = profile_dir.to_string_lossy().to_ascii_lowercase();
+    let locks = PROFILE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
+}
+
+/// Headless Chromium-family gateway using an installed browser and dedicated
+/// persistent profile directory.
+pub struct ChromiumGateway {
+    installation: InstalledBrowser,
+    profile_dir: PathBuf,
+    session: AsyncMutex<Option<BrowserSession>>,
+    profile_lock: Arc<AsyncMutex<()>>,
+}
+
+impl std::fmt::Debug for ChromiumGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromiumGateway")
+            .field("kind", &self.installation.kind)
+            .field("executable", &self.installation.executable)
+            .field("profile_dir", &self.profile_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChromiumGateway {
+    /// Create a gateway that launches the supplied browser on first render.
+    #[must_use]
+    pub fn new(installation: InstalledBrowser, profile_dir: PathBuf) -> Self {
+        let profile_lock = profile_lock_for(&profile_dir);
+        Self {
+            installation,
+            profile_dir,
+            session: AsyncMutex::new(None),
+            profile_lock,
+        }
+    }
+
+    async fn launch_session(
+        &self,
+        profile_guard: OwnedMutexGuard<()>,
+    ) -> Result<BrowserSession, BrowserRenderError> {
+        std::fs::create_dir_all(&self.profile_dir).map_err(|error| {
+            BrowserRenderError::LaunchFailed(format!(
+                "failed to create browser profile directory {}: {error}",
+                self.profile_dir.display()
+            ))
+        })?;
+        prepare_profile_preferences(&self.profile_dir).map_err(BrowserRenderError::LaunchFailed)?;
+        let mut builder = BrowserConfig::builder()
+            .chrome_executable(&self.installation.executable)
+            .user_data_dir(&self.profile_dir)
+            .new_headless_mode()
+            .enable_request_intercept()
+            .disable_cache()
+            .launch_timeout(LAUNCH_TIMEOUT)
+            .request_timeout(COMMAND_TIMEOUT)
+            .arg("block-new-web-contents")
+            .arg("disable-save-password-bubble")
+            // chromiumoxide's default args include `--disable-features=TranslateUI`;
+            // its ArgsBuilder merges duplicate keys, so these values append without
+            // dropping TranslateUI.
+            .arg((
+                "disable-features",
+                "PasswordManagerOnboarding,AutofillServerCommunication",
+            ))
+            .arg("no-first-run");
+        for raw_arg in super::test_launch_args() {
+            let raw_arg = raw_arg.strip_prefix("--").unwrap_or(&raw_arg).to_owned();
+            if let Some((key, value)) = raw_arg.split_once('=') {
+                builder = builder.arg((key, value));
+            } else {
+                builder = builder.arg(raw_arg);
+            }
+        }
+        let config = builder.build().map_err(BrowserRenderError::LaunchFailed)?;
+        let (browser, mut handler) =
+            tokio::time::timeout(Duration::from_secs(30), Browser::launch(config))
+                .await
+                .map_err(|_| {
+                    BrowserRenderError::LaunchFailed(format!(
+                        "launching {} timed out",
+                        self.installation.version_label()
+                    ))
+                })?
+                .map_err(|error| {
+                    BrowserRenderError::LaunchFailed(format!(
+                        "failed to launch {}: {error}",
+                        self.installation.version_label()
+                    ))
+                })?;
+        let handler_task = tokio::spawn(async move {
+            while let Some(result) = handler.next().await {
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+        // Deny downloads and common permissions for every page in this profile.
+        let _ = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            browser.execute(SetDownloadBehaviorParams::new(
+                SetDownloadBehaviorBehavior::Deny,
+            )),
+        )
+        .await;
+        for permission in [
+            "geolocation",
+            "notifications",
+            "camera",
+            "microphone",
+            "clipboard-read",
+            "clipboard-write",
+            "midi",
+            "background-sync",
+            "persistent-storage",
+        ] {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                browser.execute(SetPermissionParams::new(
+                    PermissionDescriptor::new(permission),
+                    PermissionSetting::Denied,
+                )),
+            )
+            .await;
+        }
+        Ok(BrowserSession {
+            browser,
+            handler_task,
+            _profile_guard: profile_guard,
+        })
+    }
+
+    async fn render_in_session(
+        session: &mut BrowserSession,
+        request: RenderRequest<'_>,
+    ) -> Result<RenderOutcome, BrowserRenderError> {
+        let browser = &session.browser;
+        let requested_url = request.url.clone();
+        let policy = request.policy;
+        let page = command(
+            "opening page",
+            COMMAND_TIMEOUT,
+            browser.new_page("about:blank"),
+        )
+        .await?;
+        let main_frame_id = tokio::time::timeout(Duration::from_secs(2), page.mainframe())
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .flatten();
+        let request_paused = match command(
+            "registering interception listener",
+            COMMAND_TIMEOUT,
+            page.event_listener::<EventRequestPaused>(),
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(error);
+            }
+        };
+        let dialogs = match command(
+            "registering dialog listener",
+            COMMAND_TIMEOUT,
+            page.event_listener::<EventJavascriptDialogOpening>(),
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(error);
+            }
+        };
+        tokio::pin!(request_paused);
+        tokio::pin!(dialogs);
+
+        let nav_page = page.clone();
+        let target = request.url.to_string();
+        let mut navigation_task = tokio::spawn(async move {
+            nav_page
+                .goto(target)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let mut navigation_done = false;
+        let mut navigation_error: Option<(String, Instant)> = None;
+        let blocked_top_url: Arc<Mutex<Option<Url>>> = Arc::new(Mutex::new(None));
+        let mut request_stream_closed = false;
+        let mut dialog_stream_closed = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(SETTLE_POLL_INTERVAL_MS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        let started = Instant::now();
+        let quiet_window = Duration::from_millis(SETTLE_QUIET_WINDOW_MS);
+        let hard_cap = Duration::from_millis(SETTLE_HARD_CAP_MS);
+        let mut saw_dom_ready = false;
+        let mut last_length = 0_usize;
+        let mut last_change: Option<Instant> = None;
+        let mut saw_any_content = false;
+        let mut settled = false;
+        let mut terminal_error: Option<BrowserRenderError> = None;
+
+        loop {
+            tokio::select! {
+                result = &mut navigation_task, if !navigation_done => {
+                    navigation_done = true;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(message)) => {
+                            navigation_error = Some((message, Instant::now()));
+                        }
+                        Err(join_error) => {
+                            navigation_error = Some((format!("navigation task failed: {join_error}"), Instant::now()));
+                        }
+                    }
+                }
+                event = request_paused.next(), if !request_stream_closed => {
+                    let Some(event) = event else {
+                        request_stream_closed = true;
+                        continue;
+                    };
+                    let Ok(url) = Url::parse(&event.request.url) else {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            page.execute(FailRequestParams::new(
+                                event.request_id.clone(),
+                                ErrorReason::BlockedByClient,
+                            )),
+                        ).await;
+                        continue;
+                    };
+                    let is_document = matches!(event.resource_type, ResourceType::Document);
+                    let is_navigation = is_document
+                        && main_frame_id.as_ref().is_none_or(|main| *main == event.frame_id);
+                    let browser_request = BrowserRequest {
+                        url: url.clone(),
+                        is_navigation,
+                        is_redirect: event.redirected_request_id.is_some(),
+                        method: event.request.method.clone(),
+                        resource_type: map_resource_type(&event.resource_type),
+                    };
+                    let extension = Duration::from_millis(policy.settle_extension_ms());
+                    let non_pacing_elapsed = started.elapsed().saturating_sub(extension);
+                    let remaining_budget = hard_cap.saturating_sub(non_pacing_elapsed);
+                    let decision = match decide_request_with_budget(
+                        policy.as_ref(),
+                        browser_request,
+                        remaining_budget,
+                    )
+                    .await
+                    {
+                        Ok(decision) => decision,
+                        Err(error) => {
+                            terminal_error = Some(error);
+                            break;
+                        }
+                    };
+                    match decision {
+                        InterceptDecision::Allow => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                page.execute(ContinueRequestParams::new(event.request_id.clone())),
+                            ).await;
+                        }
+                        InterceptDecision::Block { .. } => {
+                            if is_navigation
+                                && let Ok(mut slot) = blocked_top_url.lock()
+                            {
+                                *slot = Some(url);
+                            }
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                page.execute(FailRequestParams::new(
+                                    event.request_id.clone(),
+                                    ErrorReason::BlockedByClient,
+                                )),
+                            ).await;
+                        }
+                    }
+                }
+                dialog = dialogs.next(), if !dialog_stream_closed => {
+                    if dialog.is_none() {
+                        dialog_stream_closed = true;
+                        continue;
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        page.execute(HandleJavaScriptDialogParams::new(false)),
+                    ).await;
+                }
+                _ = tick.tick() => {
+                    if session.handler_task.is_finished() {
+                        terminal_error = Some(BrowserRenderError::Crashed(
+                            "browser process exited during render".to_owned(),
+                        ));
+                        break;
+                    }
+                    if let Some(url) = blocked_top_url.lock().ok().and_then(|slot| slot.clone()) {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                        navigation_task.abort();
+                        return Ok(RenderOutcome {
+                            dom: String::new(),
+                            final_url: url,
+                            top_level_blocked: true,
+                        });
+                    }
+                    if let Some((message, at)) = &navigation_error
+                        && at.elapsed() >= Duration::from_millis(300)
+                    {
+                        terminal_error = Some(BrowserRenderError::Failed(message.clone()));
+                        break;
+                    }
+                    let state_expression = "(document.readyState || '') + '|' + \
+                        (document.documentElement ? document.documentElement.outerHTML.length : 0)";
+                    if let Ok(Ok(evaluation)) = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        page.evaluate(state_expression),
+                    ).await
+                        && let Ok(state) = evaluation.into_value::<String>()
+                    {
+                        let mut parts = state.splitn(2, '|');
+                        let ready = parts.next().unwrap_or_default();
+                        let length = parts.next().and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+                        if matches!(ready, "interactive" | "complete") {
+                            saw_dom_ready = true;
+                        }
+                        if length > 0 {
+                            saw_any_content = true;
+                            if Some(length) != Some(last_length) || last_change.is_none() {
+                                last_length = length;
+                                last_change = Some(Instant::now());
+                            }
+                        }
+                    }
+                    if saw_dom_ready
+                        && saw_any_content
+                        && let Some(change) = last_change
+                        && change.elapsed() >= quiet_window
+                    {
+                        settled = true;
+                        break;
+                    }
+                    let extension = Duration::from_millis(policy.settle_extension_ms());
+                    let effective_elapsed = started.elapsed().saturating_sub(extension);
+                    if effective_elapsed >= hard_cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        navigation_task.abort();
+        if let Some(error) = terminal_error {
+            let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+            return Err(error);
+        }
+        if !settled && !saw_any_content {
+            let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+            return Err(BrowserRenderError::Timeout(format!(
+                "render settle cap reached without content for {requested_url}"
+            )));
+        }
+        let dom = match tokio::time::timeout(Duration::from_secs(3), page.content()).await {
+            Ok(Ok(dom)) => dom,
+            Ok(Err(error)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(BrowserRenderError::Failed(format!(
+                    "failed to extract rendered DOM: {error}"
+                )));
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(BrowserRenderError::Timeout(
+                    "timed out extracting rendered DOM".to_owned(),
+                ));
+            }
+        };
+        let final_url = tokio::time::timeout(Duration::from_secs(2), page.url())
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .flatten()
+            .and_then(|value| Url::parse(&value).ok())
+            .unwrap_or(requested_url);
+        let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+        Ok(RenderOutcome {
+            dom,
+            final_url,
+            top_level_blocked: false,
+        })
+    }
+}
+
+impl BrowserGateway for ChromiumGateway {
+    fn browser_version(&self) -> Option<String> {
+        Some(self.installation.version_label())
+    }
+
+    fn render<'a>(
+        &'a self,
+        request: RenderRequest<'a>,
+    ) -> BoxFuture<'a, Result<RenderOutcome, BrowserRenderError>> {
+        Box::pin(async move {
+            let mut guard = self.session.lock().await;
+            if let Some(existing) = guard.as_ref()
+                && existing.handler_task.is_finished()
+            {
+                if let Some(dead) = guard.take() {
+                    dead.handler_task.abort();
+                }
+                return Err(BrowserRenderError::Crashed(
+                    "browser process exited before render".to_owned(),
+                ));
+            }
+            if guard.is_none() {
+                let profile_guard = self.profile_lock.clone().lock_owned().await;
+                *guard = Some(self.launch_session(profile_guard).await?);
+            }
+            let session = guard.as_mut().expect("session launched");
+            let result = Self::render_in_session(session, request).await;
+            let handler_finished = session.handler_task.is_finished();
+            if handler_finished && !matches!(result, Err(BrowserRenderError::Crashed(_))) {
+                if let Some(dead) = guard.take() {
+                    dead.handler_task.abort();
+                }
+                return Err(BrowserRenderError::Crashed(
+                    "browser handler exited during render".to_owned(),
+                ));
+            }
+            if matches!(result, Err(BrowserRenderError::Crashed(_)))
+                && let Some(dead) = guard.take()
+            {
+                dead.handler_task.abort();
+            }
+            result
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserRenderError>> {
+        Box::pin(async move {
+            let mut guard = self.session.lock().await;
+            if let Some(mut session) = guard.take() {
+                let close_result =
+                    tokio::time::timeout(CLOSE_TIMEOUT, session.browser.close()).await;
+                if matches!(&close_result, Ok(Ok(_))) {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), session.browser.wait()).await;
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(3), &mut session.handler_task).await;
+                session.handler_task.abort();
+                return match close_result {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(error)) => Err(BrowserRenderError::Failed(format!(
+                        "browser close failed: {error}"
+                    ))),
+                    Err(_) => Err(BrowserRenderError::Timeout(
+                        "browser close timed out".to_owned(),
+                    )),
+                };
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Drop for ChromiumGateway {
+    fn drop(&mut self) {
+        // Dropping the session kills the Chromium child process automatically
+        // through chromiumoxide's kill-on-drop child handle.
+        if let Ok(mut guard) = self.session.try_lock()
+            && let Some(session) = guard.take()
+        {
+            session.handler_task.abort();
+        }
+    }
+}
+
+fn map_resource_type(resource_type: &ResourceType) -> BrowserResourceType {
+    match resource_type {
+        ResourceType::Document => BrowserResourceType::Document,
+        ResourceType::Stylesheet => BrowserResourceType::Stylesheet,
+        ResourceType::Script => BrowserResourceType::Script,
+        ResourceType::Image => BrowserResourceType::Image,
+        ResourceType::Font => BrowserResourceType::Font,
+        ResourceType::Xhr | ResourceType::Fetch => BrowserResourceType::Xhr,
+        _ => BrowserResourceType::Other,
+    }
+}
+
+async fn command<T, E: std::fmt::Display>(
+    label: &str,
+    duration: Duration,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, BrowserRenderError> {
+    match tokio::time::timeout(duration, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(BrowserRenderError::Failed(format!("{label}: {error}"))),
+        Err(_) => Err(BrowserRenderError::Timeout(format!("{label} timed out"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use url::Url;
+
+    use super::{BrowserRenderError, decide_request_with_budget};
+    use crate::browser::{
+        BoxFuture, BrowserRequest, BrowserRequestPolicy, BrowserResourceType, InterceptDecision,
+        RequestPacingPlan, RequestPolicyDecision,
+    };
+
+    struct BudgetProbePolicy {
+        quick_wait: Duration,
+        pacing_wait: Option<Duration>,
+    }
+
+    impl BrowserRequestPolicy for BudgetProbePolicy {
+        fn decide<'a>(&'a self, _request: BrowserRequest) -> BoxFuture<'a, InterceptDecision> {
+            Box::pin(async { InterceptDecision::Allow })
+        }
+
+        fn quick_decision<'a>(
+            &'a self,
+            request: BrowserRequest,
+        ) -> BoxFuture<'a, RequestPolicyDecision> {
+            let quick_wait = self.quick_wait;
+            let pacing_wait = self.pacing_wait;
+            Box::pin(async move {
+                if !quick_wait.is_zero() {
+                    tokio::time::sleep(quick_wait).await;
+                }
+                match pacing_wait {
+                    Some(delay) => RequestPolicyDecision::Pace(RequestPacingPlan {
+                        url: request.url,
+                        host: "example.test".to_owned(),
+                        origin: "http://example.test".to_owned(),
+                        delay,
+                        is_navigation: false,
+                        is_redirect: false,
+                    }),
+                    None => RequestPolicyDecision::Decided(InterceptDecision::Allow),
+                }
+            })
+        }
+
+        fn await_pacing<'a>(&'a self, plan: RequestPacingPlan) -> BoxFuture<'a, InterceptDecision> {
+            Box::pin(async move {
+                tokio::time::sleep(plan.delay).await;
+                InterceptDecision::Allow
+            })
+        }
+    }
+
+    fn request() -> BrowserRequest {
+        BrowserRequest {
+            url: Url::parse("http://example.test/asset.png").expect("url"),
+            is_navigation: false,
+            is_redirect: false,
+            method: "GET".to_owned(),
+            resource_type: BrowserResourceType::Image,
+        }
+    }
+
+    #[tokio::test]
+    async fn pacing_wait_longer_than_non_pacing_budget_still_completes() {
+        let policy = BudgetProbePolicy {
+            quick_wait: Duration::ZERO,
+            pacing_wait: Some(Duration::from_millis(180)),
+        };
+        let started = Instant::now();
+        let decision = decide_request_with_budget(&policy, request(), Duration::from_millis(40))
+            .await
+            .expect("pacing wait must not be killed by non-pacing budget");
+        assert_eq!(decision, InterceptDecision::Allow);
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "pacing wait must be honored in full, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_policy_decision_remains_bounded_by_non_pacing_budget() {
+        let policy = BudgetProbePolicy {
+            quick_wait: Duration::from_millis(500),
+            pacing_wait: None,
+        };
+        let started = Instant::now();
+        let error = decide_request_with_budget(&policy, request(), Duration::from_millis(30))
+            .await
+            .expect_err("quick policy decision should time out");
+        assert!(matches!(error, BrowserRenderError::Timeout(_)));
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "quick decision timeout should be prompt, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+}

@@ -62,6 +62,26 @@ pub fn clear_test_host_overrides() {
     }
 }
 
+/// Build a no-proxy HTTP client honoring registered loopback fixture overrides.
+#[doc(hidden)]
+pub fn build_test_http_client() -> Result<reqwest::Client, CrawlError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(USER_AGENT);
+    if let Some(overrides) = TEST_HOST_OVERRIDES.get()
+        && let Ok(map) = overrides.read()
+    {
+        for (host, addr) in map.iter() {
+            builder = builder.resolve(host, *addr);
+        }
+    }
+    builder.build().map_err(|error| CrawlError::Storage {
+        path: None,
+        message: format!("failed to build test HTTP client: {error}"),
+    })
+}
+
 /// Per-attempt timeout configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpTimeouts {

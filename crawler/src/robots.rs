@@ -168,7 +168,7 @@ impl RobotsLoader {
         store: &Store,
         gate: &RequestGate,
     ) -> Result<RobotsRules, CrawlError> {
-        self.rules_for_inner(url, store, gate, None).await
+        self.rules_for_inner(url, store, Some(gate), None).await
     }
 
     /// Fetch rules while honoring the run's per-origin pacing clock.
@@ -183,7 +183,26 @@ impl RobotsLoader {
         self.rules_for_inner(
             url,
             store,
-            gate,
+            Some(gate),
+            Some((pacer, Duration::from_millis(request_delay_ms))),
+        )
+        .await
+    }
+
+    /// Fetch rules during an active browser render that already holds one
+    /// global request slot; skips acquiring a second global permit while
+    /// preserving per-origin pacing.
+    pub(crate) async fn rules_for_render_paced(
+        &self,
+        url: &Url,
+        store: &Store,
+        pacer: &OriginPacer,
+        request_delay_ms: u64,
+    ) -> Result<RobotsRules, CrawlError> {
+        self.rules_for_inner(
+            url,
+            store,
+            None,
             Some((pacer, Duration::from_millis(request_delay_ms))),
         )
         .await
@@ -193,7 +212,7 @@ impl RobotsLoader {
         &self,
         url: &Url,
         store: &Store,
-        gate: &RequestGate,
+        gate: Option<&RequestGate>,
         pacing: Option<(&OriginPacer, Duration)>,
     ) -> Result<RobotsRules, CrawlError> {
         let origin = origin_key(url);
@@ -237,7 +256,7 @@ impl RobotsLoader {
     async fn fetch_hop(
         &self,
         url: &Url,
-        gate: &RequestGate,
+        gate: Option<&RequestGate>,
         pacing: Option<(&OriginPacer, Duration)>,
     ) -> Result<HopOutcome, CrawlError> {
         let mut attempts = 0_u32;
@@ -250,7 +269,10 @@ impl RobotsLoader {
                     tokio::time::sleep(remaining).await;
                 }
             }
-            let permit = gate.acquire().await;
+            let permit = match gate {
+                Some(gate) => Some(gate.acquire().await),
+                None => None,
+            };
             if let Some((pacer, delay)) = pacing {
                 let remaining = pacer.remaining(&origin, delay);
                 if !remaining.is_zero() {

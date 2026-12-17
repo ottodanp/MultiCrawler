@@ -112,6 +112,9 @@ pub struct RunManifest {
     pub export_generation: u64,
     /// Frozen configuration snapshot, including scope and PSL metadata.
     pub config_snapshot: RunConfigSnapshot,
+    /// Detected Chromium-family browser version label, when available.
+    #[serde(default)]
+    pub browser_version: Option<String>,
     /// Run counts and coverage counters.
     pub counts: RunCounts,
     /// Exported output files with sizes and hashes.
