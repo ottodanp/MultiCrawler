@@ -1,6 +1,8 @@
 # MultiCrawler Orchestration Handbook
 
-This handbook lets another orchestration agent continue the project without the previous chat transcript. Read it together with the [development constitution](ai-software-development-constitution.md), [roadmap](roadmap.md), [decisions](decisions.md), [known issues](known-issues.md), and [stage contracts](../architecture/stage-contracts.md) before acting.
+This handbook lets another orchestration agent continue the project without the previous chat transcript. **Start with [current-state.md](current-state.md)** (the always-current handoff snapshot), then read this handbook with the [development constitution](ai-software-development-constitution.md), [roadmap](roadmap.md), [decisions](decisions.md), [known issues](known-issues.md), [test results](../test-results/README.md), and [stage contracts](../architecture/stage-contracts.md) before acting.
+
+**Documentation invariant:** after every agent return, review outcome, fix, merge, gate, live smoke, build, or decision, update `current-state.md` plus whichever of roadmap / decisions / known-issues / test-results / README changed. If it is not in `docs/`, the next orchestrator does not know it.
 
 ## 1. Authority and Working Rules
 
@@ -111,7 +113,9 @@ Run full regression (`crawler` tests, `client` tests, `frontend` typecheck/lint/
 
 ## 9. Current Program Snapshot (verify against repo/worktrees before acting)
 
-As of the latest update to this handbook:
+**Always-current handoff lives in [current-state.md](current-state.md); read it before this section.** As of 2026-12-17, all OpenCode Go subagents stopped on the 5-hour usage limit (HTTP 429): no agents are running, crawler Stage 2 work is uncommitted in its worktree and must be recovered without discarding, frontend Stage 0–1 hotfix has not landed, and the expensive senior reviewer terminated without a final report (partial leads saved under `docs/project/reviews/`). Paid `opencode-go` agents should not be spawned until quota resets; prefer free/cheap models or direct orchestrator work. Earlier snapshot retained for context:
+
+Earlier (pre-quota) snapshot:
 
 - **`main`:** `c366212` (plus any later doc commits); includes merged Stage 0 and Stage 1 work from all three branches, Stage 0–1 project docs, and contract updates.
 - **Stage 0:** completed and verified on `main`.

@@ -35,21 +35,25 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-- **Crawler Stage 2 agent:** U4–U6 implementation plus Stage 0–1 review fixes routed to it (`CrawlHandle::wait` lost-completion race, retry parking/`next_attempt_at`, lease-fenced attempts/links, multi-hop redirect source URL/canonicalization, first non-empty anchor merge, seed/redirect pacing & filters, terminal-before-export consistency). Includes tests and per-finding disposition.
-- **Frontend hotfix agent:** fixing Stage 0–1 review defects that survived Stage 2 — critical real-Tauri bootstrap calling unregistered Stage 3/4 commands in `Promise.all`, numeric `contract_version`, pre-snapshot event ordering race, awaitable/failure-visible resubscription, >500 log older-page loss, MockApi scope enum/run-dir suffix divergences, and plain-string Tauri errors; tests required.
-- **Stage 0–1 integration review:** completed; critical/high/medium findings routed to crawler/frontend hotfixes or recorded in `known-issues.md` (KI-1, KI-6..KI-10). Re-verify after fixes land.
-- **Stage 2 progress:** frontend Stage 2 fixes (`74b0cb1`, 13 files/82 tests) merged at `e7ea24d`; main checks passed (typecheck, lint, 82 tests, build, check:export). `known-issues`/test-results updated (`b618079`). Contract DTO types clarified (`db7c5bc`).
+**No active subagents.** All OpenCode Go agents stopped on 2026-12-17 due the 5-hour provider usage limit (HTTP 429). See [current-state.md](current-state.md) for the live recovery queue.
+
+- **Stopped — Crawler Stage 2 + Stage 0–1 review fixes:** extensive uncommitted work remains in the crawler worktree (new extract/frontier/robots modules, schema/HTTP/run/store/output changes, tests). Not verified, not committed. Must be inspected, compiled, finished, independently reviewed, and merged; do not reset/discard.
+- **Stopped — Frontend hotfix:** no commits; worktree clean. Critical C1 (real-Tauri bootstrap calling unregistered Stage 3/4 commands), numeric `contract_version`, event/snapshot race, resubscription await/errors, log older-page loss, MockApi scope/run-dir suffix, and plain-string error handling are still open.
+- **Stopped — Senior cross-branch reviewer (`gemini-4-argon#high`):** ended at 429 before a final report; cost `$2.2389`. Partial intermediate leads are saved in [reviews/2026-12-17-senior-review-partial.md](reviews/2026-12-17-senior-review-partial.md). Do not rerun that expensive agent.
+- **Completed earlier:** frontend Stage 2 (`452ff1e` + fixes `74b0cb1`) merged at `e7ea24d`, 13 files / 82 tests passing on `main`; Stage 0–1 integration review findings recorded in KI-1, KI-6..KI-13; contract DTO clarifications at `db7c5bc`.
 
 ## Blocked Work
 
-- **Client Stage 2 (U4):** depends on crawler Stage 2 `CrawlHandle`/`RunReader` subdomain, link, exclusion, and cancel APIs.
-- **Stage 2 integration gate:** pending both active Stage 2 agents and independent review.
-- **Stages 3–5:** depend on earlier stage gates.
+- **Crawler Stage 2:** stalled by quota; uncommitted work must be recovered/verified first.
+- **Frontend hotfix:** stalled by quota; critical C1 remains unfixed on `main`.
+- **Client Stage 2 (U4):** blocked on crawler Stage 2 APIs.
+- **Stage 2 gate and stages 3–5:** blocked until recovery completes.
 
 ## Next Steps
 
-1. Review and integrate crawler Stage 2 and frontend Stage 2 after their agents finish; run independent review before merging.
-2. Launch client Stage 2 once crawler Stage 2 is merged; run the full Stage 2 gate on `main`.
-3. Run a bounded recursive live smoke against GeeksforGeeks (robots off and robots on) and record results.
-4. Resolve Stage 0–1 review findings and the `AppInfo.contract_version` type mismatch.
-5. At each stage boundary, reassess whether independent safe work (review, QA tooling, docs) can be delegated in parallel without file conflicts.
+1. Recover/verify crawler worktree partial Stage 2 work (compile/tests/diff review) and finish it with cost-effective/free agents or directly; do not discard.
+2. Re-run/replace the frontend integration hotfix; verify C1 and other Stage 0–1 fixes on `main`.
+3. Merge crawler Stage 2, sync client worktree, delegate client Stage 2 (U4) within quota/cost limits.
+4. Run Stage 2 gate + fresh Tauri bootstrap smoke + bounded GeeksforGeeks recursive smoke (robots off/on).
+5. Verify senior-review partial leads with targeted tests and fix confirmed defects (event-pump/monitor DB race, skip-as-error, `try_send` loss, reducer pending clearing, cookie/CSV redaction, duplicate fetch/tab mounting).
+6. At each boundary, prefer safe parallel work using cost-effective models; keep docs/current-state updated.

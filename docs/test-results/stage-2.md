@@ -2,7 +2,9 @@
 
 **Status:** In progress
 **Last updated:** 2026-12-17
-**Main integration commits:** frontend `74b0cb1` merged at `e7ea24d`; crawler/client Stage 2 pending
+**Main integration commits:** frontend `74b0cb1` merged at `e7ea24d`; docs/contract follow-ups at `db7c5bc` / `3593f9d`; crawler/client Stage 2 pending
+
+**Current testable-build status:** No validated GUI build yet. The existing debug binary predates Stage 2 and real-app bootstrap is blocked by critical frontend finding C1 until the hotfix lands; rebuild and verify after merges. See [current-state.md](../project/current-state.md).
 
 ## Merged Branch Work
 

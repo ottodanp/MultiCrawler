@@ -38,6 +38,16 @@
 
 **Gate result:** Passed with recorded gaps. Component/unit/integration layers and the engine live smoke are verified; the UI-to-Tauri-to-crawler path is covered by client/crawler integration tests and component tests, with a debug-build launch smoke rather than an automated clicked-UI test.
 
+### Post-Gate Correction — Stage 0–1 Integration Review (2026-12-17)
+
+The later independent Stage 0–1 review found defects that the original gate did not catch:
+
+- **C1 (frontend, critical):** initial app bootstrap calls `listPatternSets`/`listRuns` in `Promise.all`, but the client only registers Stage 1 commands until Stages 3/4. The real Tauri app would reject those commands and display an empty/error state; MockApi masked this. Frontend hotfix agent is fixing and adding regression tests.
+- **C2 (crawler, critical):** `CrawlHandle::wait()` completion can be lost if the run finishes before a receiver subscribes; routed to crawler agent.
+- H3 (`contract_version` type), H4 (event/snapshot race), resubscription drop gap, Stage 1 delay/URL-filter no-ops, redirect-overwrite/anchor-merge defects, and others were routed or recorded in `known-issues.md` / `decisions.md`.
+
+**Build status correction:** the Stage 1 debug binary launches but is **not a validated user-testable build** because of C1; no GUI build should be handed to the user until the frontend hotfix + Stage 2 client/crawler fixes are merged and a fresh debug build passes a real bootstrap smoke. The Stage 1 gate is therefore treated as **partial** pending the hotfix verification.
+
 ## Live-Site Smoke
 
 - **Target URL:** `https://www.geeksforgeeks.org/`
