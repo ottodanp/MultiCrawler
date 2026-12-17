@@ -26,6 +26,7 @@ This handbook lets another orchestration agent continue the project without the 
 - Branch sync note: after main advances (e.g., another branch merged), future stages should merge main into their worktree before starting. Do not rewrite shared history.
 - `git worktree list` shows current worktrees and HEADs. Worktree/branch refs are shared with the main repo; `git log --oneline -5 <branch>` shows committed state.
 - Tauri CLI sometimes rewrites `client/src-tauri/Cargo.toml` dependency feature tables when running `tauri build`; check `git status` afterward and restore unrelated auto-formatting rather than committing it.
+- Docs may be open in Obsidian (`.obsidian/` is ignored, do not delete it). If `git status` reports a docs markdown file as modified but `git diff` is empty and `git hash-object --path=<file> <file>` equals `git rev-parse HEAD:<file>`, it is a CRLF/stat-cache false positive: do not commit or discard it; `git add` only files with real content changes.
 
 ## 3. Environment and Tooling
 
