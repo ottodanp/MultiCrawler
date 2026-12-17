@@ -4,7 +4,7 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Operating Rules
 
-- All development follows the [AI Software Development Constitution](ai-software-development-constitution.md).
+- All development follows the [AI Software Development Constitution](ai-software-development-constitution.md). New orchestrators start with the [Orchestration Handbook](orchestration-handbook.md) and [documentation index](../README.md).
 - `main` is the integration branch. Branch ownership: `crawler/` on `crawler`, `client/` on `client`, `frontend/` on `frontend`.
 - Each stage ships one PR from each branch to `main`. A stage is complete only when all three stage changes are merged, the checks pass on `main`, and the stage gate is verified jointly.
 - Implementer agents work in isolated git worktrees. The orchestrator reviews the actual changes, runs checks, and resolves findings before merging; implementation and independent review stay separate.
@@ -35,7 +35,7 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 - **Crawler Stage 2 agent:** U4–U6 — canonicalization edge rules, RFC 9309 robots parser/cache, recursive frontier and link extraction/CSV exports, subdomain stats and exclusion, tests.
-- **Frontend Stage 2 agent:** U3–U4 — Run Details tabs, Subdomain table and Exclude confirmation flow, cancel-run control, Links explorer, scope/robots settings, tests.
+- **Frontend Stage 2 fixes:** commit `452ff1e` passed independent review with no critical/high defects; the frontend agent is applying five focused review fixes (duplicate embedded `subscribe_events`, 250 ms refetch-starvation debounce, stale pre-exclusion refetch race, Excluded search empty-state precedence, link-tab ARIA completeness) and adding regression tests before merge.
 - **Stage 0–1 integration and code-quality reviewer:** read-only audit of merged Stage 0–1 code and cross-branch contracts; findings to be resolved before Stage 2 acceptance.
 
 ## Blocked Work

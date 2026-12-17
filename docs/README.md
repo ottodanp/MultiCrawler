@@ -1,0 +1,17 @@
+# MultiCrawler Documentation Index
+
+Use this directory as the persistent source of truth. Do not rely on chat history or prior agent sessions.
+
+| Document | Purpose |
+|---|---|
+| [AI Software Development Constitution](project/ai-software-development-constitution.md) | Binding development, testing, security, documentation, and review rules for the orchestrator and every subagent. |
+| [Orchestration Handbook](project/orchestration-handbook.md) | How to run the project: worktrees, delegation, review/challenge standard, integration gates, recovery, live-site testing, and contract changes. |
+| [Roadmap and Status](project/roadmap.md) | Current stage status, completed work, active/blocked tasks, and next steps. |
+| [Decision Log](project/decisions.md) | Important architectural and process decisions with rationale. |
+| [Known Issues, Risks, and Technical Debt](project/known-issues.md) | Open defects, accepted limitations, risks, assumptions, and planned gaps. |
+| [Stage Contracts](architecture/stage-contracts.md) | Normative cross-branch interface: DTOs, commands, events, run lifecycle, output layout, `Crawler Crate API (v1)`. |
+| [Crawler Plan](plans/2026-12-16-2221-feat-crawler-engine-plan.md) | Crawler branch development plan (Stages 0–5, units U1–U12). |
+| [Client Plan](plans/2026-12-16-2221-feat-client-orchestration-plan.md) | Client/Tauri branch development plan (Stages 0–5, units U1–U8). |
+| [Frontend Plan](plans/2026-12-16-2221-feat-frontend-desktop-ui-plan.md) | Frontend branch development plan (Stages 0–5, units U1–U9). |
+
+Authority order for implementation decisions: user instructions in the active session → development constitution → stage contract (cross-branch interfaces and DTOs) → branch plan (branch-specific KTDs and units) → roadmap/decisions/known-issues (status and prior choices). Update the owning document when a decision changes; never leave two conflicting sources of truth.
