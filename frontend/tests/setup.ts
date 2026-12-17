@@ -30,6 +30,10 @@ if (typeof window !== "undefined" && !window.HTMLElement.prototype.scrollIntoVie
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
 }
 
+if (typeof window !== "undefined") {
+  window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
+}
+
 afterEach(() => {
   cleanup();
   if (typeof window !== "undefined") {

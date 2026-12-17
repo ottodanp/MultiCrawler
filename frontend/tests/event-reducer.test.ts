@@ -1,0 +1,303 @@
+import { describe, expect, it } from "vitest";
+import { fixtureRunSummary } from "@/lib/ipc/fixtures";
+import type {
+  LogEntry,
+  RunLogEvent,
+  RunProgressEvent,
+  RunStateChangedEvent,
+  RunSummary,
+} from "@/lib/ipc/types";
+import {
+  applyAppEvent,
+  eventReducer,
+  LOG_RING_CAPACITY,
+  mergeLogEntries,
+  type EventReducerState,
+} from "@/lib/store/event-reducer";
+
+function makeRun(overrides: Partial<RunSummary> = {}): RunSummary {
+  return {
+    ...structuredClone(fixtureRunSummary),
+    state: "queued",
+    pause_reason: null,
+    error_summary: null,
+    started_at: null,
+    finished_at: null,
+    progress: {
+      queued: 0,
+      in_flight: 0,
+      done: 0,
+      failed: 0,
+      skipped: 0,
+      excluded: 0,
+      pages_per_second: null,
+      active_hosts: 0,
+    },
+    pending_verification: null,
+    ...overrides,
+  };
+}
+
+function makeState(run: RunSummary = makeRun()): EventReducerState {
+  return {
+    runs: [run],
+    runSeq: {},
+    runLogs: {},
+    lastEvent: null,
+  };
+}
+
+function entry(seq: number, message = `line ${seq}`): LogEntry {
+  return {
+    seq,
+    at: `2026-01-15T12:00:${String(seq % 60).padStart(2, "0")}.000Z`,
+    level: seq % 3 === 0 ? "warn" : "info",
+    message,
+  };
+}
+
+function stateChanged(
+  runId: string,
+  seq: number,
+  state: RunStateChangedEvent["state"],
+  overrides: Partial<RunStateChangedEvent> = {},
+): RunStateChangedEvent {
+  return {
+    type: "run_state_changed",
+    run_id: runId,
+    seq,
+    state,
+    at: "2026-01-15T12:00:01.000Z",
+    pause_reason: null,
+    error_summary: null,
+    ...overrides,
+  };
+}
+
+function progress(
+  runId: string,
+  seq: number,
+  overrides: Partial<RunProgressEvent> = {},
+): RunProgressEvent {
+  return {
+    type: "run_progress",
+    run_id: runId,
+    seq,
+    state: "running",
+    queued: 3,
+    in_flight: 2,
+    done: 7,
+    failed: 1,
+    skipped: 1,
+    excluded: 0,
+    pages_per_second: 4.5,
+    active_hosts: 2,
+    ...overrides,
+  };
+}
+
+describe("event reducer", () => {
+  it("applies queued -> running -> completed transitions and progress counters", () => {
+    const run = makeRun();
+    let state = makeState(run);
+
+    state = applyAppEvent(
+      state,
+      stateChanged(run.run_id, 1, "running", {
+        at: "2026-01-15T12:00:01.000Z",
+      }),
+    );
+    expect(state.runs[0]?.state).toBe("running");
+    expect(state.runs[0]?.started_at).toBe("2026-01-15T12:00:01.000Z");
+    expect(state.runSeq[run.run_id]).toBe(1);
+
+    state = applyAppEvent(state, progress(run.run_id, 2));
+    expect(state.runs[0]?.state).toBe("running");
+    expect(state.runs[0]?.progress).toEqual({
+      queued: 3,
+      in_flight: 2,
+      done: 7,
+      failed: 1,
+      skipped: 1,
+      excluded: 0,
+      pages_per_second: 4.5,
+      active_hosts: 2,
+    });
+    expect(state.runSeq[run.run_id]).toBe(2);
+
+    state = applyAppEvent(state, {
+      type: "run_finished",
+      run_id: run.run_id,
+      seq: 3,
+      state: "completed",
+      output_dir: "C:\\runs\\completed",
+      progress: {
+        queued: 0,
+        in_flight: 0,
+        done: 12,
+        failed: 1,
+        skipped: 1,
+        excluded: 0,
+        pages_per_second: null,
+        active_hosts: 2,
+      },
+    });
+    expect(state.runs[0]?.state).toBe("completed");
+    expect(state.runs[0]?.output_dir).toBe("C:\\runs\\completed");
+    expect(state.runs[0]?.progress.done).toBe(12);
+    expect(state.runs[0]?.pending_verification).toBeNull();
+    expect(state.runSeq[run.run_id]).toBe(3);
+  });
+
+  it("discards run-scoped events whose seq is not greater than the highest applied seq", () => {
+    const run = makeRun();
+    let state = makeState(run);
+    state = applyAppEvent(state, stateChanged(run.run_id, 5, "running"));
+    state = applyAppEvent(state, progress(run.run_id, 6, { done: 7 }));
+    const beforeStale = state;
+
+    const staleProgress = applyAppEvent(
+      state,
+      progress(run.run_id, 6, { done: 999 }),
+    );
+    expect(staleProgress).toBe(beforeStale);
+    expect(staleProgress.runs[0]?.progress.done).toBe(7);
+
+    const olderProgress = applyAppEvent(
+      state,
+      progress(run.run_id, 4, { done: 123 }),
+    );
+    expect(olderProgress).toBe(beforeStale);
+    expect(olderProgress.runSeq[run.run_id]).toBe(6);
+
+    const staleStateChange = applyAppEvent(
+      state,
+      stateChanged(run.run_id, 6, "failed"),
+    );
+    expect(staleStateChange).toBe(beforeStale);
+    expect(staleStateChange.runs[0]?.state).toBe("running");
+
+    const nextProgress = applyAppEvent(
+      state,
+      progress(run.run_id, 7, { done: 8 }),
+    );
+    expect(nextProgress.runs[0]?.progress.done).toBe(8);
+    expect(nextProgress.runSeq[run.run_id]).toBe(7);
+  });
+
+  it("tracks seq independently per run and ignores stale events for unknown runs", () => {
+    const runA = makeRun({ run_id: "run-a" });
+    const runB = makeRun({ run_id: "run-b" });
+    let state: EventReducerState = {
+      runs: [runA, runB],
+      runSeq: {},
+      runLogs: {},
+      lastEvent: null,
+    };
+
+    state = applyAppEvent(state, stateChanged("run-a", 10, "running"));
+    state = applyAppEvent(state, progress("run-b", 1, { done: 2 }));
+    expect(state.runSeq["run-a"]).toBe(10);
+    expect(state.runSeq["run-b"]).toBe(1);
+    expect(state.runs.find((run) => run.run_id === "run-b")?.progress.done).toBe(2);
+
+    state = applyAppEvent(state, stateChanged("run-missing", 4, "running"));
+    expect(state.runSeq["run-missing"]).toBe(4);
+    const staleMissing = applyAppEvent(
+      state,
+      stateChanged("run-missing", 4, "failed"),
+    );
+    expect(staleMissing).toBe(state);
+  });
+
+  it("updates pause reason and error summary on paused runs", () => {
+    const run = makeRun();
+    let state = makeState(run);
+    state = applyAppEvent(
+      state,
+      stateChanged(run.run_id, 1, "paused", {
+        pause_reason: "storage_error",
+        error_summary: "Disk full at C:\\runs\\example",
+      }),
+    );
+    expect(state.runs[0]?.state).toBe("paused");
+    expect(state.runs[0]?.pause_reason).toBe("storage_error");
+    expect(state.runs[0]?.error_summary).toBe("Disk full at C:\\runs\\example");
+  });
+
+  it("appends batched log entries in seq order and deduplicates overlaps", () => {
+    const run = makeRun();
+    let state = makeState(run);
+
+    const firstBatch: RunLogEvent = {
+      type: "run_log",
+      run_id: run.run_id,
+      seq: 1,
+      entries: [entry(1), entry(2)],
+    };
+    state = applyAppEvent(state, firstBatch);
+    expect(state.runLogs[run.run_id]?.map((item) => item.seq)).toEqual([1, 2]);
+
+    const secondBatch: RunLogEvent = {
+      type: "run_log",
+      run_id: run.run_id,
+      seq: 2,
+      entries: [entry(2), entry(3), entry(4)],
+    };
+    state = applyAppEvent(state, secondBatch);
+    expect(state.runLogs[run.run_id]?.map((item) => item.seq)).toEqual([
+      1, 2, 3, 4,
+    ]);
+
+    const staleBatch: RunLogEvent = {
+      type: "run_log",
+      run_id: run.run_id,
+      seq: 2,
+      entries: [entry(99)],
+    };
+    const unchanged = applyAppEvent(state, staleBatch);
+    expect(unchanged).toBe(state);
+    expect(unchanged.runLogs[run.run_id]?.map((item) => item.seq)).toEqual([
+      1, 2, 3, 4,
+    ]);
+  });
+
+  it("keeps the log ring bounded to the newest entries", () => {
+    const entries = Array.from({ length: 10 }, (_, index) => entry(index + 1));
+    const merged = mergeLogEntries(entries.slice(0, 6), entries.slice(4), 5);
+    expect(merged.map((item) => item.seq)).toEqual([6, 7, 8, 9, 10]);
+
+    const lastBatch = Array.from({ length: LOG_RING_CAPACITY + 25 }, (_, index) =>
+      entry(index + 1000),
+    );
+    const run = makeRun();
+    let state = makeState(run);
+    state = applyAppEvent(state, {
+      type: "run_log",
+      run_id: run.run_id,
+      seq: 1,
+      entries: lastBatch,
+    });
+    const logs = state.runLogs[run.run_id] ?? [];
+    expect(logs).toHaveLength(LOG_RING_CAPACITY);
+    expect(logs[0]?.seq).toBe(1025);
+    expect(logs.at(-1)?.seq).toBe(1000 + LOG_RING_CAPACITY + 24);
+  });
+
+  it("keeps batch_progress outside the per-run seq gate", () => {
+    const state = makeState();
+    const batchEvent = {
+      type: "batch_progress" as const,
+      batch_id: "batch-1",
+      total_runs: 2,
+      active_runs: 1,
+      queued_runs: 0,
+      completed_runs: 1,
+      failed_runs: 0,
+    };
+    const first = eventReducer(state, batchEvent);
+    const second = eventReducer(first, { ...batchEvent, active_runs: 0 });
+    expect(second.lastEvent).toEqual({ ...batchEvent, active_runs: 0 });
+    expect(second.runs).toEqual(state.runs);
+  });
+});

@@ -8,6 +8,7 @@ import {
   fixtureEvents,
   fixtureFileListing,
   fixtureLinkPage,
+  fixtureLogEntries,
   fixtureLogEntry,
   fixtureMatchPage,
   fixtureOutputRootChoice,
@@ -70,6 +71,8 @@ const OPEN_RUN_FOLDER_SUBPATHS: ReadonlySet<string> = new Set([
   "mirror",
   "logs",
 ]);
+
+export const MOCK_LOG_PAGE_SIZE = 3;
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -168,8 +171,10 @@ export class MockApi implements MultiCrawlerApi {
   private subdomains = new Map<string, SubdomainList>([
     [fixtureRunSummary.run_id, clone(fixtureSubdomainList)],
   ]);
-  private logs = new Map<string, LogEntry[]>();
   private sessionStatuses = new Map<string, SessionStatus>();
+  private logEntries = new Map<string, LogEntry[]>([
+    [fixtureRunSummary.run_id, clone(fixtureLogEntries)],
+  ]);
   private links: Record<LinkQuery["classification"], LinkPage> = {
     internal: clone(fixtureLinkPage),
     external: { items: [externalLinkFixture()], next_cursor: null },
@@ -393,6 +398,39 @@ export class MockApi implements MultiCrawlerApi {
         "per_site_concurrency",
       );
     }
+    if (
+      !Number.isInteger(input.request_delay_ms) ||
+      input.request_delay_ms < 0 ||
+      input.request_delay_ms > 60000
+    ) {
+      this.failure(
+        "validation_error",
+        "request_delay_ms must be an integer between 0 and 60000",
+        "request_delay_ms",
+      );
+    }
+    if (
+      !Number.isInteger(input.max_depth) ||
+      input.max_depth < 0 ||
+      input.max_depth > 50
+    ) {
+      this.failure(
+        "validation_error",
+        "max_depth must be an integer between 0 and 50",
+        "max_depth",
+      );
+    }
+    if (
+      !Number.isInteger(input.max_pages) ||
+      input.max_pages < 0 ||
+      input.max_pages > 1000000
+    ) {
+      this.failure(
+        "validation_error",
+        "max_pages must be an integer between 0 and 1000000",
+        "max_pages",
+      );
+    }
     const existing = input.site_id
       ? this.sites.find((site) => site.site_id === input.site_id)
       : undefined;
@@ -400,7 +438,15 @@ export class MockApi implements MultiCrawlerApi {
       this.failure("not_found", `Site not found: ${input.site_id}`, "site_id");
     }
     const siteId = existing ? existing.site_id : this.nextMockId();
-    const domain = host.replace(/^www\./, "");
+    const normalizedHost = host.replace(/\.$/, "");
+    const labels = normalizedHost.split(".");
+    const domain =
+      labels.length <= 2 ||
+      normalizedHost === "localhost" ||
+      normalizedHost.includes(":") ||
+      /^\d+(?:\.\d+)+$/.test(normalizedHost)
+        ? normalizedHost
+        : labels.slice(-2).join(".");
     const summary: SiteSummary = {
       site_id: siteId,
       name: input.name,
@@ -648,9 +694,27 @@ export class MockApi implements MultiCrawlerApi {
 
   async listRunLogs(runId: string, query?: LogQuery): Promise<LogPage> {
     this.requireRun(runId);
-    const entries = clone(this.logs.get(runId) ?? [fixtureLogEntry]);
-    const page = paginate(entries, query?.cursor, query?.limit, "logs");
-    return { items: page.items, next_cursor: page.next_cursor };
+    const entries = this.logEntries.get(runId) ?? [fixtureLogEntry];
+    const limit =
+      query?.limit !== undefined && Number.isFinite(query.limit) && query.limit > 0
+        ? Math.floor(query.limit)
+        : MOCK_LOG_PAGE_SIZE;
+    let end = entries.length;
+    if (query?.cursor) {
+      const match = /^logs:(\d+)$/.exec(query.cursor);
+      if (match) {
+        const parsed = Number.parseInt(match[1], 10);
+        if (parsed >= 0 && parsed <= entries.length) {
+          end = parsed;
+        }
+      }
+    }
+    const start = Math.max(0, end - limit);
+    const items = entries.slice(start, end);
+    return {
+      items: clone(items),
+      next_cursor: start > 0 ? `logs:${start}` : null,
+    };
   }
 
   async listRunSubdomains(runId: string): Promise<SubdomainList> {

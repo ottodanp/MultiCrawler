@@ -144,7 +144,7 @@ export const API_METHODS = [
 export function isCmdError(error: unknown): error is {
   code: string;
   message: string;
-  field: string | null;
+  field?: string | null;
 } {
   if (typeof error !== "object" || error === null) {
     return false;
@@ -153,6 +153,8 @@ export function isCmdError(error: unknown): error is {
   return (
     typeof candidate.code === "string" &&
     typeof candidate.message === "string" &&
-    (candidate.field === null || typeof candidate.field === "string")
+    (candidate.field === undefined ||
+      candidate.field === null ||
+      typeof candidate.field === "string")
   );
 }

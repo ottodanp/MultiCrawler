@@ -2,10 +2,12 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
   useReducer,
+  useRef,
   type ReactNode,
 } from "react";
 import { isCmdError } from "@/lib/ipc/api";
@@ -14,12 +16,19 @@ import type {
   AppEvent,
   AppInfo,
   AppSettings,
+  LogEntry,
   PatternSet,
+  RunConfigSnapshot,
   RunSummary,
   SiteSummary,
 } from "@/lib/ipc/types";
+import {
+  applyAppEvent,
+  mergeLogEntries,
+  type EventReducerState,
+} from "./event-reducer";
 
-export interface AppStoreState {
+export interface AppStoreState extends EventReducerState {
   appInfo: AppInfo | null;
   settings: AppSettings | null;
   sites: SiteSummary[];
@@ -28,6 +37,11 @@ export interface AppStoreState {
   loading: boolean;
   error: string | null;
   lastEvent: AppEvent | null;
+  runSeq: Record<string, number>;
+  runLogs: Record<string, LogEntry[]>;
+  runLogCursors: Record<string, string | null>;
+  runLogsLoaded: Record<string, boolean>;
+  runConfigs: Record<string, RunConfigSnapshot>;
 }
 
 export const initialAppStoreState: AppStoreState = {
@@ -39,6 +53,11 @@ export const initialAppStoreState: AppStoreState = {
   loading: true,
   error: null,
   lastEvent: null,
+  runSeq: {},
+  runLogs: {},
+  runLogCursors: {},
+  runLogsLoaded: {},
+  runConfigs: {},
 };
 
 export type AppStoreAction =
@@ -52,7 +71,30 @@ export type AppStoreAction =
       runs: RunSummary[];
     }
   | { type: "load_failed"; message: string }
-  | { type: "event_received"; event: AppEvent };
+  | { type: "event_received"; event: AppEvent }
+  | { type: "site_saved"; site: SiteSummary }
+  | { type: "site_deleted"; siteId: string }
+  | { type: "run_snapshot_loaded"; run: RunSummary }
+  | { type: "run_config_loaded"; runId: string; config: RunConfigSnapshot }
+  | {
+      type: "run_log_page_loaded";
+      runId: string;
+      items: LogEntry[];
+      nextCursor: string | null;
+    };
+
+function upsertById<T, K extends keyof T>(
+  items: T[],
+  idKey: K,
+  nextItem: T,
+): T[] {
+  const id = nextItem[idKey];
+  const index = items.findIndex((item) => item[idKey] === id);
+  if (index === -1) {
+    return [nextItem, ...items];
+  }
+  return items.map((item, itemIndex) => (itemIndex === index ? nextItem : item));
+}
 
 export function appStoreReducer(
   state: AppStoreState,
@@ -61,21 +103,61 @@ export function appStoreReducer(
   switch (action.type) {
     case "load_started":
       return { ...state, loading: true, error: null };
-    case "snapshot_loaded":
+    case "snapshot_loaded": {
+      const mergedRuns = [...action.runs];
+      for (const existingRun of state.runs) {
+        if (!mergedRuns.some((run) => run.run_id === existingRun.run_id)) {
+          mergedRuns.push(existingRun);
+        }
+      }
       return {
         ...state,
         appInfo: action.appInfo,
         settings: action.settings,
         sites: action.sites,
         patternSets: action.patternSets,
-        runs: action.runs,
+        runs: mergedRuns,
         loading: false,
         error: null,
       };
+    }
     case "load_failed":
       return { ...state, loading: false, error: action.message };
     case "event_received":
-      return { ...state, lastEvent: action.event };
+      return applyAppEvent(state, action.event);
+    case "site_saved":
+      return {
+        ...state,
+        sites: upsertById(state.sites, "site_id", action.site),
+      };
+    case "site_deleted":
+      return {
+        ...state,
+        sites: state.sites.filter((site) => site.site_id !== action.siteId),
+      };
+    case "run_snapshot_loaded":
+      return {
+        ...state,
+        runs: upsertById(state.runs, "run_id", action.run),
+      };
+    case "run_config_loaded":
+      return {
+        ...state,
+        runConfigs: { ...state.runConfigs, [action.runId]: action.config },
+      };
+    case "run_log_page_loaded": {
+      const existing = state.runLogs[action.runId] ?? [];
+      const merged = mergeLogEntries(existing, action.items);
+      return {
+        ...state,
+        runLogs: { ...state.runLogs, [action.runId]: merged },
+        runLogCursors: {
+          ...state.runLogCursors,
+          [action.runId]: action.nextCursor,
+        },
+        runLogsLoaded: { ...state.runLogsLoaded, [action.runId]: true },
+      };
+    }
   }
 }
 
@@ -92,6 +174,7 @@ export function describeError(error: unknown): string {
 interface AppStoreContextValue {
   state: AppStoreState;
   dispatch: React.Dispatch<AppStoreAction>;
+  resubscribeEvents: () => void;
 }
 
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
@@ -99,14 +182,29 @@ const AppStoreContext = createContext<AppStoreContextValue | null>(null);
 export function AppStoreProvider({ children }: { children: ReactNode }) {
   const api = useMultiCrawlerApi();
   const [state, dispatch] = useReducer(appStoreReducer, initialAppStoreState);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
+
+  const attachEvents = useCallback(
+    (force: boolean) => {
+      if (!force && unsubscribeRef.current) {
+        return;
+      }
+      unsubscribeRef.current?.();
+      unsubscribeRef.current = api.subscribeEvents((event) => {
+        dispatch({ type: "event_received", event });
+      });
+    },
+    [api],
+  );
+
+  const resubscribeEvents = useCallback(() => {
+    attachEvents(true);
+  }, [attachEvents]);
 
   useEffect(() => {
     let cancelled = false;
     dispatch({ type: "load_started" });
-    const unsubscribe = api.subscribeEvents((event) => {
-      dispatch({ type: "event_received", event });
-    });
-
+    attachEvents(false);
     Promise.all([
       api.getAppInfo(),
       api.getAppSettings(),
@@ -136,11 +234,15 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true;
-      unsubscribe();
+      unsubscribeRef.current?.();
+      unsubscribeRef.current = null;
     };
-  }, [api]);
+  }, [api, attachEvents]);
 
-  const value = useMemo(() => ({ state, dispatch }), [state]);
+  const value = useMemo(
+    () => ({ state, dispatch, resubscribeEvents }),
+    [state, resubscribeEvents],
+  );
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;
 }

@@ -482,11 +482,11 @@ describe("MockApi", () => {
     // Sites: save, start a run for the new domain, and delete an unused site.
     const savedSite = await api.saveSite({
       ...fixtureSiteInput,
-      root_url: "https://alpha.fixture.test/",
+      root_url: "https://alpha.alpha.test/",
       name: "Alpha fixture",
     });
     expect(savedSite.site_id).not.toBeNull();
-    expect(savedSite.registrable_domain).toBe("alpha.fixture.test");
+    expect(savedSite.registrable_domain).toBe("alpha.test");
     const runStart = await api.startRun({
       site_id: savedSite.site_id,
       per_site_concurrency: 2,
@@ -501,7 +501,7 @@ describe("MockApi", () => {
     const disposable = await api.saveSite({
       ...fixtureSiteInput,
       site_id: null,
-      root_url: "https://disposable.fixture.test/",
+      root_url: "https://disposable.disposable.test/",
       name: "Disposable",
     });
     await expect(api.deleteSite(disposable.site_id)).resolves.toBeNull();
@@ -513,13 +513,13 @@ describe("MockApi", () => {
     const beta = await api.saveSite({
       ...fixtureSiteInput,
       site_id: null,
-      root_url: "https://beta.fixture.test/",
+      root_url: "https://beta.beta.test/",
       name: "Beta fixture",
     });
     const gamma = await api.saveSite({
       ...fixtureSiteInput,
       site_id: null,
-      root_url: "https://gamma.fixture.test/",
+      root_url: "https://gamma.gamma.test/",
       name: "Gamma fixture",
     });
     const batch = await api.startBatch({
@@ -531,19 +531,19 @@ describe("MockApi", () => {
     expect((await api.getAppSettings()).global_concurrency).toBe(12);
 
     // Run controls and verification.
-    const paused = await api.pauseRun(fixtureRunIds.primary);
+    const paused = await api.pauseRun(runStart.run.run_id);
     expect(paused.state).toBe("paused");
     expect(paused.pause_reason).toBe("user");
-    const resumed = await api.resumeRun(fixtureRunIds.primary);
+    const resumed = await api.resumeRun(runStart.run.run_id);
     expect(resumed.state).toBe("running");
-    await expect(api.beginVerification(fixtureRunIds.primary)).resolves.toBeNull();
-    expect((await api.getRun(fixtureRunIds.primary)).pending_verification).toEqual(
+    await expect(api.beginVerification(runStart.run.run_id)).resolves.toBeNull();
+    expect((await api.getRun(runStart.run.run_id)).pending_verification).toEqual(
       fixturePendingVerification,
     );
-    await expect(api.completeVerification(fixtureRunIds.primary)).resolves.toBeNull();
-    expect((await api.getRun(fixtureRunIds.primary)).pending_verification).toBeNull();
-    await expect(api.beginVerification(fixtureRunIds.primary)).resolves.toBeNull();
-    await expect(api.skipVerification(fixtureRunIds.primary)).resolves.toBeNull();
+    await expect(api.completeVerification(runStart.run.run_id)).resolves.toBeNull();
+    expect((await api.getRun(runStart.run.run_id)).pending_verification).toBeNull();
+    await expect(api.beginVerification(runStart.run.run_id)).resolves.toBeNull();
+    await expect(api.skipVerification(runStart.run.run_id)).resolves.toBeNull();
 
     // Subdomain exclusion.
     const excluded = await api.excludeSubdomain(
@@ -572,9 +572,12 @@ describe("MockApi", () => {
       (await api.listRunMatches(fixtureRunIds.primary, { search: "api_key" })).items,
     ).toHaveLength(1);
     expect((await api.listRunFiles(fixtureRunIds.primary)).entries).toHaveLength(2);
-    expect((await api.listRunLogs(fixtureRunIds.primary)).items).toEqual([
-      fixtureLogPage.items[0],
-    ]);
+    expect(await api.listRunLogs(fixtureRunIds.primary)).toEqual(fixtureLogPage);
+    const olderLogs = await api.listRunLogs(fixtureRunIds.primary, {
+      cursor: fixtureLogPage.next_cursor ?? undefined,
+    });
+    expect(olderLogs.items.map((entry) => entry.seq)).toEqual([1, 2]);
+    expect(olderLogs.next_cursor).toBeNull();
 
     // Pattern sets: save a new unreferenced set and delete it.
     const newSet = await api.savePatternSet({
