@@ -218,6 +218,7 @@ describe("ChartTab", () => {
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "internal",
+        limit: 1000,
       });
     });
   });
@@ -246,13 +247,18 @@ describe("ChartTab", () => {
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "internal",
+        limit: 1000,
       });
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "internal",
         cursor: "cursor-2",
+        limit: 1000,
       });
     });
     expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(
+      listSpy.mock.calls.every(([, query]) => query.limit === 1000),
+    ).toBe(true);
 
     await waitFor(() => {
       expect(summaryText("5 pages")).toBeTruthy();
@@ -379,6 +385,63 @@ describe("ChartTab", () => {
       screen.getByText(/repeated cursor/),
     ).toBeTruthy();
     expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(
+      listSpy.mock.calls.every(([, query]) => query.limit === 1000),
+    ).toBe(true);
+  });
+
+  it("loads more than 500 pages with limit 1000 and the repeated-cursor guard intact", async () => {
+    const api = new MockApi();
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockImplementation(
+        async (_runId: string, query: LinkQuery): Promise<LinkPage> => {
+          if (query.classification !== "internal") {
+            return { items: [], next_cursor: null };
+          }
+          if (query.cursor === undefined) {
+            return { items: [], next_cursor: "cursor-1" };
+          }
+          if (query.cursor === "cursor-500") {
+            return { items: [pageA], next_cursor: null };
+          }
+          const pageNumber = Number.parseInt(query.cursor.slice("cursor-".length), 10);
+          if (Number.isFinite(pageNumber) && pageNumber >= 1 && pageNumber < 500) {
+            return {
+              items: [],
+              next_cursor: `cursor-${pageNumber + 1}`,
+            };
+          }
+          throw new Error(`Unexpected cursor ${query.cursor}`);
+        },
+      );
+    renderChart(api);
+
+    const pagesTable = await screen.findByRole("table", {
+      name: "Chart pages",
+    });
+    expect(
+      await within(screen.getByRole("table", { name: "Chart links" })).findByText(
+        "Page A",
+      ),
+    ).toBeTruthy();
+    expect(listSpy).toHaveBeenCalledTimes(501);
+    expect(
+      listSpy.mock.calls.every(([, query]) => query.limit === 1000),
+    ).toBe(true);
+    expect(listSpy).toHaveBeenLastCalledWith(fixtureRunIds.primary, {
+      classification: "internal",
+      cursor: "cursor-500",
+      limit: 1000,
+    });
+    expect(screen.queryByText("Could not load chart links")).toBeNull();
+    await waitFor(() => {
+      expect(summaryText("3 pages")).toBeTruthy();
+    });
+    expect(summaryText("1 edge")).toBeTruthy();
+    expect(
+      within(pagesTable).getByText(pageA.target_url),
+    ).toBeTruthy();
   });
 
   it("groups hosts in the legend and toggles host visibility for nodes and links", async () => {
@@ -569,12 +632,19 @@ describe("ChartTab", () => {
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "external",
+        limit: 1000,
       });
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "external",
         cursor: "external-2",
+        limit: 1000,
       });
     });
+    expect(
+      listSpy.mock.calls
+        .filter(([, query]) => query.classification === "external")
+        .every(([, query]) => query.limit === 1000),
+    ).toBe(true);
     expect(summaryText("5 pages")).toBeTruthy();
     expect(summaryText("3 edges")).toBeTruthy();
 

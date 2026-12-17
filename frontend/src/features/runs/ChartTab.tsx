@@ -44,7 +44,8 @@ import {
 // Strictly shorter than the contract's 250 ms event coalescing window so a
 // sustained run_data_changed stream cannot starve refetches.
 const REFETCH_DEBOUNCE_MS = 120;
-const MAX_LINK_PAGES = 500;
+// Backend clamps list_run_links page size to 1000 rows.
+export const CHART_LINK_PAGE_LIMIT = 1000;
 
 type ChartSelection =
   | { kind: "node"; id: string }
@@ -104,15 +105,11 @@ function usePagedRunLinks(
         const rows: LinkRow[] = [];
         const seenCursors = new Set<string>();
         let cursor: string | undefined;
-        let pages = 0;
-        let done = false;
-        while (!done) {
-          if (pages >= MAX_LINK_PAGES) {
-            throw new Error(
-              `Link pagination exceeded ${MAX_LINK_PAGES} pages; chart loading stopped.`,
-            );
-          }
-          const query: LinkQuery = { classification };
+        for (;;) {
+          const query: LinkQuery = {
+            classification,
+            limit: CHART_LINK_PAGE_LIMIT,
+          };
           if (cursor !== undefined) {
             query.cursor = cursor;
           }
@@ -121,18 +118,16 @@ function usePagedRunLinks(
             return;
           }
           rows.push(...page.items);
-          pages += 1;
           if (page.next_cursor === null) {
-            done = true;
-          } else {
-            if (page.next_cursor === cursor || seenCursors.has(page.next_cursor)) {
-              throw new Error(
-                "Link pagination returned a repeated cursor; chart loading stopped.",
-              );
-            }
-            seenCursors.add(page.next_cursor);
-            cursor = page.next_cursor;
+            break;
           }
+          if (page.next_cursor === cursor || seenCursors.has(page.next_cursor)) {
+            throw new Error(
+              "Link pagination returned a repeated cursor; chart loading stopped.",
+            );
+          }
+          seenCursors.add(page.next_cursor);
+          cursor = page.next_cursor;
         }
         if (cancelled || requestId !== requestIdRef.current) {
           return;
