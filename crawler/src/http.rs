@@ -356,6 +356,13 @@ impl HttpSession {
         self.jar.as_ref()
     }
 
+    /// Restore the persisted browser user agent after resume.
+    pub(crate) fn restore_user_agent(&self, user_agent: Option<&str>) {
+        if let Some(jar) = &self.jar {
+            jar.restore_user_agent(user_agent);
+        }
+    }
+
     /// Execute one HTTP request attempt without following redirects.
     pub async fn fetch_once(&self, url: &Url) -> AttemptOutcome {
         match tokio::time::timeout(

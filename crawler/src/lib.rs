@@ -24,6 +24,7 @@ pub mod robots;
 mod run;
 pub mod run_dir;
 pub mod store;
+mod test_hooks;
 pub mod url_scope;
 
 /// Client-generated UUIDv7 run identifier string.
@@ -49,6 +50,8 @@ pub use events::{
     RunSnapshot, RunState, UrlState, VerificationOutcome, VerificationReason,
 };
 pub use gate::{RequestGate, RequestPermit};
+#[doc(hidden)]
+pub use test_hooks::{TestHook, TestHookAction, TestHookGuard, clear_test_hook, install_test_hook};
 pub use url_scope::{
     PSL_SNAPSHOT_DATE, PSL_VERSION, Scope, ScopeInfo, host_in_scope, is_in_scope,
     normalize_root_url, normalize_root_url_string, registrable_domain, registrable_domain_for_host,

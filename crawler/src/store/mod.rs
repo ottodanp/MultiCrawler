@@ -310,6 +310,32 @@ impl Store {
         .await
     }
 
+    /// Claim the next page URL using BFS depth + host rotation.
+    pub async fn claim_next_url_fair(
+        &self,
+        lease_token: &str,
+        now: &str,
+        lease_expires_at: &str,
+        after_host: &str,
+        after_depth: u32,
+    ) -> Result<Option<ClaimedUrl>, CrawlError> {
+        let lease_token = lease_token.to_owned();
+        let now = now.to_owned();
+        let lease_expires_at = lease_expires_at.to_owned();
+        let after_host = after_host.to_owned();
+        self.write(move |connection| {
+            queries::claim_next_url_fair(
+                connection,
+                &lease_token,
+                &now,
+                &lease_expires_at,
+                &after_host,
+                after_depth,
+            )
+        })
+        .await
+    }
+
     /// Claim the next eligible asset URL under a lease.
     pub async fn claim_next_asset(
         &self,
@@ -324,6 +350,118 @@ impl Store {
             queries::claim_next_asset(connection, &lease_token, &now, &lease_expires_at)
         })
         .await
+    }
+
+    /// Park a claimed URL back to the queue with a durable cooldown timestamp.
+    pub async fn park_url_claim(
+        &self,
+        url_key: &str,
+        lease_token: &str,
+        next_attempt_at: &str,
+        now: &str,
+    ) -> Result<bool, CrawlError> {
+        let url_key = url_key.to_owned();
+        let lease_token = lease_token.to_owned();
+        let next_attempt_at = next_attempt_at.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            queries::park_url_fenced(connection, &url_key, &lease_token, &next_attempt_at, &now)
+        })
+        .await
+    }
+
+    /// Requeue orphaned in-flight URLs (used by pause and crash recovery).
+    pub async fn requeue_in_flight(&self, now: &str) -> Result<u64, CrawlError> {
+        let now = now.to_owned();
+        self.write(move |connection| queries::requeue_in_flight(connection, &now))
+            .await
+    }
+
+    /// Earliest future parked retry timestamp among queued URLs.
+    pub fn next_parked_at(
+        &self,
+        include_assets: bool,
+    ) -> Result<Option<crate::Timestamp>, CrawlError> {
+        self.read(move |connection| queries::next_parked_at(connection, include_assets))
+    }
+
+    /// Pending artifact paths to clean up during crash recovery.
+    pub fn pending_artifact_paths(&self) -> Result<Vec<queries::ArtifactPath>, CrawlError> {
+        self.read(queries::load_pending_artifact_paths)
+    }
+
+    /// Pending artifact rows including artifact IDs for retry-safe cleanup.
+    pub(crate) fn pending_artifact_cleanup_rows(
+        &self,
+    ) -> Result<Vec<(String, queries::ArtifactPath)>, CrawlError> {
+        self.read(queries::load_pending_artifact_cleanup_rows)
+    }
+
+    /// Claim the URL bound to a verification retry when it is due.
+    pub async fn claim_url_by_key_fenced(
+        &self,
+        url_key: &str,
+        lease_token: &str,
+        now: &str,
+        lease_expires_at: &str,
+    ) -> Result<Option<ClaimedUrl>, CrawlError> {
+        let url_key = url_key.to_owned();
+        let lease_token = lease_token.to_owned();
+        let now = now.to_owned();
+        let lease_expires_at = lease_expires_at.to_owned();
+        self.write(move |connection| {
+            queries::claim_url_by_key_fenced(
+                connection,
+                &url_key,
+                &lease_token,
+                &now,
+                &lease_expires_at,
+            )
+        })
+        .await
+    }
+
+    /// Read a URL's state and next-attempt time for verification recovery.
+    pub fn url_claim_schedule(
+        &self,
+        url_key: &str,
+    ) -> Result<Option<(String, Option<String>)>, CrawlError> {
+        let url_key = url_key.to_owned();
+        self.read(move |connection| queries::url_claim_schedule(connection, &url_key))
+    }
+
+    /// Find a queued or in-flight URL for a verification origin.
+    pub fn find_url_for_origin(
+        &self,
+        origin: &str,
+    ) -> Result<Option<(String, String)>, CrawlError> {
+        let origin = origin.to_owned();
+        self.read(move |connection| queries::find_url_for_origin(connection, &origin))
+    }
+
+    /// Mark pending artifacts removed after crash cleanup.
+    pub async fn mark_pending_artifacts_removed(&self) -> Result<u64, CrawlError> {
+        self.write(|connection| queries::mark_pending_artifacts_removed(connection))
+            .await
+    }
+
+    /// Latest persisted timestamps for rate-limited high-frequency events.
+    pub(crate) fn latest_rate_event_times(
+        &self,
+    ) -> Result<(Option<String>, Option<String>), CrawlError> {
+        self.read(queries::latest_rate_event_times)
+    }
+
+    /// Load distinct HTTP origins present in the URL frontier.
+    pub fn distinct_origins(&self) -> Result<Vec<String>, CrawlError> {
+        self.read(queries::load_distinct_origins)
+    }
+
+    /// Load all persisted per-origin verification states.
+    pub fn origin_verifications(
+        &self,
+    ) -> Result<Vec<queries::OriginVerificationState>, CrawlError> {
+        self.read(queries::load_origin_verifications)
     }
 
     /// Complete a claimed URL if its lease token still matches.
@@ -408,8 +546,20 @@ impl Store {
         &self,
         data: PageCommitData,
     ) -> Result<CommitPageResult, CrawlError> {
+        let hook_context = self.run_dir().display().to_string();
+        crate::test_hooks::point("commit", &hook_context)?;
         self.write(move |connection| queries::commit_page_result(connection, &data))
             .await
+    }
+
+    /// Verify that the run database accepts a write transaction.
+    pub async fn verify_writable(&self) -> Result<(), CrawlError> {
+        self.write(|connection| {
+            connection
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+                .map_err(queries::storage_error)
+        })
+        .await
     }
 
     /// Record one HTTP attempt if the lease still matches.
@@ -653,12 +803,32 @@ impl Store {
     }
 
     /// Persist or clear the run's pending verification record.
+    ///
+    /// Clears any previously stored verification retry trigger binding.
     pub async fn set_pending_verification(
         &self,
         pending: Option<crate::events::PendingVerification>,
     ) -> Result<(), CrawlError> {
         self.write(move |connection| {
             queries::set_pending_verification(connection, pending.as_ref())
+        })
+        .await
+    }
+
+    /// Persist a pending verification record together with its triggering URL.
+    pub(crate) async fn set_pending_verification_with_trigger(
+        &self,
+        pending: Option<crate::events::PendingVerification>,
+        trigger_url_key: Option<String>,
+        trigger_url: Option<String>,
+    ) -> Result<(), CrawlError> {
+        self.write(move |connection| {
+            queries::set_pending_verification_with_trigger(
+                connection,
+                pending.as_ref(),
+                trigger_url_key.as_deref(),
+                trigger_url.as_deref(),
+            )
         })
         .await
     }

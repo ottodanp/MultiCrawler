@@ -51,6 +51,10 @@ pub struct StoredRun {
     pub export_generation: u64,
     /// Pending verification record, if any.
     pub pending_verification: Option<PendingVerification>,
+    /// Triggering URL key bound to the pending verification retry.
+    pub pending_trigger_url_key: Option<String>,
+    /// Triggering canonical URL bound to the pending verification retry.
+    pub pending_trigger_url: Option<String>,
     /// Detected browser version, if any.
     pub browser_version: Option<String>,
 }
@@ -97,6 +101,8 @@ pub struct ClaimedUrl {
     pub lease_expires_at: Timestamp,
     /// Redirect hops already followed before this claim's URL was reached.
     pub redirect_hops: u32,
+    /// Consecutive parked retry outcomes since the last non-retry attempt.
+    pub retry_count: u32,
 }
 
 /// Result fields committed with a successful page fetch.
@@ -426,35 +432,55 @@ pub fn url_key_for(canonical_url: &str) -> String {
 }
 
 /// Load the singleton run row.
+///
+/// Read-only callers such as `RunReader` may open legacy pre-v6 databases
+/// whose `run` table does not yet have the pending-trigger columns. Missing
+/// columns project as `NULL` without writing or migrating the database.
 pub fn load_run(conn: &Connection) -> Result<StoredRun, CrawlError> {
+    let trigger_key = if super::schema::column_exists(conn, "run", "pending_trigger_url_key")
+        .map_err(storage_error)?
+    {
+        "pending_trigger_url_key"
+    } else {
+        "NULL AS pending_trigger_url_key"
+    };
+    let trigger_url = if super::schema::column_exists(conn, "run", "pending_trigger_url")
+        .map_err(storage_error)?
+    {
+        "pending_trigger_url"
+    } else {
+        "NULL AS pending_trigger_url"
+    };
+    let query = format!(
+        "SELECT run_id, site_id, batch_id, root_url, registrable_domain, scope, state,
+                pause_reason, error_summary, config_json, created_at, started_at,
+                finished_at, export_generation, pending_verification_json, browser_version,
+                {trigger_key}, {trigger_url}
+         FROM run WHERE id = 1"
+    );
     let row = conn
-        .query_row(
-            "SELECT run_id, site_id, batch_id, root_url, registrable_domain, scope, state,
-                    pause_reason, error_summary, config_json, created_at, started_at,
-                    finished_at, export_generation, pending_verification_json, browser_version
-             FROM run WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                    row.get::<_, Option<String>>(12)?,
-                    row.get::<_, i64>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                ))
-            },
-        )
+        .query_row(&query, [], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+            ))
+        })
         .optional()
         .map_err(storage_error)?;
     let Some((
@@ -474,6 +500,8 @@ pub fn load_run(conn: &Connection) -> Result<StoredRun, CrawlError> {
         export_generation,
         pending_verification_json,
         browser_version,
+        pending_trigger_url_key,
+        pending_trigger_url,
     )) = row
     else {
         return Err(CrawlError::NotFound {
@@ -514,6 +542,8 @@ pub fn load_run(conn: &Connection) -> Result<StoredRun, CrawlError> {
         finished_at,
         export_generation: export_generation.max(0) as u64,
         pending_verification,
+        pending_trigger_url_key,
+        pending_trigger_url,
         browser_version,
     })
 }
@@ -676,6 +706,25 @@ fn insert_url_in_transaction(
     Ok(url_key)
 }
 
+fn consecutive_retry_count(conn: &Connection, url_key: &str) -> Result<u32, CrawlError> {
+    let last_non_retry: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(id) FROM attempts WHERE url_key = ?1 AND outcome != 'retry'",
+            params![url_key],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    let retries: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM attempts
+             WHERE url_key = ?1 AND outcome = 'retry' AND id > ?2",
+            params![url_key, last_non_retry.unwrap_or(0)],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(retries.max(0) as u32)
+}
+
 /// Claim the next eligible queued or expired-lease URL under a new lease.
 pub fn claim_next_url(
     conn: &mut Connection,
@@ -749,6 +798,7 @@ pub fn claim_next_url(
         transaction.commit().map_err(storage_error)?;
         return Ok(None);
     }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
     transaction.commit().map_err(storage_error)?;
     Ok(Some(claimed_url_from_fields(
         url_key,
@@ -758,6 +808,7 @@ pub fn claim_next_url(
         depth,
         attempt_count,
         redirect_hops,
+        retry_count,
         &kind,
         css_depth,
         lease_token,
@@ -838,6 +889,7 @@ pub fn claim_next_asset(
         transaction.commit().map_err(storage_error)?;
         return Ok(None);
     }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
     transaction.commit().map_err(storage_error)?;
     Ok(Some(claimed_url_from_fields(
         url_key,
@@ -847,6 +899,7 @@ pub fn claim_next_asset(
         depth,
         attempt_count,
         redirect_hops,
+        retry_count,
         &kind,
         css_depth,
         lease_token,
@@ -863,6 +916,7 @@ fn claimed_url_from_fields(
     depth: i64,
     attempt_count: i64,
     redirect_hops: i64,
+    retry_count: u32,
     kind: &str,
     css_depth: i64,
     lease_token: &str,
@@ -884,7 +938,110 @@ fn claimed_url_from_fields(
         lease_token: lease_token.to_owned(),
         lease_expires_at: lease_expires_at.to_owned(),
         redirect_hops: redirect_hops.max(0) as u32,
+        retry_count,
     }
+}
+
+/// Claim the next page URL with BFS depth ordering and host rotation within a
+/// depth. `after_host` is the previously claimed host (empty to start).
+pub fn claim_next_url_fair(
+    conn: &mut Connection,
+    lease_token: &str,
+    now: &str,
+    lease_expires_at: &str,
+    after_host: &str,
+    after_depth: u32,
+) -> Result<Option<ClaimedUrl>, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let row = transaction
+        .query_row(
+            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops,
+                    kind, css_depth
+             FROM urls
+             WHERE kind = 'page'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1)
+               )
+             ORDER BY depth ASC,
+                      CASE WHEN depth = ?3 AND ?2 != ''
+                           THEN CASE WHEN host > ?2 THEN 0 ELSE 1 END
+                           ELSE 0 END ASC,
+                      CASE WHEN depth = ?3 AND ?2 != '' AND host > ?2
+                           THEN host END ASC,
+                      CASE WHEN depth = ?3 AND ?2 != '' AND host <= ?2
+                           THEN host END ASC,
+                      rowid ASC
+             LIMIT 1",
+            params![now, after_host, i64::from(after_depth)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some((
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        kind,
+        css_depth,
+    )) = row
+    else {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    };
+    let changed = transaction
+        .execute(
+            "UPDATE urls
+             SET state = 'in_flight', lease_token = ?1, lease_expires_at = ?2, updated_at = ?3
+             WHERE url_key = ?4
+               AND kind = 'page'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?3))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?3)
+               )",
+            params![lease_token, lease_expires_at, now, url_key],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(Some(claimed_url_from_fields(
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        retry_count,
+        &kind,
+        css_depth,
+        lease_token,
+        lease_expires_at,
+    )))
 }
 
 /// Commit a completed URL only when the lease token still matches.
@@ -970,12 +1127,322 @@ pub fn release_url_fenced(
         .execute(
             "UPDATE urls
              SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
-                 next_attempt_at = NULL, updated_at = ?1
+                 updated_at = ?1
              WHERE url_key = ?2 AND state = 'in_flight' AND lease_token = ?3",
             params![now, url_key, lease_token],
         )
         .map_err(storage_error)?;
     Ok(changed == 1)
+}
+
+/// Park a claimed URL back to the queue with a durable next-attempt timestamp.
+pub fn park_url_fenced(
+    conn: &Connection,
+    url_key: &str,
+    lease_token: &str,
+    next_attempt_at: &str,
+    now: &str,
+) -> Result<bool, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE urls
+             SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
+                 next_attempt_at = ?1, updated_at = ?2
+             WHERE url_key = ?3 AND state = 'in_flight' AND lease_token = ?4",
+            params![next_attempt_at, now, url_key, lease_token],
+        )
+        .map_err(storage_error)?;
+    Ok(changed == 1)
+}
+
+/// Requeue every orphaned in-flight URL after pause/crash recovery.
+pub fn requeue_in_flight(conn: &Connection, now: &str) -> Result<u64, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE urls
+             SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
+                 updated_at = ?1
+             WHERE state = 'in_flight'",
+            params![now],
+        )
+        .map_err(storage_error)?;
+    Ok(changed as u64)
+}
+
+/// Earliest future parked retry timestamp among queued URLs, if any.
+pub fn next_parked_at(
+    conn: &Connection,
+    include_assets: bool,
+) -> Result<Option<Timestamp>, CrawlError> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT MIN(next_attempt_at) FROM urls
+             WHERE state = 'queued' AND next_attempt_at IS NOT NULL
+               AND (kind = 'page' OR (?1 != 0 AND kind = 'asset'))
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)",
+            params![if include_assets { 1_i64 } else { 0_i64 }],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(value)
+}
+
+/// Pending artifact paths that must be deleted during crash recovery.
+pub fn load_pending_artifact_paths(conn: &Connection) -> Result<Vec<ArtifactPath>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT relative_path, temp_path FROM artifacts
+             WHERE state = 'pending' ORDER BY id ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(ArtifactPath {
+                relative_path: row.get(0)?,
+                temp_path: row.get(1)?,
+            })
+        })
+        .map_err(storage_error)?;
+    let mut paths = Vec::new();
+    for row in rows {
+        paths.push(row.map_err(storage_error)?);
+    }
+    Ok(paths)
+}
+
+/// Mark all pending artifact rows removed during crash recovery.
+pub fn mark_pending_artifacts_removed(conn: &Connection) -> Result<u64, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE artifacts SET state = 'removed' WHERE state = 'pending'",
+            [],
+        )
+        .map_err(storage_error)?;
+    Ok(changed as u64)
+}
+
+/// Find a queued or in-flight URL for a pending verification origin.
+pub fn find_url_for_origin(
+    conn: &Connection,
+    origin: &str,
+) -> Result<Option<(String, String)>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT url_key, canonical_url FROM urls
+             WHERE state IN ('queued', 'in_flight')
+             ORDER BY depth ASC, rowid ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(storage_error)?;
+    for row in rows {
+        let (url_key, canonical_url) = row.map_err(storage_error)?;
+        if let Ok(parsed) = url::Url::parse(&canonical_url)
+            && crate::robots::origin_key(&parsed) == origin
+        {
+            return Ok(Some((url_key, canonical_url)));
+        }
+    }
+    Ok(None)
+}
+
+/// Claim one specific URL when it is due (used by verification retry recovery).
+pub fn claim_url_by_key_fenced(
+    conn: &mut Connection,
+    url_key: &str,
+    lease_token: &str,
+    now: &str,
+    lease_expires_at: &str,
+) -> Result<Option<ClaimedUrl>, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let row = transaction
+        .query_row(
+            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count,
+                    redirect_hops, kind, css_depth
+             FROM urls
+             WHERE url_key = ?1
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?2))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?2)
+               )",
+            params![url_key, now],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some((
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        kind,
+        css_depth,
+    )) = row
+    else {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    };
+    let changed = transaction
+        .execute(
+            "UPDATE urls
+             SET state = 'in_flight', lease_token = ?1, lease_expires_at = ?2, updated_at = ?3
+             WHERE url_key = ?4
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?3))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?3)
+               )",
+            params![lease_token, lease_expires_at, now, url_key],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    }
+    let retry_count = consecutive_retry_count(&transaction, &url_key)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(Some(claimed_url_from_fields(
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        retry_count,
+        &kind,
+        css_depth,
+        lease_token,
+        lease_expires_at,
+    )))
+}
+
+/// Read a URL's state and next-attempt timestamp for verification recovery.
+pub fn url_claim_schedule(
+    conn: &Connection,
+    url_key: &str,
+) -> Result<Option<(String, Option<String>)>, CrawlError> {
+    conn.query_row(
+        "SELECT state, next_attempt_at FROM urls WHERE url_key = ?1",
+        params![url_key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(storage_error)
+}
+
+/// Pending artifact rows including their artifact IDs for retry-safe cleanup.
+pub fn load_pending_artifact_cleanup_rows(
+    conn: &Connection,
+) -> Result<Vec<(String, ArtifactPath)>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT artifact_id, relative_path, temp_path FROM artifacts
+             WHERE state = 'pending' ORDER BY id ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ArtifactPath {
+                    relative_path: row.get(1)?,
+                    temp_path: row.get(2)?,
+                },
+            ))
+        })
+        .map_err(storage_error)?;
+    let mut values = Vec::new();
+    for row in rows {
+        values.push(row.map_err(storage_error)?);
+    }
+    Ok(values)
+}
+
+/// Latest persisted timestamps for rate-limited high-frequency events.
+pub fn latest_rate_event_times(
+    conn: &Connection,
+) -> Result<(Option<String>, Option<String>), CrawlError> {
+    conn.query_row(
+        "SELECT
+            (SELECT at FROM run_events WHERE kind = 'run_progress' ORDER BY seq DESC LIMIT 1),
+            (SELECT at FROM run_events WHERE kind = 'run_data_changed' ORDER BY seq DESC LIMIT 1)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .map_err(storage_error)
+}
+
+/// Load distinct HTTP origins present in the URL frontier.
+pub fn load_distinct_origins(conn: &Connection) -> Result<Vec<String>, CrawlError> {
+    let mut statement = conn
+        .prepare("SELECT DISTINCT canonical_url FROM urls ORDER BY canonical_url ASC")
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut origins = HashSet::new();
+    for row in rows {
+        let url = row.map_err(storage_error)?;
+        if let Ok(parsed) = url::Url::parse(&url) {
+            origins.insert(crate::robots::origin_key(&parsed));
+        }
+    }
+    let mut origins: Vec<String> = origins.into_iter().collect();
+    origins.sort();
+    Ok(origins)
+}
+
+/// Load all persisted per-origin verification states.
+pub fn load_origin_verifications(
+    conn: &Connection,
+) -> Result<Vec<OriginVerificationState>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT origin, host, consecutive_attempts, browser_only, blocked_challenge
+             FROM origin_verification ORDER BY origin ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            let attempts: i64 = row.get(2)?;
+            let browser_only: i64 = row.get(3)?;
+            let blocked: i64 = row.get(4)?;
+            Ok(OriginVerificationState {
+                origin: row.get(0)?,
+                host: row.get(1)?,
+                consecutive_attempts: attempts.clamp(0, i64::from(u8::MAX)) as u8,
+                browser_only: browser_only != 0,
+                blocked_challenge: blocked != 0,
+            })
+        })
+        .map_err(storage_error)?;
+    let mut states = Vec::new();
+    for row in rows {
+        states.push(row.map_err(storage_error)?);
+    }
+    Ok(states)
 }
 
 /// Atomically commit a fenced page completion, its link edges, and discovered URLs.
@@ -1800,9 +2267,23 @@ pub fn upsert_origin_verification(
 }
 
 /// Persist or clear the run's pending verification record.
+///
+/// This direct helper does not bind a retry trigger, so any previously stored
+/// trigger key/URL is cleared to avoid stale retry ownership.
 pub fn set_pending_verification(
     conn: &Connection,
     pending: Option<&PendingVerification>,
+) -> Result<(), CrawlError> {
+    set_pending_verification_with_trigger(conn, pending, None, None)
+}
+
+/// Persist or clear the pending verification record together with the
+/// triggering URL bound for retry recovery.
+pub fn set_pending_verification_with_trigger(
+    conn: &Connection,
+    pending: Option<&PendingVerification>,
+    trigger_url_key: Option<&str>,
+    trigger_url: Option<&str>,
 ) -> Result<(), CrawlError> {
     let payload = match pending {
         Some(pending) => Some(serde_json::to_string(pending).map_err(|error| {
@@ -1810,10 +2291,16 @@ pub fn set_pending_verification(
         })?),
         None => None,
     };
+    let trigger_url_key = pending.and(trigger_url_key);
+    let trigger_url = pending.and(trigger_url);
     let changed = conn
         .execute(
-            "UPDATE run SET pending_verification_json = ?1 WHERE id = 1",
-            params![payload],
+            "UPDATE run
+             SET pending_verification_json = ?1,
+                 pending_trigger_url_key = ?2,
+                 pending_trigger_url = ?3
+             WHERE id = 1",
+            params![payload, trigger_url_key, trigger_url],
         )
         .map_err(storage_error)?;
     if changed != 1 {
@@ -2460,7 +2947,11 @@ pub fn exclude_host(
         if pending_host == host {
             transaction
                 .execute(
-                    "UPDATE run SET pending_verification_json = NULL WHERE id = 1",
+                    "UPDATE run
+                     SET pending_verification_json = NULL,
+                         pending_trigger_url_key = NULL,
+                         pending_trigger_url = NULL
+                     WHERE id = 1",
                     [],
                 )
                 .map_err(storage_error)?;
