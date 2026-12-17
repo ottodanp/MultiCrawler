@@ -1,0 +1,631 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AppEvent } from "@/lib/ipc/types";
+
+const tauri = vi.hoisted(() => {
+  type Handler = (event: unknown) => void;
+  type ChannelLike = { id: number; onmessage: Handler };
+  const invoke = vi.fn();
+  const channels: ChannelLike[] = [];
+  class Channel<T> {
+    id: number;
+    onmessage: (response: T) => void = () => undefined;
+    constructor(onmessage?: (response: T) => void) {
+      this.id = channels.length + 1;
+      if (onmessage) {
+        this.onmessage = onmessage;
+      }
+      channels.push(this as unknown as ChannelLike);
+    }
+  }
+  return { invoke, channels, Channel };
+});
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: tauri.invoke,
+  Channel: tauri.Channel,
+}));
+
+import { API_METHODS, COMMAND_NAMES } from "@/lib/ipc/api";
+import {
+  FIXTURE_XSS_NAME,
+  fixtureAppInfo,
+  fixtureAppSettings,
+  fixtureBatchIds,
+  fixtureBatchSummary,
+  fixtureEvents,
+  fixtureLinkPage,
+  fixtureLogPage,
+  fixtureMatchPage,
+  fixtureOutputRootChoice,
+  fixturePatternSet,
+  fixturePatternSetInput,
+  fixturePendingVerification,
+  fixtureRunConfigSnapshot,
+  fixtureRunIds,
+  fixtureRunSummary,
+  fixtureSessionStatus,
+  fixtureSiteDocs,
+  fixtureSiteIds,
+  fixtureSiteInput,
+  fixtureSiteXss,
+  fixtureSubdomainBlog,
+  fixtureSubdomainList,
+} from "@/lib/ipc/fixtures";
+import { MockApi } from "@/lib/ipc/mock-api";
+import { TauriApi } from "@/lib/ipc/tauri-api";
+
+describe("TauriApi", () => {
+  beforeEach(() => {
+    tauri.invoke.mockReset();
+    tauri.invoke.mockResolvedValue(null);
+    tauri.channels.length = 0;
+  });
+
+  it("passes exact contract command names and snake_case arguments to invoke", async () => {
+    const api = new TauriApi();
+    const seenCommands = new Set<string>();
+
+    async function expectInvoke(
+      call: () => Promise<unknown>,
+      command: string,
+      args: Record<string, unknown>,
+    ) {
+      tauri.invoke.mockClear();
+      await call();
+      expect(tauri.invoke).toHaveBeenCalledTimes(1);
+      expect(tauri.invoke).toHaveBeenCalledWith(command, args);
+      for (const key of Object.keys(args)) {
+        expect(key, `${command} argument ${key} is snake_case`).toMatch(
+          /^[a-z0-9_]+$/,
+        );
+      }
+      seenCommands.add(command);
+    }
+
+    await expectInvoke(() => api.getAppInfo(), "get_app_info", {});
+    await expectInvoke(() => api.listSites(), "list_sites", {});
+    await expectInvoke(
+      () => api.saveSite(fixtureSiteInput),
+      "save_site",
+      { ...fixtureSiteInput },
+    );
+    await expectInvoke(
+      () => api.deleteSite("site-1"),
+      "delete_site",
+      { site_id: "site-1" },
+    );
+    await expectInvoke(
+      () => api.startRun({ site_id: "site-1" }),
+      "start_run",
+      { site_id: "site-1" },
+    );
+    await expectInvoke(
+      () =>
+        api.startRun({
+          site_id: "site-1",
+          per_site_concurrency: 6,
+          global_concurrency: 10,
+          output_root: "C:\\Output",
+        }),
+      "start_run",
+      {
+        site_id: "site-1",
+        per_site_concurrency: 6,
+        global_concurrency: 10,
+        output_root: "C:\\Output",
+      },
+    );
+    await expectInvoke(
+      () => api.getRun("run-1"),
+      "get_run",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.getRunConfig("run-1"),
+      "get_run_config",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.openRunFolder("run-1"),
+      "open_run_folder",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.openRunFolder("run-1", "logs"),
+      "open_run_folder",
+      { run_id: "run-1", subpath: "logs" },
+    );
+    await expectInvoke(
+      () => api.getAppSettings(),
+      "get_app_settings",
+      {},
+    );
+    await expectInvoke(
+      () => api.listRunLogs("run-1"),
+      "list_run_logs",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.listRunLogs("run-1", { cursor: "c1", limit: 25 }),
+      "list_run_logs",
+      { run_id: "run-1", cursor: "c1", limit: 25 },
+    );
+    await expectInvoke(
+      () => api.listRunSubdomains("run-1"),
+      "list_run_subdomains",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.excludeSubdomain("run-1", "blog.example.test"),
+      "exclude_subdomain",
+      { run_id: "run-1", host: "blog.example.test" },
+    );
+    await expectInvoke(
+      () => api.listRunLinks("run-1", { classification: "internal" }),
+      "list_run_links",
+      { run_id: "run-1", classification: "internal" },
+    );
+    await expectInvoke(
+      () =>
+        api.listRunLinks("run-1", {
+          classification: "excluded",
+          search: "guide",
+          cursor: "c2",
+          limit: 10,
+        }),
+      "list_run_links",
+      {
+        run_id: "run-1",
+        classification: "excluded",
+        search: "guide",
+        cursor: "c2",
+        limit: 10,
+      },
+    );
+    await expectInvoke(
+      () => api.cancelRun("run-1"),
+      "cancel_run",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.listPatternSets(),
+      "list_pattern_sets",
+      {},
+    );
+    await expectInvoke(
+      () => api.savePatternSet(fixturePatternSetInput),
+      "save_pattern_set",
+      { ...fixturePatternSetInput },
+    );
+    await expectInvoke(
+      () => api.deletePatternSet("pattern-1"),
+      "delete_pattern_set",
+      { pattern_set_id: "pattern-1" },
+    );
+    await expectInvoke(
+      () => api.listRunMatches("run-1"),
+      "list_run_matches",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () =>
+        api.listRunMatches("run-1", {
+          pattern_set: "Sensitive markers",
+          search: "api",
+          cursor: "c3",
+          limit: 20,
+        }),
+      "list_run_matches",
+      {
+        run_id: "run-1",
+        pattern_set: "Sensitive markers",
+        search: "api",
+        cursor: "c3",
+        limit: 20,
+      },
+    );
+    await expectInvoke(
+      () => api.listRunFiles("run-1"),
+      "list_run_files",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.listRunFiles("run-1", "saved"),
+      "list_run_files",
+      { run_id: "run-1", directory: "saved" },
+    );
+    await expectInvoke(
+      () => api.startBatch({ site_ids: ["a", "b"] }),
+      "start_batch",
+      { site_ids: ["a", "b"] },
+    );
+    await expectInvoke(
+      () =>
+        api.startBatch({
+          site_ids: ["a"],
+          global_concurrency: 12,
+          output_root: "D:\\Runs",
+        }),
+      "start_batch",
+      {
+        site_ids: ["a"],
+        global_concurrency: 12,
+        output_root: "D:\\Runs",
+      },
+    );
+    await expectInvoke(
+      () => api.getBatch("batch-1"),
+      "get_batch",
+      { batch_id: "batch-1" },
+    );
+    await expectInvoke(
+      () => api.pauseRun("run-1"),
+      "pause_run",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.resumeRun("run-1"),
+      "resume_run",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.beginVerification("run-1"),
+      "begin_verification",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.completeVerification("run-1"),
+      "complete_verification",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.skipVerification("run-1"),
+      "skip_verification",
+      { run_id: "run-1" },
+    );
+    await expectInvoke(
+      () => api.setCookieHeader("site-1", "session=abc"),
+      "set_cookie_header",
+      { site_id: "site-1", cookie_header: "session=abc" },
+    );
+    await expectInvoke(
+      () => api.clearCookieHeader("site-1"),
+      "clear_cookie_header",
+      { site_id: "site-1" },
+    );
+    await expectInvoke(
+      () => api.getSessionStatus("site-1"),
+      "get_session_status",
+      { site_id: "site-1" },
+    );
+    await expectInvoke(() => api.listRuns(), "list_runs", {});
+    await expectInvoke(
+      () =>
+        api.listRuns({
+          state: "completed",
+          host: "example.test",
+          cursor: "c4",
+          limit: 30,
+        }),
+      "list_runs",
+      {
+        state: "completed",
+        host: "example.test",
+        cursor: "c4",
+        limit: 30,
+      },
+    );
+    await expectInvoke(
+      () => api.saveAppSettings(fixtureAppSettings),
+      "save_app_settings",
+      { ...fixtureAppSettings },
+    );
+    await expectInvoke(
+      () => api.pickOutputRoot(),
+      "pick_output_root",
+      {},
+    );
+
+    expect([...seenCommands].sort()).toEqual(
+      COMMAND_NAMES.filter((name) => name !== "subscribe_events").sort(),
+    );
+  });
+
+  it("subscribes through one Channel, forwards payloads in order, and replaces on resubscribe", async () => {
+    const api = new TauriApi();
+    const firstEvents: AppEvent[] = [];
+    const stopFirst = api.subscribeEvents((event) => {
+      firstEvents.push(event);
+    });
+
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    expect(tauri.invoke).toHaveBeenCalledWith("subscribe_events", {
+      channel: expect.any(tauri.Channel),
+    });
+    expect(tauri.channels).toHaveLength(1);
+    const firstChannel = tauri.channels[0];
+
+    firstChannel.onmessage(fixtureEvents[0]);
+    firstChannel.onmessage(fixtureEvents[1]);
+    expect(firstEvents).toEqual([fixtureEvents[0], fixtureEvents[1]]);
+
+    const secondEvents: AppEvent[] = [];
+    api.subscribeEvents((event) => {
+      secondEvents.push(event);
+    });
+    expect(tauri.channels).toHaveLength(2);
+    const secondChannel = tauri.channels[1];
+
+    // The previous channel no longer reaches either handler.
+    firstChannel.onmessage(fixtureEvents[2]);
+    expect(firstEvents).toHaveLength(2);
+    expect(secondEvents).toHaveLength(0);
+
+    secondChannel.onmessage(fixtureEvents[2]);
+    secondChannel.onmessage(fixtureEvents[3]);
+    expect(firstEvents).toHaveLength(2);
+    expect(secondEvents).toEqual([fixtureEvents[2], fixtureEvents[3]]);
+
+    // A stale unsubscribe from the replaced subscription leaves the new one intact.
+    stopFirst();
+    secondChannel.onmessage(fixtureEvents[4]);
+    expect(secondEvents).toEqual([
+      fixtureEvents[2],
+      fixtureEvents[3],
+      fixtureEvents[4],
+    ]);
+  });
+
+  it("stops forwarding after the active subscription unsubscribes", () => {
+    const api = new TauriApi();
+    const events: AppEvent[] = [];
+    const stop = api.subscribeEvents((event) => {
+      events.push(event);
+    });
+    const channel = tauri.channels[0];
+
+    channel.onmessage(fixtureEvents[0]);
+    stop();
+    channel.onmessage(fixtureEvents[1]);
+    expect(events).toEqual([fixtureEvents[0]]);
+
+    // stop() twice is harmless and a fresh subscribe still works.
+    stop();
+    api.subscribeEvents((event) => {
+      events.push(event);
+    });
+    tauri.channels[1].onmessage(fixtureEvents[2]);
+    expect(events).toEqual([fixtureEvents[0], fixtureEvents[2]]);
+  });
+});
+
+describe("MockApi", () => {
+  it("implements every MultiCrawlerApi method", () => {
+    const api = new MockApi() as unknown as Record<string, unknown>;
+    for (const method of API_METHODS) {
+      expect(typeof api[method], method).toBe("function");
+    }
+  });
+
+  it("returns deterministic typed fixtures for read commands", async () => {
+    const first = new MockApi();
+    const second = new MockApi();
+
+    expect(await first.getAppInfo()).toEqual(fixtureAppInfo);
+    expect(await first.getAppSettings()).toEqual(fixtureAppSettings);
+    expect(await first.listPatternSets()).toEqual([fixturePatternSet]);
+    expect(await first.listSites()).toEqual([fixtureSiteDocs, fixtureSiteXss]);
+    expect(await first.getRun(fixtureRunIds.primary)).toEqual(fixtureRunSummary);
+    expect(await first.getRunConfig(fixtureRunIds.primary)).toEqual(
+      fixtureRunConfigSnapshot,
+    );
+    expect(await first.listRunLogs(fixtureRunIds.primary)).toEqual(fixtureLogPage);
+    expect(await first.listRunSubdomains(fixtureRunIds.primary)).toEqual(
+      fixtureSubdomainList,
+    );
+    expect(
+      await first.listRunLinks(fixtureRunIds.primary, {
+        classification: "internal",
+      }),
+    ).toEqual(fixtureLinkPage);
+    expect(await first.listRunMatches(fixtureRunIds.primary)).toEqual(
+      fixtureMatchPage,
+    );
+    expect(await first.getBatch(fixtureBatchIds.primary)).toEqual(
+      fixtureBatchSummary,
+    );
+    expect(await first.getSessionStatus(fixtureSiteIds.docs)).toEqual(
+      fixtureSessionStatus,
+    );
+    expect(await first.pickOutputRoot()).toEqual(fixtureOutputRootChoice);
+
+    expect(await second.listSites()).toEqual(await first.listSites());
+    expect(await second.listRuns()).toEqual(await first.listRuns());
+    expect(await first.listRunFiles(fixtureRunIds.primary, "saved")).toMatchObject({
+      directory: "saved",
+      missing: false,
+    });
+    expect(await first.listRunFiles(fixtureRunIds.primary, "saved/unknown")).toMatchObject({
+      missing: true,
+    });
+  });
+
+  it("emits deterministic AppEvent sequences through its subscription", () => {
+    const api = new MockApi();
+    const received: AppEvent[] = [];
+    const unsubscribe = api.subscribeEvents((event) => {
+      received.push(event);
+    });
+    api.replayFixtureEvents();
+    expect(received).toEqual(fixtureEvents);
+
+    api.emit(fixtureEvents[0]);
+    expect(received).toHaveLength(fixtureEvents.length + 1);
+    expect(received.at(-1)).toEqual(fixtureEvents[0]);
+
+    unsubscribe();
+    api.replayFixtureEvents();
+    expect(received).toHaveLength(fixtureEvents.length + 1);
+
+    const other = new MockApi();
+    const otherReceived: AppEvent[] = [];
+    other.subscribeEvents((event) => {
+      otherReceived.push(event);
+    });
+    other.emitSequence(fixtureEvents);
+    expect(otherReceived).toEqual(received.slice(0, fixtureEvents.length));
+  });
+
+  it("covers state-changing commands with typed fixture data", async () => {
+    const api = new MockApi();
+
+    // Sites: save, start a run for the new domain, and delete an unused site.
+    const savedSite = await api.saveSite({
+      ...fixtureSiteInput,
+      root_url: "https://alpha.fixture.test/",
+      name: "Alpha fixture",
+    });
+    expect(savedSite.site_id).not.toBeNull();
+    expect(savedSite.registrable_domain).toBe("alpha.fixture.test");
+    const runStart = await api.startRun({
+      site_id: savedSite.site_id,
+      per_site_concurrency: 2,
+    });
+    expect(runStart.batch_id).toBeTruthy();
+    expect(runStart.run.state).toBe("queued");
+    await expect(api.openRunFolder(runStart.run.run_id, "links")).resolves.toBeNull();
+    await expect(api.openRunFolder(runStart.run.run_id, "..")).rejects.toMatchObject({
+      field: "subpath",
+    });
+
+    const disposable = await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: null,
+      root_url: "https://disposable.fixture.test/",
+      name: "Disposable",
+    });
+    await expect(api.deleteSite(disposable.site_id)).resolves.toBeNull();
+    await expect(api.deleteSite(savedSite.site_id)).rejects.toMatchObject({
+      code: "site_in_use",
+    });
+
+    // Batch launch with two fresh domains.
+    const beta = await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: null,
+      root_url: "https://beta.fixture.test/",
+      name: "Beta fixture",
+    });
+    const gamma = await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: null,
+      root_url: "https://gamma.fixture.test/",
+      name: "Gamma fixture",
+    });
+    const batch = await api.startBatch({
+      site_ids: [beta.site_id, gamma.site_id],
+      global_concurrency: 12,
+    });
+    expect(batch.runs).toHaveLength(2);
+    expect((await api.getBatch(batch.batch_id)).total_runs).toBe(2);
+    expect((await api.getAppSettings()).global_concurrency).toBe(12);
+
+    // Run controls and verification.
+    const paused = await api.pauseRun(fixtureRunIds.primary);
+    expect(paused.state).toBe("paused");
+    expect(paused.pause_reason).toBe("user");
+    const resumed = await api.resumeRun(fixtureRunIds.primary);
+    expect(resumed.state).toBe("running");
+    await expect(api.beginVerification(fixtureRunIds.primary)).resolves.toBeNull();
+    expect((await api.getRun(fixtureRunIds.primary)).pending_verification).toEqual(
+      fixturePendingVerification,
+    );
+    await expect(api.completeVerification(fixtureRunIds.primary)).resolves.toBeNull();
+    expect((await api.getRun(fixtureRunIds.primary)).pending_verification).toBeNull();
+    await expect(api.beginVerification(fixtureRunIds.primary)).resolves.toBeNull();
+    await expect(api.skipVerification(fixtureRunIds.primary)).resolves.toBeNull();
+
+    // Subdomain exclusion.
+    const excluded = await api.excludeSubdomain(
+      fixtureRunIds.primary,
+      fixtureSubdomainBlog.host,
+    );
+    expect(excluded.excluded_at).not.toBeNull();
+    const subdomains = await api.listRunSubdomains(fixtureRunIds.primary);
+    expect(subdomains.excluded.map((record) => record.host)).toContain(
+      fixtureSubdomainBlog.host,
+    );
+    await expect(
+      api.excludeSubdomain(fixtureRunIds.primary, "docs.example.test"),
+    ).rejects.toMatchObject({ code: "root_host" });
+
+    // Links, matches, files, logs.
+    const externalLinks = await api.listRunLinks(fixtureRunIds.primary, {
+      classification: "external",
+    });
+    expect(externalLinks.items[0]?.kind).toBe("link");
+    const excludedLinks = await api.listRunLinks(fixtureRunIds.primary, {
+      classification: "excluded",
+    });
+    expect(excludedLinks.items[0]?.exclusion_reason).toBe("source_host_excluded");
+    expect(
+      (await api.listRunMatches(fixtureRunIds.primary, { search: "api_key" })).items,
+    ).toHaveLength(1);
+    expect((await api.listRunFiles(fixtureRunIds.primary)).entries).toHaveLength(2);
+    expect((await api.listRunLogs(fixtureRunIds.primary)).items).toEqual([
+      fixtureLogPage.items[0],
+    ]);
+
+    // Pattern sets: save a new unreferenced set and delete it.
+    const newSet = await api.savePatternSet({
+      pattern_set_id: null,
+      name: "XSS fixture set",
+      patterns: [
+        {
+          kind: "literal",
+          pattern: FIXTURE_XSS_NAME,
+          case_sensitive: false,
+        },
+      ],
+    });
+    expect(newSet.pattern_set_id).not.toBeNull();
+    await expect(api.deletePatternSet(newSet.pattern_set_id)).resolves.toBeNull();
+    await expect(
+      api.deletePatternSet(fixturePatternSet.pattern_set_id),
+    ).rejects.toMatchObject({ code: "pattern_set_in_use" });
+    await expect(
+      api.savePatternSet({
+        pattern_set_id: null,
+        name: "Invalid regex",
+        patterns: [{ kind: "regex", pattern: "(?=lookaround)", case_sensitive: false }],
+      }),
+    ).rejects.toMatchObject({ field: "patterns" });
+
+    // Sessions.
+    const stored = await api.setCookieHeader(fixtureSiteIds.xss, "session=abc");
+    expect(stored.cookie_header_present).toBe(true);
+    expect(stored.cookie_header_length).toBe("session=abc".length);
+    expect(JSON.stringify(stored)).not.toContain("abc");
+    await expect(
+      api.setCookieHeader(fixtureSiteIds.xss, "bad\r\nvalue"),
+    ).rejects.toMatchObject({ field: "cookie_header" });
+    const cleared = await api.clearCookieHeader(fixtureSiteIds.xss);
+    expect(cleared.cookie_header_present).toBe(false);
+
+    // Settings, runs list, and cancellation.
+    const savedSettings = await api.saveAppSettings({
+      output_root: "C:\\Users\\demo\\Documents\\MultiCrawler",
+      global_concurrency: 8,
+    });
+    expect(savedSettings.global_concurrency).toBe(8);
+    expect((await api.listRuns({ state: "completed" })).items.length).toBeGreaterThan(0);
+    const cancelled = await api.cancelRun(runStart.run.run_id);
+    expect(cancelled.state).toBe("cancelled");
+    await expect(api.cancelRun(runStart.run.run_id)).rejects.toMatchObject({
+      code: "invalid_state",
+    });
+    await expect(api.resumeRun(runStart.run.run_id)).rejects.toMatchObject({
+      code: "invalid_state",
+    });
+  });
+});
