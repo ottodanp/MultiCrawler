@@ -18,6 +18,10 @@ use multicrawler_crawler::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+// Opt-in real-browser tests share process-global test launch hooks; serialize
+// them so `cargo test -- --ignored` is safe under the default test harness.
+static REAL_BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TempDir {
     path: PathBuf,
 }
@@ -899,6 +903,7 @@ async fn top_level_browser_redirect_to_excluded_host_records_excluded_row() {
 #[tokio::test]
 #[ignore = "requires an installed Chrome, Edge, or Chromium and loopback fixture"]
 async fn real_installed_chromium_renders_spa_shell_and_closes_cleanly() {
+    let _real_browser_guard = REAL_BROWSER_TEST_LOCK.lock().await;
     let fixture = FixtureServer::start().await;
     let host = "real-render.test";
     let outside = "outside-real.test";
@@ -1071,6 +1076,7 @@ async fn real_installed_chromium_renders_spa_shell_and_closes_cleanly() {
 #[tokio::test]
 #[ignore = "requires an installed Chrome, Edge, or Chromium and loopback fixture"]
 async fn real_installed_chromium_blocks_top_level_external_redirect() {
+    let _real_browser_guard = REAL_BROWSER_TEST_LOCK.lock().await;
     let fixture = FixtureServer::start().await;
     let host = "real-redirect.test";
     let outside = "outside-real-redirect.test";
