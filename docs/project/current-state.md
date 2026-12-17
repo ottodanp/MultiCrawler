@@ -8,7 +8,7 @@
 
 Stage 2 is complete and merged. Stage 3 implementation is running in isolated worktrees (all using DeepSeek V4.1 Flash, same model as the orchestrator):
 - **crawler Stage 3 agent** on `...\mc-worktrees\crawler` (branch `crawler`): U7 flags/matches/coverage, U8 raw save + URL-path mirror + files queries + pending artifacts, U9 JS shell detection + Chromium rendering/request interception/opt-in real-browser tests. Commits/pushes to `origin crawler`; read-only review required before merge.
-- **frontend Stage 3 agent** on `...\mc-worktrees\frontend` (branch `frontend`): U5 Pattern Sets library/editor/delete/validation/site selector, U6 Findings + coverage, output toggles/JS mode, Files tab. Commits/pushes to `origin frontend`; read-only review required before merge.
+- **frontend Stage 3 agent** on `...\mc-worktrees\frontend` (branch `frontend`): returned commit `ac8ef4d` (pushed) implementing U5 Pattern Sets library/editor/delete/validation/site selector and U6 Findings + coverage, output toggles/JS mode, Files tab; 19 files/134 tests and build/check:export passed in worktree. Independent read-only review is running; do not merge until accepted.
 - **client Stage 3 (U5)** is queued until crawler matches/files APIs are merged to `main`; sync `...\mc-worktrees\client` with main first, then implement pattern-set persistence/validation, matches/files commands, resolved pattern-set snapshots (removing the KI-10 placeholder), registrations/permissions, tests; review/merge.
 - **Stage 3 gate** after all three merge: full suites on `main`, opt-in real Chrome/Edge render test, Tauri debug build/launch, bounded GeeksforGeeks smoke per Handbook §8, docs updates.
 
