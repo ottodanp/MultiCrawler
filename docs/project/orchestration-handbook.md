@@ -113,7 +113,7 @@ Run full regression (`crawler` tests, `client` tests, `frontend` typecheck/lint/
 
 ## 9. Current Program Snapshot (verify against repo/worktrees before acting)
 
-**Always-current handoff lives in [current-state.md](current-state.md); read it before this section.** As of 2026-12-17, all OpenCode Go subagents stopped on the 5-hour usage limit (HTTP 429): no agents are running, crawler Stage 2 work is uncommitted in its worktree and must be recovered without discarding, frontend Stage 0–1 hotfix has not landed, and the expensive senior reviewer terminated without a final report (partial leads saved under `docs/project/reviews/`). Paid `opencode-go` agents should not be spawned until quota resets; prefer free/cheap models or direct orchestrator work. Earlier snapshot retained for context:
+**Always-current handoff lives in [current-state.md](current-state.md); read it before this section.** As of 2026-12-17, Stages 0–3 are merged, reviewed, gate-verified, and documented on `main`; no subagents are running. Stage 4 (sessions/concurrency/batches/resume) and Stage 5 (hardening/installer) remain. Earlier quota/recovery notes are historical. Prior snapshot retained for context:
 
 Earlier (pre-quota) snapshot:
 
