@@ -6,7 +6,7 @@
 
 ## Right Now — No Active Subagents
 
-Stages 0–5 are merged, reviewed, gate-verified, and documented on `main` (latest code merge `9329e4b`; docs commit follows). No subagents are running. Use DeepSeek V4.1 Flash for any future work; **do not spawn expensive models** (the old Gemini reviewer cost $2.24 and did not finish—never rerun it).
+Stages 0–5 are merged, reviewed, gate-verified, and documented on `main` (latest code merge `9329e4b`; docs commit follows). Use DeepSeek V4.1 Flash for any future work; **do not spawn expensive models** (the old Gemini reviewer cost $2.24 and did not finish—never rerun it). Delegation depth rule (user instruction 2026-12-17): subagents may create child subagents when necessary for efficiency (same approved model; one writer per worktree/branch); grandchildren may not spawn further subagents.
 
 **Final release artifact:** `client/src-tauri/target/release/bundle/nsis/MultiCrawler_0.1.0_x64-setup.exe` — 307,402,103 bytes (293.16 MiB), SHA-256 `405222CF4911F2523A4D0A880EC7BA7729E2AC800227D8A1A5BC516A56DE70F9`, built on final `main` `9329e4b` with NSIS `offlineInstaller`, `currentUser`, unsigned.
 

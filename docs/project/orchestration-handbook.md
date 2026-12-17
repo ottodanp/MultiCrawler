@@ -11,6 +11,7 @@ This handbook lets another orchestration agent continue the project without the 
 - User is unavailable during unattended development and asked for no questions: resolve minor ambiguities with conventional choices and record them in [decisions.md](decisions.md) or [known-issues.md](known-issues.md). Do not stop for non-blocking uncertainty; stop and report only if genuinely blocked by an unsafe or infeasible requirement.
 - Every submission gets a critical-but-bounded analysis: inspect the actual diff/tests, require evidence or a defense for material/non-obvious choices, fix real defects, then accept sound choices without re-litigating them or spiralling into unrelated rewrites.
 - At every stage, check whether safe independent work exists (reviews, QA tooling, docs, cleanup) and delegate it only if it does not touch files being modified by an active agent.
+- Delegation depth: implementation/review subagents may create their own child subagents when necessary for efficiency (same approved model only, e.g. DeepSeek V4.1 Flash; one writer per worktree/branch still applies); grandchild agents may not create further subagents. Parent agents remain responsible for their children's work and handover/report to the orchestrator.
 
 ## 2. Repository, Branches, and Worktrees
 
