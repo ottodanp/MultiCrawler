@@ -18,6 +18,7 @@ pub mod frontier;
 pub mod gate;
 pub mod http;
 pub mod outputs;
+pub mod paths;
 pub mod robots;
 mod run;
 pub mod run_dir;

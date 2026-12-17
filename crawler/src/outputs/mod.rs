@@ -1,7 +1,12 @@
 //! Atomic run exporters for link CSVs, flag matches, logs, and `run.json`.
 
 pub mod csv;
+pub mod files;
 pub mod manifest;
+pub mod mirror;
+pub mod publish;
+pub mod raw;
+pub(crate) mod safe_fs;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read as _;
@@ -283,4 +288,8 @@ fn storage_error(path: &Path, error: impl std::fmt::Display) -> CrawlError {
         path: Some(path.to_path_buf()),
         message: error.to_string(),
     }
+}
+
+pub(crate) fn stage_error(path: &Path, error: impl std::fmt::Display) -> CrawlError {
+    storage_error(path, error)
 }

@@ -533,8 +533,7 @@ impl CrawlHandle {
 
     /// List committed files under `saved/` or `mirror/`.
     pub async fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
-        let _ = directory;
-        Err(stub("CrawlHandle::files"))
+        self.inner.store.list_files(directory)
     }
 
     /// Query persisted run logs oldest-to-newest within a cursor page.
@@ -572,6 +571,7 @@ fn remove_pending_artifact(run_dir: &Path, relative_path: &str) -> Result<(), Cr
 /// Read-only access to a run directory's `run.db` without an active supervisor.
 #[derive(Debug, Clone)]
 pub struct RunReader {
+    run_dir: PathBuf,
     db_path: PathBuf,
 }
 
@@ -587,7 +587,10 @@ impl RunReader {
         }
         let connection = open_read_connection(&db_path)?;
         queries::load_run(&connection)?;
-        Ok(Self { db_path })
+        Ok(Self {
+            run_dir: run_dir.to_path_buf(),
+            db_path,
+        })
     }
 
     /// Return the persisted run snapshot.
@@ -622,8 +625,8 @@ impl RunReader {
 
     /// List committed files under `saved/` or `mirror/`.
     pub fn files(&self, directory: Option<&str>) -> Result<FileListing, CrawlError> {
-        let _ = directory;
-        Err(stub("RunReader::files"))
+        let connection = open_read_connection(&self.db_path)?;
+        crate::outputs::files::list_files(&self.run_dir, &connection, directory)
     }
 
     /// Query persisted run logs oldest-to-newest within a cursor page.

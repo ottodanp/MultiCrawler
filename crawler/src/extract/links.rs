@@ -37,6 +37,8 @@ pub struct ExtractedPage {
     pub links: Vec<ExtractedLink>,
     /// In-scope-or-not assets in first-seen order, deduplicated by canonical URL.
     pub assets: Vec<AssetRef>,
+    /// Canonical meta-refresh navigation URLs in first-seen order.
+    pub navigations: Vec<Url>,
 }
 
 /// Extract canonical links and assets from an HTML document.
@@ -103,5 +105,28 @@ pub fn extract_page(html: &str, document_url: &Url) -> ExtractedPage {
         });
     }
 
-    ExtractedPage { links, assets }
+    let mut navigations = Vec::new();
+    let mut seen_navigations = HashSet::new();
+    for raw_navigation in raw.navigations {
+        let raw_navigation = raw_navigation.trim();
+        if raw_navigation.is_empty() {
+            continue;
+        }
+        let Ok(joined) = base_url.join(raw_navigation) else {
+            continue;
+        };
+        let Ok(canonical) = canonicalize_url(joined.as_str()) else {
+            continue;
+        };
+        let canonical_url = canonical.to_string();
+        if seen_navigations.insert(canonical_url) {
+            navigations.push(canonical);
+        }
+    }
+
+    ExtractedPage {
+        links,
+        assets,
+        navigations,
+    }
 }

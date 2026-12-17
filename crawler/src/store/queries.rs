@@ -85,6 +85,10 @@ pub struct ClaimedUrl {
     pub host: String,
     /// Link depth from the root.
     pub depth: u32,
+    /// Page or asset row kind.
+    pub kind: UrlKind,
+    /// CSS recursion depth for assets discovered through CSS references.
+    pub css_depth: u32,
     /// Number of recorded attempts so far.
     pub attempt_count: u32,
     /// Lease token held by the worker.
@@ -179,6 +183,46 @@ pub struct DiscoveredItem {
     pub disposition: DiscoveryDisposition,
     /// Redirect hops followed before this URL when queued from a redirect split.
     pub redirect_hops: u32,
+    /// CSS recursion depth for assets discovered through CSS references.
+    pub css_depth: u32,
+}
+
+/// Pending artifact row inserted under a lease before the temp file is renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingArtifact {
+    /// Client-generated artifact identifier.
+    pub artifact_id: String,
+    /// Claimed URL key the artifact belongs to.
+    pub url_key: String,
+    /// Held lease token.
+    pub lease_token: String,
+    /// Claimed host key.
+    pub host: String,
+    /// Artifact kind (`raw`, `mirror`, or `asset`).
+    pub kind: String,
+    /// Final path relative to the run directory.
+    pub relative_path: String,
+    /// Temporary path relative to the run directory.
+    pub temp_path: Option<String>,
+    /// SHA-256 hex of the staged bytes.
+    pub sha256: String,
+    /// Size of the staged bytes.
+    pub size_bytes: u64,
+    /// Response or selected representation content type, when known.
+    pub content_type: Option<String>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+/// Outcome of inserting a pending artifact row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingArtifactOutcome {
+    /// Pending row inserted; the worker may atomically rename the temp file.
+    Inserted,
+    /// Lease token or row state no longer matches.
+    StaleLease,
+    /// Host was excluded before the artifact row was inserted.
+    ExcludedHost,
 }
 
 /// Scan coverage row recorded once per scanned page URL.
@@ -604,7 +648,8 @@ pub fn claim_next_url(
         .map_err(storage_error)?;
     let row = transaction
         .query_row(
-            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops
+            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops,
+                    kind, css_depth
              FROM urls
              WHERE kind = 'page'
                AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
@@ -624,13 +669,24 @@ pub fn claim_next_url(
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(storage_error)?;
-    let Some((url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops)) =
-        row
+    let Some((
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        kind,
+        css_depth,
+    )) = row
     else {
         transaction.commit().map_err(storage_error)?;
         return Ok(None);
@@ -654,17 +710,141 @@ pub fn claim_next_url(
         return Ok(None);
     }
     transaction.commit().map_err(storage_error)?;
-    Ok(Some(ClaimedUrl {
+    Ok(Some(claimed_url_from_fields(
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        &kind,
+        css_depth,
+        lease_token,
+        lease_expires_at,
+    )))
+}
+
+/// Claim the next eligible queued or expired-lease asset URL under a new lease.
+pub fn claim_next_asset(
+    conn: &mut Connection,
+    lease_token: &str,
+    now: &str,
+    lease_expires_at: &str,
+) -> Result<Option<ClaimedUrl>, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let row = transaction
+        .query_row(
+            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops,
+                    kind, css_depth
+             FROM urls
+             WHERE kind = 'asset'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1)
+                )
+             ORDER BY depth ASC, css_depth ASC, rowid ASC
+             LIMIT 1",
+            params![now],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some((
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        kind,
+        css_depth,
+    )) = row
+    else {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    };
+    let changed = transaction
+        .execute(
+            "UPDATE urls
+             SET state = 'in_flight', lease_token = ?1, lease_expires_at = ?2, updated_at = ?3
+             WHERE url_key = ?4
+               AND kind = 'asset'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?3))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?3)
+                )",
+            params![lease_token, lease_expires_at, now, url_key],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    }
+    transaction.commit().map_err(storage_error)?;
+    Ok(Some(claimed_url_from_fields(
+        url_key,
+        original_url,
+        canonical_url,
+        host,
+        depth,
+        attempt_count,
+        redirect_hops,
+        &kind,
+        css_depth,
+        lease_token,
+        lease_expires_at,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claimed_url_from_fields(
+    url_key: String,
+    original_url: String,
+    canonical_url: String,
+    host: String,
+    depth: i64,
+    attempt_count: i64,
+    redirect_hops: i64,
+    kind: &str,
+    css_depth: i64,
+    lease_token: &str,
+    lease_expires_at: &str,
+) -> ClaimedUrl {
+    ClaimedUrl {
         url_key,
         original_url,
         canonical_url,
         host,
         depth: depth.max(0) as u32,
+        kind: if kind == "asset" {
+            UrlKind::Asset
+        } else {
+            UrlKind::Page
+        },
+        css_depth: css_depth.max(0) as u32,
         attempt_count: attempt_count.max(0) as u32,
         lease_token: lease_token.to_owned(),
         lease_expires_at: lease_expires_at.to_owned(),
         redirect_hops: redirect_hops.max(0) as u32,
-    }))
+    }
 }
 
 /// Commit a completed URL only when the lease token still matches.
@@ -949,8 +1129,8 @@ pub fn commit_page_result(
                          skip_reason = ?4, excluded_at = ?5, lease_token = NULL,
                          lease_expires_at = NULL, next_attempt_at = NULL, error = NULL,
                          http_status = NULL, content_type = NULL, body_size = NULL,
-                         final_url = NULL, redirect_hops = ?6, completed_at = ?7,
-                         updated_at = ?8
+                         final_url = NULL, redirect_hops = ?6, css_depth = 0,
+                         completed_at = ?7, updated_at = ?8
                      WHERE url_key = ?9 AND kind = 'asset'",
                     params![
                         item.original_url,
@@ -971,8 +1151,8 @@ pub fn commit_page_result(
                     "INSERT INTO urls (
                         url_key, original_url, canonical_url, host, kind, depth, state,
                         skip_reason, excluded_at, redirect_hops, created_at, updated_at,
-                        completed_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
+                        completed_at, css_depth
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)",
                     params![
                         url_key,
                         item.original_url,
@@ -986,6 +1166,7 @@ pub fn commit_page_result(
                         i64::from(item.redirect_hops),
                         data.now,
                         completed_at,
+                        i64::from(item.css_depth),
                     ],
                 )
                 .map_err(storage_error)?;
@@ -2305,6 +2486,141 @@ pub fn load_scan_coverage(conn: &Connection) -> Result<ScanCoverage, CrawlError>
         scan_failed: counts.3.max(0) as u64,
         matches_truncated: counts.4.max(0) as u64,
     })
+}
+
+/// Reserve a collision-free mirror relative path for a URL and artifact kind.
+pub fn reserve_mirror_path(
+    conn: &mut Connection,
+    url_key: &str,
+    kind: &str,
+    url: &str,
+    host: &str,
+    base_relative: &str,
+    now: &str,
+) -> Result<String, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let existing: Option<String> = transaction
+        .query_row(
+            "SELECT relative_path FROM mirror_paths WHERE url_key = ?1 AND kind = ?2",
+            params![url_key, kind],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    if let Some(existing) = existing {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(existing);
+    }
+    for attempt in 0..10_000_u32 {
+        let candidate = if attempt == 0 {
+            base_relative.to_owned()
+        } else {
+            crate::paths::collision_suffixed_path(
+                base_relative,
+                format!("{url_key}:{kind}:{attempt}").as_bytes(),
+            )
+        };
+        let path_key = candidate.to_lowercase();
+        let conflict: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM mirror_paths
+                    WHERE path_key = ?1 OR relative_path = ?2
+                 )",
+                params![path_key, candidate],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if conflict {
+            continue;
+        }
+        transaction
+            .execute(
+                "INSERT INTO mirror_paths (
+                    path_key, relative_path, url_key, kind, url, host, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![path_key, candidate, url_key, kind, url, host, now],
+            )
+            .map_err(storage_error)?;
+        transaction.commit().map_err(storage_error)?;
+        return Ok(candidate);
+    }
+    Err(CrawlError::Storage {
+        path: None,
+        message: "exhausted mirror path collision suffixes".to_owned(),
+    })
+}
+
+/// Insert a pending artifact row inside a lease-fenced short transaction.
+pub fn begin_pending_artifact(
+    conn: &mut Connection,
+    pending: &PendingArtifact,
+) -> Result<PendingArtifactOutcome, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let excluded: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM excluded_hosts WHERE host = ?1)",
+            params![pending.host],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if excluded {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(PendingArtifactOutcome::ExcludedHost);
+    }
+    let owned: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM urls
+                WHERE url_key = ?1 AND state = 'in_flight' AND lease_token = ?2 AND host = ?3
+             )",
+            params![pending.url_key, pending.lease_token, pending.host],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if !owned {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(PendingArtifactOutcome::StaleLease);
+    }
+    transaction
+        .execute(
+            "INSERT INTO artifacts (
+                artifact_id, url_key, kind, relative_path, temp_path, sha256,
+                size_bytes, state, host, excluded, created_at, committed_at, content_type
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, 0, ?9, NULL, ?10)",
+            params![
+                pending.artifact_id,
+                pending.url_key,
+                pending.kind,
+                pending.relative_path,
+                pending.temp_path,
+                pending.sha256,
+                pending.size_bytes as i64,
+                pending.host,
+                pending.created_at,
+                pending.content_type,
+            ],
+        )
+        .map_err(storage_error)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(PendingArtifactOutcome::Inserted)
+}
+
+/// Mark a pending artifact row removed after a fenced or excluded publish.
+pub fn mark_artifact_removed(conn: &Connection, artifact_id: &str) -> Result<bool, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE artifacts
+             SET state = 'removed'
+             WHERE artifact_id = ?1 AND state = 'pending'",
+            params![artifact_id],
+        )
+        .map_err(storage_error)?;
+    Ok(changed == 1)
 }
 
 /// Count pages skipped for raw saving because no HTTP response existed.
