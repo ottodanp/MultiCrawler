@@ -2495,12 +2495,12 @@ pub fn query_links(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, Cra
 }
 
 fn query_links_snapshot(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, CrawlError> {
-    const BATCH_SIZE: i64 = 256;
     let limit = if query.limit == 0 {
         100
     } else {
         query.limit.min(1000)
     };
+    let batch_size = limit.clamp(256, 1000) as i64;
     let after_id: i64 = match query.cursor.as_deref() {
         Some(value) => value
             .parse::<i64>()
@@ -2539,7 +2539,7 @@ fn query_links_snapshot(conn: &Connection, query: &LinkQuery) -> Result<LinkPage
                 )
                 .map_err(storage_error)?;
             let mapped = statement
-                .query_map(params![batch_after, BATCH_SIZE], |row| {
+                .query_map(params![batch_after, batch_size], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
