@@ -129,6 +129,7 @@ struct FixtureState {
     retry_500_count: AtomicUsize,
     retry_429_count: AtomicUsize,
     retry_503_count: AtomicUsize,
+    challenge_twice_truncated_count: AtomicUsize,
     routes: Mutex<HashMap<RouteKey, RouteSpec>>,
     sequences: Mutex<HashMap<RouteKey, SequenceState>>,
 }
@@ -176,6 +177,7 @@ impl FixtureServer {
             retry_500_count: AtomicUsize::new(0),
             retry_429_count: AtomicUsize::new(0),
             retry_503_count: AtomicUsize::new(0),
+            challenge_twice_truncated_count: AtomicUsize::new(0),
             routes: Mutex::new(HashMap::new()),
             sequences: Mutex::new(HashMap::new()),
         });
@@ -241,6 +243,12 @@ impl FixtureServer {
     /// Maximum number of fixture requests active at the same time.
     pub fn max_active(&self) -> usize {
         self.state.max_active_requests.load(Ordering::SeqCst)
+    }
+
+    /// Register a loopback host override without adding a route yet, for tests
+    /// that only use built-in fixture routes.
+    pub fn register_host(&self, host: &str) {
+        register_test_host_override(&normalize_host(host), self.addr);
     }
 
     /// Register a programmable route for a virtual host and path.
@@ -394,6 +402,23 @@ async fn route(state: &FixtureState, host: &str, path: &str, query: Option<&str>
                 .headers_mut()
                 .insert("cf-mitigated", HeaderValue::from_static("challenge"));
             response
+        }
+        "/challenge-twice-then-truncated" => {
+            let call = state
+                .challenge_twice_truncated_count
+                .fetch_add(1, Ordering::SeqCst);
+            if call < 2 {
+                let mut response = html_response(
+                    StatusCode::FORBIDDEN,
+                    "<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing the site</body></html>",
+                );
+                response
+                    .headers_mut()
+                    .insert("cf-mitigated", HeaderValue::from_static("challenge"));
+                response
+            } else {
+                truncated_response()
+            }
         }
         "/retry/500" => {
             let count = state.retry_500_count.fetch_add(1, Ordering::SeqCst);

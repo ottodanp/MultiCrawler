@@ -1811,6 +1811,21 @@ enum ChallengeDecision {
     Excluded,
 }
 
+enum RenderedChallengeAction {
+    Retry,
+    BrowserOnly,
+    Deferred,
+    Continue,
+    Paused,
+    Cancelled,
+}
+
+enum RetryFailureResolution {
+    NotVerificationRetry,
+    SwitchedToBrowserOnly,
+    SettledFailure,
+}
+
 enum WaitAction {
     Retry(oneshot::Sender<Result<(), CrawlError>>),
     Skip,
@@ -2119,6 +2134,331 @@ impl<'a> RunContext<'a> {
             self.deferred_responders.push(responder);
         }
         Ok(())
+    }
+
+    fn take_owned_verification_retry(
+        &self,
+        claim: &ClaimedUrl,
+        url: &Url,
+    ) -> Option<VerificationRetryState> {
+        if !self.verification_retrying() {
+            return None;
+        }
+        let origin = origin_key(url);
+        let mut guard = self
+            .verification_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_some_and(|retry| retry.origin == origin && retry.url_key == claim.url_key)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    async fn settle_verification_retry_failure(
+        &mut self,
+        retry: VerificationRetryState,
+        failure_message: &str,
+    ) -> Result<(), CrawlError> {
+        let now = self.clock.now_timestamp();
+        let redacted_failure = self.store.redact_text(failure_message);
+        let origin = retry.origin.clone();
+        let host = retry.host.clone();
+        self.store
+            .set_origin_verification(
+                OriginVerificationState {
+                    origin: origin.clone(),
+                    host: host.clone(),
+                    consecutive_attempts: retry.previous_attempt.clamp(1, 2),
+                    browser_only: false,
+                    blocked_challenge: false,
+                },
+                &now,
+            )
+            .await?;
+        self.control.bump_verification_epoch();
+        self.store.set_pending_verification(None).await?;
+        self.store
+            .set_state(RunState::Running, None, None, &now)
+            .await?;
+        self.control
+            .reject_verification_requests(
+                RunState::Running,
+                "apply verification command after verification retry failed",
+            )
+            .await;
+        emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Warn,
+            format!(
+                "Verification retry for {origin} failed: {redacted_failure}; pending verification cleared without browser fallback"
+            ),
+        )
+        .await?;
+        emit_state_changed(
+            self.store,
+            self.emitter,
+            RunState::Running,
+            None,
+            None,
+            &now,
+        )
+        .await?;
+        emit_verification_resolved(
+            self.store,
+            self.emitter,
+            host,
+            VerificationOutcome::Failed,
+            &now,
+        )
+        .await?;
+        self.verification_gate.clear();
+        self.control.set_verification_accepting(false);
+        let error = CrawlError::Verification {
+            message: self.store.redact_text(&format!(
+                "verification retry for {origin} failed: {failure_message}"
+            )),
+        };
+        if let Some(responder) = retry.responder {
+            let _ = responder.send(Err(error.clone()));
+        }
+        self.respond_deferred(Some(&error));
+        Ok(())
+    }
+
+    async fn settle_owned_verification_retry_failure(
+        &mut self,
+        claim: &ClaimedUrl,
+        url: &Url,
+        failure_message: &str,
+    ) -> Result<bool, CrawlError> {
+        let lock = Arc::clone(&self.verification_lock);
+        let _guard = lock.lock_owned().await;
+        let Some(retry) = self.take_owned_verification_retry(claim, url) else {
+            return Ok(false);
+        };
+        self.settle_verification_retry_failure(retry, failure_message)
+            .await?;
+        Ok(true)
+    }
+
+    async fn resolve_http_retry_failure(
+        &mut self,
+        claim: &ClaimedUrl,
+        url: &Url,
+        failure_message: &str,
+    ) -> Result<RetryFailureResolution, CrawlError> {
+        let lock = Arc::clone(&self.verification_lock);
+        let _guard = lock.lock_owned().await;
+        let Some(retry) = self.take_owned_verification_retry(claim, url) else {
+            return Ok(RetryFailureResolution::NotVerificationRetry);
+        };
+        let fallback_available = if self.spec.browser_fallback_enabled {
+            self.ensure_gateway().await?.is_some() && self.browser.can_render().await
+        } else {
+            false
+        };
+        if !fallback_available {
+            self.settle_verification_retry_failure(retry, failure_message)
+                .await?;
+            return Ok(RetryFailureResolution::SettledFailure);
+        }
+        let now = self.clock.now_timestamp();
+        let redacted_failure = self.store.redact_text(failure_message);
+        let origin = retry.origin.clone();
+        let host = retry.host.clone();
+        self.store
+            .set_origin_verification(
+                OriginVerificationState {
+                    origin: origin.clone(),
+                    host: host.clone(),
+                    consecutive_attempts: 2,
+                    browser_only: true,
+                    blocked_challenge: false,
+                },
+                &now,
+            )
+            .await?;
+        self.control.bump_verification_epoch();
+        self.store.set_pending_verification(None).await?;
+        self.store
+            .set_state(RunState::Running, None, None, &now)
+            .await?;
+        self.control
+            .reject_verification_requests(
+                RunState::Running,
+                "apply verification command after HTTP retry failure switched origin to browser-only mode",
+            )
+            .await;
+        emit_log(
+            self.store,
+            self.emitter,
+            LogLevel::Warn,
+            format!(
+                "HTTP verification retry for {origin} failed ({redacted_failure}); switching origin to browser-only mode"
+            ),
+        )
+        .await?;
+        emit_state_changed(
+            self.store,
+            self.emitter,
+            RunState::Running,
+            None,
+            None,
+            &now,
+        )
+        .await?;
+        emit_verification_resolved(
+            self.store,
+            self.emitter,
+            host,
+            VerificationOutcome::BrowserOnly,
+            &now,
+        )
+        .await?;
+        self.verification_gate.clear();
+        self.control.set_verification_accepting(false);
+        if let Some(responder) = retry.responder {
+            let _ = responder.send(Ok(()));
+        }
+        self.flush_deferred_responders_ok();
+        Ok(RetryFailureResolution::SwitchedToBrowserOnly)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_rendered_challenge(
+        &mut self,
+        claim: &ClaimedUrl,
+        outcome: &RenderOutcome,
+        reason: crate::events::VerificationReason,
+        evidence: String,
+        attempt_started: &str,
+        attempt_finished: &str,
+        browser_only: bool,
+    ) -> Result<RenderedChallengeAction, CrawlError> {
+        let reason_label = challenge_reason_label(reason);
+        if !record_attempt(
+            self.store,
+            claim,
+            attempt_started,
+            attempt_finished,
+            "challenge",
+            outcome.http_status,
+            Some(format!("{reason_label}: {evidence}")),
+            None,
+            None,
+        )
+        .await?
+        {
+            return Ok(RenderedChallengeAction::Continue);
+        }
+        if browser_only {
+            emit_log(
+                self.store,
+                self.emitter,
+                LogLevel::Warn,
+                format!(
+                    "Challenge detected for browser-only fetch {} ({reason_label}): {evidence}",
+                    outcome.final_url
+                ),
+            )
+            .await?;
+            let final_origin = origin_key(&outcome.final_url);
+            let final_host = outcome
+                .final_url
+                .host_str()
+                .map(scope_host_key)
+                .unwrap_or_else(|| claim.host.clone());
+            let now = self.clock.now_timestamp();
+            if final_host != claim.host {
+                let _ = self
+                    .store
+                    .skip_url_claim(
+                        &claim.url_key,
+                        &claim.lease_token,
+                        "blocked_challenge",
+                        &now,
+                    )
+                    .await?;
+            }
+            self.block_origin_challenge(&final_origin, &final_host, false)
+                .await?;
+            emit_verification_resolved(
+                self.store,
+                self.emitter,
+                final_host,
+                VerificationOutcome::Blocked,
+                &now,
+            )
+            .await?;
+            return Ok(RenderedChallengeAction::Continue);
+        }
+        let final_url = outcome.final_url.clone();
+        let final_host = final_url
+            .host_str()
+            .map(scope_host_key)
+            .unwrap_or_else(|| claim.host.clone());
+        let final_origin = origin_key(&final_url);
+        let signal = ChallengeSignal {
+            status: outcome.http_status.unwrap_or(200),
+            reason,
+            evidence,
+        };
+        match self
+            .handle_http_challenge(claim, &final_url, &final_host, &final_origin, signal, false)
+            .await?
+        {
+            ChallengeDecision::Retry => Ok(RenderedChallengeAction::Retry),
+            ChallengeDecision::BrowserOnly => Ok(RenderedChallengeAction::BrowserOnly),
+            ChallengeDecision::Deferred => Ok(RenderedChallengeAction::Deferred),
+            ChallengeDecision::Continue | ChallengeDecision::Excluded => {
+                Ok(RenderedChallengeAction::Continue)
+            }
+            ChallengeDecision::Paused => Ok(RenderedChallengeAction::Paused),
+            ChallengeDecision::Cancelled => Ok(RenderedChallengeAction::Cancelled),
+        }
+    }
+
+    async fn finish_http_failure_during_verification(
+        &mut self,
+        claim: ClaimedUrl,
+        current_url: Url,
+        message: String,
+        http_status: Option<u16>,
+        attempt_finished: &str,
+        log_level: LogLevel,
+    ) -> Result<ProcessOutcome, CrawlError> {
+        match self
+            .resolve_http_retry_failure(&claim, &current_url, &message)
+            .await?
+        {
+            RetryFailureResolution::SwitchedToBrowserOnly => match claim.kind {
+                UrlKind::Asset => self.skip_claimed(&claim, "browser_only_asset").await,
+                UrlKind::Page => self.process_browser_only_claim(claim, current_url).await,
+            },
+            RetryFailureResolution::NotVerificationRetry
+            | RetryFailureResolution::SettledFailure => {
+                let failed = self
+                    .store
+                    .fail_url_claim(
+                        &claim.url_key,
+                        &claim.lease_token,
+                        &message,
+                        http_status,
+                        attempt_finished,
+                    )
+                    .await?;
+                if failed {
+                    emit_log(self.store, self.emitter, log_level, message).await?;
+                }
+                Ok(ProcessOutcome::Continue)
+            }
+        }
     }
 
     fn flush_deferred_responders_ok(&mut self) {
@@ -3650,338 +3990,353 @@ impl<'a> RunContext<'a> {
         current_url: Url,
         browser_only: bool,
     ) -> Result<ProcessOutcome, CrawlError> {
-        let current_host = current_url
-            .host_str()
-            .map(scope_host_key)
-            .unwrap_or_default();
-        if browser_only && !self.browser.has_gateway().await {
-            let _ = self.ensure_gateway().await?;
-        }
-        let rules = match self
-            .rules_for(&current_url, &current_host, &claim.host)
-            .await?
-        {
-            RulesControl::Rules(rules) => rules,
-            RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
+        let mut current_url = current_url;
+        let mut browser_only = browser_only;
+        loop {
+            let current_host = current_url
+                .host_str()
+                .map(scope_host_key)
+                .unwrap_or_default();
+            if browser_only && !self.browser.has_gateway().await {
+                let _ = self.ensure_gateway().await?;
+            }
+            let rules = match self
+                .rules_for(&current_url, &current_host, &claim.host)
+                .await?
+            {
+                RulesControl::Rules(rules) => rules,
+                RulesControl::ClaimStopped(WaitOutcome::Cancelled) => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Cancelled);
+                }
+                RulesControl::ClaimStopped(WaitOutcome::Paused) => {
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Paused);
+                }
+                RulesControl::ClaimStopped(_) => {
+                    let _ = self.release_claim(&claim).await;
+                    return Ok(ProcessOutcome::Continue);
+                }
+                RulesControl::TargetExcluded => {
+                    return self.skip_claimed(&claim, "target_host_excluded").await;
+                }
+            };
+            if let Some(rules) = &rules
+                && !rules.is_allowed(&current_url)
+            {
+                return self.skip_claimed(&claim, "robots_disallowed").await;
+            }
+            let attempt_started = now_timestamp();
+            let attempt = self.attempt_render(&claim, &current_url).await;
+            let attempt_finished = now_timestamp();
+            if self.control.is_cancelled() {
                 self.release_claim(&claim).await?;
                 return Ok(ProcessOutcome::Cancelled);
             }
-            RulesControl::ClaimStopped(WaitOutcome::Paused) => {
-                self.release_claim(&claim).await?;
-                return Ok(ProcessOutcome::Paused);
-            }
-            RulesControl::ClaimStopped(_) => {
-                let _ = self.release_claim(&claim).await;
+            if self.control.is_host_excluded(&claim.host)
+                || self.store.is_host_excluded(&claim.host)?
+            {
                 return Ok(ProcessOutcome::Continue);
             }
-            RulesControl::TargetExcluded => {
-                return self.skip_claimed(&claim, "target_host_excluded").await;
-            }
-        };
-        if let Some(rules) = &rules
-            && !rules.is_allowed(&current_url)
-        {
-            return self.skip_claimed(&claim, "robots_disallowed").await;
-        }
-        let attempt_started = now_timestamp();
-        let attempt = self.attempt_render(&claim, &current_url).await;
-        let attempt_finished = now_timestamp();
-        if self.control.is_cancelled() {
-            self.release_claim(&claim).await?;
-            return Ok(ProcessOutcome::Cancelled);
-        }
-        if self.control.is_host_excluded(&claim.host) || self.store.is_host_excluded(&claim.host)? {
-            return Ok(ProcessOutcome::Continue);
-        }
-        match attempt {
-            RenderAttempt::Paused => {
-                let _ = self.release_claim(&claim).await;
-                Ok(ProcessOutcome::Paused)
-            }
-            RenderAttempt::Cancelled => {
-                self.release_claim(&claim).await?;
-                if self.control.is_cancelled() {
-                    Ok(ProcessOutcome::Cancelled)
-                } else {
-                    Ok(ProcessOutcome::Continue)
+            match attempt {
+                RenderAttempt::Paused => {
+                    let _ = self.release_claim(&claim).await;
+                    return Ok(ProcessOutcome::Paused);
                 }
-            }
-            RenderAttempt::Unavailable => {
-                let message = format!(
-                    "browser unavailable while rendering {current_url}: rendering is disabled for this run"
-                );
-                let _ = record_attempt(
-                    self.store,
-                    &claim,
-                    &attempt_started,
-                    &attempt_finished,
-                    "browser_unavailable",
-                    None,
-                    Some(message.clone()),
-                    None,
-                    None,
-                )
-                .await?;
-                let failed = self
-                    .store
-                    .fail_url_claim(
-                        &claim.url_key,
-                        &claim.lease_token,
-                        &message,
-                        None,
-                        &attempt_finished,
-                    )
-                    .await?;
-                if failed {
-                    emit_log(
-                        self.store,
-                        self.emitter,
-                        LogLevel::Warn,
-                        format!("Failed {current_url}: {message}"),
-                    )
-                    .await?;
+                RenderAttempt::Cancelled => {
+                    self.release_claim(&claim).await?;
+                    if self.control.is_cancelled() {
+                        return Ok(ProcessOutcome::Cancelled);
+                    } else {
+                        return Ok(ProcessOutcome::Continue);
+                    }
                 }
-                Ok(ProcessOutcome::Continue)
-            }
-            RenderAttempt::Failed {
-                message,
-                label,
-                disabled_now,
-            } => {
-                let _ = record_attempt(
-                    self.store,
-                    &claim,
-                    &attempt_started,
-                    &attempt_finished,
-                    label,
-                    None,
-                    Some(message.clone()),
-                    None,
-                    None,
-                )
-                .await?;
-                let failed = self
-                    .store
-                    .fail_url_claim(
-                        &claim.url_key,
-                        &claim.lease_token,
-                        &message,
-                        None,
-                        &attempt_finished,
-                    )
-                    .await?;
-                if failed {
-                    emit_log(
-                        self.store,
-                        self.emitter,
-                        LogLevel::Warn,
-                        format!("Browser render failed for {current_url} ({label}): {message}"),
-                    )
-                    .await?;
-                }
-                if disabled_now {
-                    emit_log(
-                        self.store,
-                        self.emitter,
-                        LogLevel::Warn,
-                        "Browser rendering disabled after 2 browser crashes; remaining pages will fail with browser unavailable warnings.",
-                    )
-                    .await?;
-                }
-                Ok(ProcessOutcome::Continue)
-            }
-            RenderAttempt::Success {
-                outcome,
-                redirect_links,
-                blocked_count,
-            } => {
-                if browser_only
-                    && let Some((reason, evidence)) = detect_rendered_challenge(&outcome)
-                {
-                    let reason_label = challenge_reason_label(reason);
+                RenderAttempt::Unavailable => {
+                    let message = format!(
+                        "browser unavailable while rendering {current_url}: rendering is disabled for this run"
+                    );
                     let _ = record_attempt(
                         self.store,
                         &claim,
                         &attempt_started,
                         &attempt_finished,
-                        "challenge",
-                        outcome.http_status,
-                        Some(format!("{reason_label}: {evidence}")),
+                        "browser_unavailable",
+                        None,
+                        Some(message.clone()),
                         None,
                         None,
                     )
                     .await?;
-                    emit_log(
+                    let _ = self
+                        .settle_owned_verification_retry_failure(&claim, &current_url, &message)
+                        .await?;
+                    let failed = self
+                        .store
+                        .fail_url_claim(
+                            &claim.url_key,
+                            &claim.lease_token,
+                            &message,
+                            None,
+                            &attempt_finished,
+                        )
+                        .await?;
+                    if failed {
+                        emit_log(
+                            self.store,
+                            self.emitter,
+                            LogLevel::Warn,
+                            format!("Failed {current_url}: {message}"),
+                        )
+                        .await?;
+                    }
+                    return Ok(ProcessOutcome::Continue);
+                }
+                RenderAttempt::Failed {
+                    message,
+                    label,
+                    disabled_now,
+                } => {
+                    let _ = record_attempt(
                         self.store,
-                        self.emitter,
-                        LogLevel::Warn,
-                        format!(
-                            "Challenge detected for browser-only fetch {} ({reason_label}): {evidence}",
-                            outcome.final_url
-                        ),
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        label,
+                        None,
+                        Some(message.clone()),
+                        None,
+                        None,
                     )
                     .await?;
-                    let final_origin = origin_key(&outcome.final_url);
-                    let final_host = outcome
-                        .final_url
+                    let _ = self
+                        .settle_owned_verification_retry_failure(&claim, &current_url, &message)
+                        .await?;
+                    let failed = self
+                        .store
+                        .fail_url_claim(
+                            &claim.url_key,
+                            &claim.lease_token,
+                            &message,
+                            None,
+                            &attempt_finished,
+                        )
+                        .await?;
+                    if failed {
+                        emit_log(
+                            self.store,
+                            self.emitter,
+                            LogLevel::Warn,
+                            format!("Browser render failed for {current_url} ({label}): {message}"),
+                        )
+                        .await?;
+                    }
+                    if disabled_now {
+                        emit_log(
+                            self.store,
+                            self.emitter,
+                            LogLevel::Warn,
+                            "Browser rendering disabled after 2 browser crashes; remaining pages will fail with browser unavailable warnings.",
+                        )
+                        .await?;
+                    }
+                    return Ok(ProcessOutcome::Continue);
+                }
+                RenderAttempt::Success {
+                    outcome,
+                    redirect_links,
+                    blocked_count,
+                } => {
+                    if let Some((reason, evidence)) = detect_rendered_challenge(&outcome) {
+                        match self
+                            .handle_rendered_challenge(
+                                &claim,
+                                &outcome,
+                                reason,
+                                evidence,
+                                &attempt_started,
+                                &attempt_finished,
+                                browser_only,
+                            )
+                            .await?
+                        {
+                            RenderedChallengeAction::Retry => {
+                                current_url = outcome.final_url;
+                                continue;
+                            }
+                            RenderedChallengeAction::BrowserOnly => {
+                                browser_only = true;
+                                current_url = outcome.final_url;
+                                continue;
+                            }
+                            RenderedChallengeAction::Deferred => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                            RenderedChallengeAction::Continue => {
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                            RenderedChallengeAction::Paused => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Paused);
+                            }
+                            RenderedChallengeAction::Cancelled => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Cancelled);
+                            }
+                        }
+                    }
+                    self.resolve_http_retry_success(&claim, &outcome.final_url)
+                        .await?;
+                    if outcome.top_level_blocked {
+                        let _ = record_attempt(
+                            self.store,
+                            &claim,
+                            &attempt_started,
+                            &attempt_finished,
+                            "redirect",
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await?;
+                        let completion = UrlCompletion {
+                            http_status: None,
+                            content_type: None,
+                            body_size: None,
+                            final_url: Some(outcome.final_url.to_string()),
+                        };
+                        let extras = CommitExtras {
+                            raw_skipped: self.spec.save_raw_responses,
+                            ..CommitExtras::default()
+                        };
+                        let message = format!(
+                            "Browser navigation for {current_url} redirected to blocked target {} (recorded without fetching)",
+                            outcome.final_url
+                        );
+                        return self
+                            .commit_response(
+                                &claim,
+                                completion,
+                                redirect_links,
+                                Vec::new(),
+                                extras,
+                                Some(message),
+                            )
+                            .await;
+                    }
+                    let _ = record_attempt(
+                        self.store,
+                        &claim,
+                        &attempt_started,
+                        &attempt_finished,
+                        "rendered",
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    let doc_url = outcome.final_url;
+                    let doc_host = doc_url
                         .host_str()
                         .map(scope_host_key)
                         .unwrap_or_else(|| claim.host.clone());
-                    let now = self.clock.now_timestamp();
-                    if final_host != claim.host {
-                        let _ = self
-                            .store
-                            .skip_url_claim(
-                                &claim.url_key,
-                                &claim.lease_token,
-                                "blocked_challenge",
-                                &now,
+                    let source_url = doc_url.to_string();
+                    let mut links = redirect_links;
+                    let mut discovered = Vec::new();
+                    if !outcome.dom.is_empty() {
+                        let extracted = extract_page(&outcome.dom, &doc_url);
+                        match self
+                            .build_discoveries(
+                                &claim,
+                                &source_url,
+                                &doc_host,
+                                extracted,
+                                &mut links,
+                                &mut discovered,
                             )
-                            .await?;
+                            .await?
+                        {
+                            None => {}
+                            Some(WaitOutcome::Cancelled) => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Cancelled);
+                            }
+                            Some(WaitOutcome::Paused) => {
+                                self.release_claim(&claim).await?;
+                                return Ok(ProcessOutcome::Paused);
+                            }
+                            Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                        }
                     }
-                    self.block_origin_challenge(&final_origin, &final_host, false)
-                        .await?;
-                    emit_verification_resolved(
-                        self.store,
-                        self.emitter,
-                        final_host,
-                        VerificationOutcome::Blocked,
-                        &now,
-                    )
-                    .await?;
-                    return Ok(ProcessOutcome::Continue);
-                }
-                if outcome.top_level_blocked {
-                    let _ = record_attempt(
-                        self.store,
-                        &claim,
-                        &attempt_started,
-                        &attempt_finished,
-                        "redirect",
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?;
-                    let completion = UrlCompletion {
-                        http_status: None,
-                        content_type: None,
-                        body_size: None,
-                        final_url: Some(outcome.final_url.to_string()),
-                    };
-                    let extras = CommitExtras {
-                        raw_skipped: self.spec.save_raw_responses,
-                        ..CommitExtras::default()
-                    };
-                    let message = format!(
-                        "Browser navigation for {current_url} redirected to blocked target {} (recorded without fetching)",
-                        outcome.final_url
-                    );
-                    return self
-                        .commit_response(
-                            &claim,
-                            completion,
-                            redirect_links,
-                            Vec::new(),
-                            extras,
-                            Some(message),
-                        )
-                        .await;
-                }
-                let _ = record_attempt(
-                    self.store,
-                    &claim,
-                    &attempt_started,
-                    &attempt_finished,
-                    "rendered",
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-                let doc_url = outcome.final_url;
-                let doc_host = doc_url
-                    .host_str()
-                    .map(scope_host_key)
-                    .unwrap_or_else(|| claim.host.clone());
-                let source_url = doc_url.to_string();
-                let mut links = redirect_links;
-                let mut discovered = Vec::new();
-                if !outcome.dom.is_empty() {
-                    let extracted = extract_page(&outcome.dom, &doc_url);
-                    match self
-                        .build_discoveries(
-                            &claim,
+                    let mut extras = CommitExtras::default();
+                    if doc_host != claim.host {
+                        extras.final_page = Some(FinalPageAccount {
+                            url_key: crate::store::queries::url_key_for(&source_url),
+                            url: source_url.clone(),
+                            host: doc_host.clone(),
+                            depth: claim.depth,
+                        });
+                    }
+                    let match_count = if !self.compiled_flags.is_empty() {
+                        let scan = crate::flags::scan_html_page(
+                            self.compiled_flags,
                             &source_url,
                             &doc_host,
-                            extracted,
-                            &mut links,
-                            &mut discovered,
+                            &outcome.dom,
+                        );
+                        self.apply_scan_result(&source_url, &doc_host, scan, &mut extras)
+                            .await?
+                    } else {
+                        0
+                    };
+                    extras.raw_skipped = self.spec.save_raw_responses;
+                    let stage = self
+                        .stage_page_artifacts(
+                            &claim,
+                            &mut extras,
+                            None,
+                            Some((
+                                &doc_url,
+                                Some("text/html; charset=utf-8"),
+                                outcome.dom.as_bytes(),
+                                &doc_host,
+                            )),
                         )
-                        .await?
+                        .await?;
+                    match stage {
+                        StageFlow::Continue => {}
+                        StageFlow::StaleLease => {
+                            if self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?
+                            {
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                            return Err(lease_lost());
+                        }
+                        StageFlow::ExcludedHost => {
+                            if !(self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?)
+                            {
+                                self.release_claim(&claim).await?;
+                            }
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                    }
+                    if self.control.is_cancelled() {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
+                    }
+                    if self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?
+                        || self.control.is_host_excluded(&doc_host)
+                        || self.store.is_host_excluded(&doc_host)?
                     {
-                        None => {}
-                        Some(WaitOutcome::Cancelled) => {
-                            self.release_claim(&claim).await?;
-                            return Ok(ProcessOutcome::Cancelled);
-                        }
-                        Some(WaitOutcome::Paused) => {
-                            self.release_claim(&claim).await?;
-                            return Ok(ProcessOutcome::Paused);
-                        }
-                        Some(WaitOutcome::HostExcluded | WaitOutcome::Ready) => {
-                            return Ok(ProcessOutcome::Continue);
-                        }
-                    }
-                }
-                let mut extras = CommitExtras::default();
-                if doc_host != claim.host {
-                    extras.final_page = Some(FinalPageAccount {
-                        url_key: crate::store::queries::url_key_for(&source_url),
-                        url: source_url.clone(),
-                        host: doc_host.clone(),
-                        depth: claim.depth,
-                    });
-                }
-                let match_count = if !self.compiled_flags.is_empty() {
-                    let scan = crate::flags::scan_html_page(
-                        self.compiled_flags,
-                        &source_url,
-                        &doc_host,
-                        &outcome.dom,
-                    );
-                    self.apply_scan_result(&source_url, &doc_host, scan, &mut extras)
-                        .await?
-                } else {
-                    0
-                };
-                extras.raw_skipped = self.spec.save_raw_responses;
-                let stage = self
-                    .stage_page_artifacts(
-                        &claim,
-                        &mut extras,
-                        None,
-                        Some((
-                            &doc_url,
-                            Some("text/html; charset=utf-8"),
-                            outcome.dom.as_bytes(),
-                            &doc_host,
-                        )),
-                    )
-                    .await?;
-                match stage {
-                    StageFlow::Continue => {}
-                    StageFlow::StaleLease => {
-                        if self.control.is_host_excluded(&claim.host)
-                            || self.store.is_host_excluded(&claim.host)?
-                        {
-                            return Ok(ProcessOutcome::Continue);
-                        }
-                        return Err(lease_lost());
-                    }
-                    StageFlow::ExcludedHost => {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
                         if !(self.control.is_host_excluded(&claim.host)
                             || self.store.is_host_excluded(&claim.host)?)
                         {
@@ -3989,46 +4344,36 @@ impl<'a> RunContext<'a> {
                         }
                         return Ok(ProcessOutcome::Continue);
                     }
+                    let completion = UrlCompletion {
+                        http_status: None,
+                        content_type: Some("text/html; charset=utf-8".to_owned()),
+                        body_size: Some(outcome.dom.len() as u64),
+                        final_url: Some(source_url.clone()),
+                    };
+                    let blocked_note = if blocked_count > 0 {
+                        format!(", {blocked_count} browser requests blocked")
+                    } else {
+                        String::new()
+                    };
+                    let message = format!(
+                        "Rendered {} via browser -> {} ({} links, {} new URLs, {} matches{blocked_note})",
+                        current_url,
+                        source_url,
+                        links.len(),
+                        discovered.len(),
+                        match_count
+                    );
+                    return self
+                        .commit_response(
+                            &claim,
+                            completion,
+                            links,
+                            discovered,
+                            extras,
+                            Some(message),
+                        )
+                        .await;
                 }
-                if self.control.is_cancelled() {
-                    self.abandon_staged(&extras.staged_artifacts).await?;
-                    self.release_claim(&claim).await?;
-                    return Ok(ProcessOutcome::Cancelled);
-                }
-                if self.control.is_host_excluded(&claim.host)
-                    || self.store.is_host_excluded(&claim.host)?
-                    || self.control.is_host_excluded(&doc_host)
-                    || self.store.is_host_excluded(&doc_host)?
-                {
-                    self.abandon_staged(&extras.staged_artifacts).await?;
-                    if !(self.control.is_host_excluded(&claim.host)
-                        || self.store.is_host_excluded(&claim.host)?)
-                    {
-                        self.release_claim(&claim).await?;
-                    }
-                    return Ok(ProcessOutcome::Continue);
-                }
-                let completion = UrlCompletion {
-                    http_status: None,
-                    content_type: Some("text/html; charset=utf-8".to_owned()),
-                    body_size: Some(outcome.dom.len() as u64),
-                    final_url: Some(source_url.clone()),
-                };
-                let blocked_note = if blocked_count > 0 {
-                    format!(", {blocked_count} browser requests blocked")
-                } else {
-                    String::new()
-                };
-                let message = format!(
-                    "Rendered {} via browser -> {} ({} links, {} new URLs, {} matches{blocked_note})",
-                    current_url,
-                    source_url,
-                    links.len(),
-                    discovered.len(),
-                    match_count
-                );
-                self.commit_response(&claim, completion, links, discovered, extras, Some(message))
-                    .await
             }
         }
     }
@@ -4312,8 +4657,6 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&claim, &current_url)
-                        .await?;
                     let source_url = current_url.to_string();
                     let html_response = is_html_content_type(response.content_type.as_deref());
                     let decoded_html = if html_response {
@@ -4339,81 +4682,160 @@ impl<'a> RunContext<'a> {
                                 .unwrap_or_default(),
                         )
                     {
-                        let render_attempt = self.attempt_render(&claim, &response.url).await;
-                        if self.control.is_cancelled() {
-                            self.release_claim(&claim).await?;
-                            return Ok(ProcessOutcome::Cancelled);
-                        }
-                        if self.control.is_host_excluded(&claim.host)
-                            || self.store.is_host_excluded(&claim.host)?
-                        {
-                            return Ok(ProcessOutcome::Continue);
-                        }
-                        match render_attempt {
-                            RenderAttempt::Paused => {
+                        let mut render_url = response.url.clone();
+                        let mut render_browser_only = false;
+                        loop {
+                            let render_started = now_timestamp();
+                            let render_attempt = self.attempt_render(&claim, &render_url).await;
+                            let render_finished = now_timestamp();
+                            if self.control.is_cancelled() {
                                 self.release_claim(&claim).await?;
-                                return Ok(ProcessOutcome::Paused);
+                                return Ok(ProcessOutcome::Cancelled);
                             }
-                            RenderAttempt::Cancelled => {
-                                self.release_claim(&claim).await?;
-                                if self.control.is_cancelled() {
-                                    return Ok(ProcessOutcome::Cancelled);
-                                }
+                            if self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?
+                            {
                                 return Ok(ProcessOutcome::Continue);
                             }
-                            RenderAttempt::Success {
-                                outcome,
-                                redirect_links,
-                                blocked_count,
-                            } => {
-                                render_extra_links.extend(redirect_links);
-                                if outcome.top_level_blocked {
+                            match render_attempt {
+                                RenderAttempt::Paused => {
+                                    self.release_claim(&claim).await?;
+                                    return Ok(ProcessOutcome::Paused);
+                                }
+                                RenderAttempt::Cancelled => {
+                                    self.release_claim(&claim).await?;
+                                    if self.control.is_cancelled() {
+                                        return Ok(ProcessOutcome::Cancelled);
+                                    }
+                                    return Ok(ProcessOutcome::Continue);
+                                }
+                                RenderAttempt::Success {
+                                    outcome,
+                                    redirect_links,
+                                    blocked_count,
+                                } => {
+                                    if let Some((reason, evidence)) =
+                                        detect_rendered_challenge(&outcome)
+                                    {
+                                        match self
+                                            .handle_rendered_challenge(
+                                                &claim,
+                                                &outcome,
+                                                reason,
+                                                evidence,
+                                                &render_started,
+                                                &render_finished,
+                                                render_browser_only,
+                                            )
+                                            .await?
+                                        {
+                                            RenderedChallengeAction::Retry => {
+                                                render_url = outcome.final_url;
+                                                continue;
+                                            }
+                                            RenderedChallengeAction::BrowserOnly => {
+                                                render_browser_only = true;
+                                                render_url = outcome.final_url;
+                                                continue;
+                                            }
+                                            RenderedChallengeAction::Deferred => {
+                                                self.release_claim(&claim).await?;
+                                                return Ok(ProcessOutcome::Continue);
+                                            }
+                                            RenderedChallengeAction::Continue => {
+                                                return Ok(ProcessOutcome::Continue);
+                                            }
+                                            RenderedChallengeAction::Paused => {
+                                                self.release_claim(&claim).await?;
+                                                return Ok(ProcessOutcome::Paused);
+                                            }
+                                            RenderedChallengeAction::Cancelled => {
+                                                self.release_claim(&claim).await?;
+                                                return Ok(ProcessOutcome::Cancelled);
+                                            }
+                                        }
+                                    }
+                                    render_extra_links.extend(redirect_links);
+                                    if outcome.top_level_blocked {
+                                        emit_log(
+                                            self.store,
+                                            self.emitter,
+                                            LogLevel::Warn,
+                                            format!(
+                                                "Browser navigation for {source_url} was blocked before reaching {}; keeping HTTP result",
+                                                outcome.final_url
+                                            ),
+                                        )
+                                        .await?;
+                                        let _ = self
+                                            .settle_owned_verification_retry_failure(
+                                                &claim,
+                                                &render_url,
+                                                "rendered browser navigation was blocked",
+                                            )
+                                            .await?;
+                                    } else {
+                                        self.resolve_http_retry_success(&claim, &outcome.final_url)
+                                            .await?;
+                                        rendered = Some((outcome, blocked_count));
+                                    }
+                                    break;
+                                }
+                                RenderAttempt::Failed {
+                                    message,
+                                    label,
+                                    disabled_now,
+                                } => {
                                     emit_log(
                                         self.store,
                                         self.emitter,
                                         LogLevel::Warn,
                                         format!(
-                                            "Browser navigation for {source_url} was blocked before reaching {}; keeping HTTP result",
-                                            outcome.final_url
+                                            "Browser render failed for {render_url} ({label}): {message}; keeping HTTP result"
                                         ),
                                     )
                                     .await?;
-                                } else {
-                                    rendered = Some((outcome, blocked_count));
+                                    if disabled_now {
+                                        emit_log(
+                                            self.store,
+                                            self.emitter,
+                                            LogLevel::Warn,
+                                            "Browser rendering disabled after 2 browser crashes; continuing with HTTP.",
+                                        )
+                                        .await?;
+                                    }
+                                    let _ = self
+                                        .settle_owned_verification_retry_failure(
+                                            &claim,
+                                            &render_url,
+                                            &message,
+                                        )
+                                        .await?;
+                                    break;
                                 }
-                            }
-                            RenderAttempt::Failed {
-                                message,
-                                label,
-                                disabled_now,
-                            } => {
-                                emit_log(
-                                    self.store,
-                                    self.emitter,
-                                    LogLevel::Warn,
-                                    format!(
-                                        "Browser render failed for {source_url} ({label}): {message}; keeping HTTP result"
-                                    ),
-                                )
-                                .await?;
-                                if disabled_now {
-                                    emit_log(
-                                        self.store,
-                                        self.emitter,
-                                        LogLevel::Warn,
-                                        "Browser rendering disabled after 2 browser crashes; continuing with HTTP.",
-                                    )
-                                    .await?;
-                                }
-                            }
-                            RenderAttempt::Unavailable => {
-                                let (mode, unavailable, disabled) = self.browser.mode_flags().await;
-                                if mode == JsMode::Auto && unavailable && !disabled {
-                                    // The actionable warning is emitted once at run start.
+                                RenderAttempt::Unavailable => {
+                                    let message = format!(
+                                        "browser unavailable while rendering {render_url}: rendering is disabled for this run"
+                                    );
+                                    let (mode, unavailable, disabled) =
+                                        self.browser.mode_flags().await;
+                                    if mode == JsMode::Auto && unavailable && !disabled {
+                                        // The actionable warning is emitted once at run start.
+                                    }
+                                    let _ = self
+                                        .settle_owned_verification_retry_failure(
+                                            &claim,
+                                            &render_url,
+                                            &message,
+                                        )
+                                        .await?;
+                                    break;
                                 }
                             }
                         }
                     }
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let mut links = std::mem::take(&mut redirect_links);
                     links.extend(render_extra_links);
                     let mut discovered = Vec::new();
@@ -4699,29 +5121,24 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&claim, &current_url)
-                        .await?;
                     let target = match canonicalize_url(target.as_str()) {
                         Ok(target) => target,
                         Err(error) => {
                             let message = format!("invalid redirect target: {error}");
-                            let failed = self
-                                .store
-                                .fail_url_claim(
-                                    &claim.url_key,
-                                    &claim.lease_token,
-                                    &message,
+                            return self
+                                .finish_http_failure_during_verification(
+                                    claim,
+                                    current_url,
+                                    message,
                                     Some(status),
                                     &attempt_finished,
+                                    LogLevel::Error,
                                 )
-                                .await?;
-                            if failed {
-                                emit_log(self.store, self.emitter, LogLevel::Error, message)
-                                    .await?;
-                            }
-                            return Ok(ProcessOutcome::Continue);
+                                .await;
                         }
                     };
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     let target_url = target.to_string();
                     let target_host = target.host_str().map(scope_host_key).unwrap_or_default();
                     // The redirect edge is emitted by the hop that returned the
@@ -5010,22 +5427,16 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
-                        self.resolve_http_retry_success(&claim, &current_url)
-                            .await?;
-                        let failed = self
-                            .store
-                            .fail_url_claim(
-                                &claim.url_key,
-                                &claim.lease_token,
-                                &message,
+                        return self
+                            .finish_http_failure_during_verification(
+                                claim,
+                                current_url,
+                                message,
                                 failure.status,
                                 &attempt_finished,
+                                LogLevel::Error,
                             )
-                            .await?;
-                        if failed {
-                            emit_log(self.store, self.emitter, LogLevel::Error, message).await?;
-                        }
-                        return Ok(ProcessOutcome::Continue);
+                            .await;
                     }
                     let delay = failure
                         .retry_after
@@ -5160,23 +5571,16 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&claim, &current_url)
-                        .await?;
-                    let failed = self
-                        .store
-                        .fail_url_claim(
-                            &claim.url_key,
-                            &claim.lease_token,
-                            &failure.message,
+                    return self
+                        .finish_http_failure_during_verification(
+                            claim,
+                            current_url,
+                            failure.message,
                             None,
                             &attempt_finished,
+                            LogLevel::Error,
                         )
-                        .await?;
-                    if failed {
-                        emit_log(self.store, self.emitter, LogLevel::Error, failure.message)
-                            .await?;
-                    }
-                    return Ok(ProcessOutcome::Continue);
+                        .await;
                 }
             }
         }
@@ -5491,29 +5895,24 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&claim, &current_url)
-                        .await?;
                     let target = match canonicalize_url(target.as_str()) {
                         Ok(target) => target,
                         Err(error) => {
                             let message = format!("invalid redirect target: {error}");
-                            let failed = self
-                                .store
-                                .fail_url_claim(
-                                    &claim.url_key,
-                                    &claim.lease_token,
-                                    &message,
+                            return self
+                                .finish_http_failure_during_verification(
+                                    claim,
+                                    current_url,
+                                    message,
                                     Some(status),
                                     &attempt_finished,
+                                    LogLevel::Error,
                                 )
-                                .await?;
-                            if failed {
-                                emit_log(self.store, self.emitter, LogLevel::Error, message)
-                                    .await?;
-                            }
-                            return Ok(ProcessOutcome::Continue);
+                                .await;
                         }
                     };
+                    self.resolve_http_retry_success(&claim, &current_url)
+                        .await?;
                     if !is_in_scope(self.scope_info, &target) {
                         return self.skip_claimed(&claim, "external_redirect").await;
                     }
@@ -5579,22 +5978,16 @@ impl<'a> RunContext<'a> {
                         {
                             return Ok(ProcessOutcome::Continue);
                         }
-                        self.resolve_http_retry_success(&claim, &current_url)
-                            .await?;
-                        let failed = self
-                            .store
-                            .fail_url_claim(
-                                &claim.url_key,
-                                &claim.lease_token,
-                                &message,
+                        return self
+                            .finish_http_failure_during_verification(
+                                claim,
+                                current_url,
+                                message,
                                 failure.status,
                                 &attempt_finished,
+                                LogLevel::Error,
                             )
-                            .await?;
-                        if failed {
-                            emit_log(self.store, self.emitter, LogLevel::Error, message).await?;
-                        }
-                        return Ok(ProcessOutcome::Continue);
+                            .await;
                     }
                     let delay = failure
                         .retry_after
@@ -5729,23 +6122,16 @@ impl<'a> RunContext<'a> {
                     {
                         return Ok(ProcessOutcome::Continue);
                     }
-                    self.resolve_http_retry_success(&claim, &current_url)
-                        .await?;
-                    let failed = self
-                        .store
-                        .fail_url_claim(
-                            &claim.url_key,
-                            &claim.lease_token,
-                            &failure.message,
+                    return self
+                        .finish_http_failure_during_verification(
+                            claim,
+                            current_url,
+                            failure.message,
                             None,
                             &attempt_finished,
+                            LogLevel::Error,
                         )
-                        .await?;
-                    if failed {
-                        emit_log(self.store, self.emitter, LogLevel::Error, failure.message)
-                            .await?;
-                    }
-                    return Ok(ProcessOutcome::Continue);
+                        .await;
                 }
             }
         }
@@ -7179,6 +7565,220 @@ mod tests {
             })
             .expect("query claim row");
         assert_eq!(row, ("queued".to_owned(), None));
+    }
+
+    #[tokio::test]
+    async fn verification_retry_failure_without_fallback_is_truthful_and_clears_pending() {
+        let run_dir = std::env::temp_dir().join(format!("mc-run-retry-fail-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let _cleanup = TestRunDir(run_dir.clone());
+        let spec = CrawlRunSpec {
+            run_id: Some("01900000-0000-7000-8000-000000000202".to_owned()),
+            root_url: "http://verify-fail.example.test/start".to_owned(),
+            js_mode: JsMode::Never,
+            browser_fallback_enabled: false,
+            ..CrawlRunSpec::default()
+        };
+        let store = Store::open_in_run_dir(&run_dir).expect("store");
+        store
+            .initialize_run(NewRun {
+                run_id: spec.run_id.clone().expect("run id"),
+                site_id: spec.site_id.clone(),
+                batch_id: spec.batch_id.clone(),
+                original_root_url: spec.root_url.clone(),
+                config: spec.snapshot().expect("snapshot"),
+                created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+            })
+            .await
+            .expect("initialize run");
+        let claim = store
+            .claim_next_url(
+                "lease-token",
+                "2026-12-16T00:00:01.000Z",
+                "2026-12-16T00:05:01.000Z",
+            )
+            .await
+            .expect("claim root")
+            .expect("root queued");
+        let url = Url::parse(&claim.canonical_url).expect("url");
+        let origin = origin_key(&url);
+        let pending = PendingVerification {
+            host: claim.host.clone(),
+            origin: origin.clone(),
+            attempt: 2,
+            reason: crate::events::VerificationReason::Challenge,
+        };
+        store
+            .set_state(
+                RunState::AwaitingVerification,
+                None,
+                None,
+                "2026-12-16T00:00:02.000Z",
+            )
+            .await
+            .expect("awaiting state");
+        store
+            .set_origin_verification(
+                OriginVerificationState {
+                    origin: origin.clone(),
+                    host: claim.host.clone(),
+                    consecutive_attempts: 2,
+                    browser_only: false,
+                    blocked_challenge: false,
+                },
+                "2026-12-16T00:00:02.000Z",
+            )
+            .await
+            .expect("origin state");
+        store
+            .set_pending_verification_with_trigger(
+                Some(pending.clone()),
+                Some(claim.url_key.clone()),
+                Some(url.to_string()),
+            )
+            .await
+            .expect("pending verification");
+
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let emitter = EventEmitter::new(spec.run_id.clone().expect("run id"), events_tx, 0);
+        let control = RunControl::new();
+        let scope_info = crate::url_scope::resolve_scope_for_url(&url).expect("scope");
+        let filters = FrontierPolicy::new(&spec).expect("filters");
+        let compiled_flags = CompiledPatternSets::compile(&spec.pattern_sets).expect("flags");
+        let fetcher = HttpSession::for_robots(&spec).expect("fetcher");
+        let gate = RequestGate::new(1);
+        let run_clock = clock_for_domain(&claim.host);
+        let pacer = Arc::new(OriginPacer::new(Arc::clone(&run_clock)));
+        let browser = SharedBrowser::new(BrowserRuntime {
+            mode: JsMode::Never,
+            gateway: None,
+            version: None,
+            unavailable: false,
+            crashes: 0,
+            disabled: false,
+            disabled_warning_emitted: false,
+        });
+        let site_semaphore = tokio::sync::Semaphore::new(1);
+        let mut context = RunContext {
+            store: &store,
+            emitter: &emitter,
+            control: &control,
+            spec: &spec,
+            scope_info: &scope_info,
+            filters: &filters,
+            compiled_flags: &compiled_flags,
+            fetcher: &fetcher,
+            robots: None,
+            gate: &gate,
+            pacer,
+            browser: &browser,
+            site_semaphore: &site_semaphore,
+            render_slot: Arc::new(tokio::sync::Mutex::new(())),
+            verification_lock: Arc::new(tokio::sync::Mutex::new(())),
+            verification_gate: Arc::new(VerificationGate::new()),
+            clock: run_clock,
+            verification_retry: Arc::new(std::sync::Mutex::new(None)),
+            deferred_responders: Vec::new(),
+        };
+        context.verification_gate.set_retrying();
+        context.control.set_verification_accepting(true);
+        let (responder_tx, responder_rx) = tokio::sync::oneshot::channel();
+        context.set_verification_session(VerificationRetryState {
+            origin: origin.clone(),
+            host: claim.host.clone(),
+            url_key: claim.url_key.clone(),
+            trigger_url: url.to_string(),
+            previous_attempt: 2,
+            responder: Some(responder_tx),
+        });
+
+        let resolution = context
+            .resolve_http_retry_failure(&claim, &url, "truncated body after 3 attempts")
+            .await
+            .expect("resolve retry failure");
+        assert!(matches!(resolution, RetryFailureResolution::SettledFailure));
+        let responder_result = responder_rx.await.expect("responder delivered");
+        match responder_result {
+            Err(CrawlError::Verification { message }) => {
+                assert!(message.contains("truncated body after 3 attempts"));
+                assert!(!message.contains("succeeded"));
+            }
+            other => panic!("expected typed verification error, got {other:?}"),
+        }
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.state, RunState::Running);
+        assert_eq!(snapshot.pause_reason, None);
+        assert_eq!(snapshot.pending_verification, None);
+        let state = store
+            .load_origin_verification(&origin)
+            .expect("load origin verification")
+            .expect("origin verification row");
+        assert_eq!(state.consecutive_attempts, 2);
+        assert!(!state.browser_only);
+        assert!(!state.blocked_challenge);
+        assert_eq!(
+            context.verification_gate.phase(),
+            VerificationGatePhase::Idle
+        );
+        assert!(
+            context
+                .verification_retry
+                .lock()
+                .expect("retry lock")
+                .is_none()
+        );
+        assert!(context.deferred_responders.is_empty());
+        let logs = store.list_logs(None, 20).expect("logs");
+        let messages: Vec<&str> = logs
+            .items
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|message| {
+                message.contains("Verification retry for")
+                    && message.contains("failed")
+                    && message.contains("truncated body after 3 attempts")
+            }),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("succeeded")
+                    || message.contains("Verification resumed")),
+            "{messages:?}"
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            events.push(event);
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::RunStateChanged {
+                state: RunState::Running,
+                pause_reason: None,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::VerificationResolved {
+                outcome: VerificationOutcome::Failed,
+                ..
+            }
+        )));
+        let (stale_tx, _stale_rx) = tokio::sync::oneshot::channel();
+        let stale = context.control.request_verification(
+            VerificationCommand::Complete,
+            pending,
+            0,
+            stale_tx,
+        );
+        assert!(matches!(
+            stale,
+            Err(CrawlError::InvalidStateTransition { .. })
+        ));
     }
 
     #[test]
