@@ -17,6 +17,7 @@ export type SiteOptionFieldKey =
   | "js_mode"
   | "save_raw_responses"
   | "mirror_site"
+  | "browser_fallback_enabled"
   | "pattern_set_ids"
   | "respect_robots_txt";
 
@@ -34,6 +35,7 @@ export const SITE_FIELD_KEYS: readonly SiteFieldKey[] = [
   "js_mode",
   "save_raw_responses",
   "mirror_site",
+  "browser_fallback_enabled",
   "pattern_set_ids",
   "respect_robots_txt",
 ];
@@ -51,6 +53,7 @@ export interface SiteFormValues {
   js_mode: JsMode;
   save_raw_responses: boolean;
   mirror_site: boolean;
+  browser_fallback_enabled: boolean;
   pattern_set_ids: string[];
 }
 
