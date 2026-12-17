@@ -38,7 +38,7 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 5 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler U12 agent running (property URL/path tests, security redaction, multi-subdomain pause/resume/exclusion + 1,000-page fixture, cleanup/README).
+- crawler U12 returned `292e055`/`60e3392` (property/redaction/1000-page/multi-subdomain hardening tests, README, removed unused tracing + stale NotImplemented variant; 265 passed + 4 ignored real-browser passed); independent review running (one transient stage2_exclusion timing failure under load to inspect).
 - client U8 returned `645567f` (`save_app_settings`/`pick_output_root`, final CSP/capabilities, removeUnusedCommands, NSIS offlineInstaller, README; 107 tests, debug build+isolated capture passed, release NSIS `MultiCrawler_0.1.0_x64-setup.exe` 307,396,200 bytes built); independent review running, final CSP revalidation after frontend U9 merge + installed smoke at gate.
 - frontend U9 returned `0decff6`/`0708794` (Settings view + OutputRootField, ErrorBoundary, EmptyStates/polish, globals CSS narrow rail/scroll/reduced motion, security/accessibility/error-boundary/check-export tests, README; 31 files/297 tests, typecheck/lint/build/check:export passed); review found no critical/high, 1 MEDIUM RunLogTab retry stuck loading + lows; fix agent running then delta/merge.
 
