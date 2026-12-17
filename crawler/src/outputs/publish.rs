@@ -2,8 +2,11 @@
 //! mirrored assets (KTD2/KTD10).
 
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::Write as _;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -13,6 +16,31 @@ use crate::store::queries::PendingArtifactOutcome;
 use crate::store::{ClaimedUrl, PendingArtifact, Store};
 
 use super::{safe_fs, stage_error};
+
+/// Test-only async hook invoked after the pending artifact row is inserted and
+/// before the temp file is renamed to its final path.
+#[doc(hidden)]
+pub type AfterPendingArtifactHook =
+    Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+static AFTER_PENDING_ARTIFACT_HOOK: OnceLock<Mutex<Option<AfterPendingArtifactHook>>> =
+    OnceLock::new();
+
+/// Install or clear the hidden artifact-publish race test hook.
+#[doc(hidden)]
+pub fn set_test_after_pending_artifact_hook(hook: Option<AfterPendingArtifactHook>) {
+    let lock = AFTER_PENDING_ARTIFACT_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = hook;
+    }
+}
+
+fn test_after_pending_artifact_hook() -> Option<AfterPendingArtifactHook> {
+    AFTER_PENDING_ARTIFACT_HOOK
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
 
 /// A published artifact whose pending row must be marked committed by the
 /// fenced completion transaction.
@@ -117,6 +145,9 @@ pub(crate) async fn stage_artifact(
     };
     match outcome {
         PendingArtifactOutcome::Inserted => {
+            if let Some(hook) = test_after_pending_artifact_hook() {
+                hook(final_relative.to_owned(), host.to_owned()).await;
+            }
             let temp_absolute = run_dir.join(&temp_relative);
             let final_absolute = run_dir.join(final_relative);
             match fs::rename(&temp_absolute, &final_absolute) {
@@ -127,6 +158,23 @@ pub(crate) async fn stage_artifact(
                 })),
                 Err(error) => {
                     let _ = fs::remove_file(&temp_absolute);
+                    let excluded = store.is_host_excluded(host).unwrap_or(false)
+                        || store.is_host_excluded(&claim.host).unwrap_or(false);
+                    if excluded {
+                        let _ = safe_fs::remove_relative_file(run_dir, final_relative);
+                        let _ = safe_fs::remove_relative_file(run_dir, &temp_relative);
+                        let _ = store.mark_artifact_removed(artifact_id).await;
+                        return Ok(StageOutcome::ExcludedHost);
+                    }
+                    if matches!(
+                        store.claim_is_owned(&claim.url_key, &claim.lease_token),
+                        Ok(false)
+                    ) {
+                        let _ = safe_fs::remove_relative_file(run_dir, final_relative);
+                        let _ = safe_fs::remove_relative_file(run_dir, &temp_relative);
+                        let _ = store.mark_artifact_removed(artifact_id).await;
+                        return Ok(StageOutcome::StaleLease);
+                    }
                     let _ = store.mark_artifact_removed(artifact_id).await;
                     Err(stage_error(&final_absolute, error))
                 }

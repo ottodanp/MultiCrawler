@@ -234,6 +234,20 @@ pub trait BrowserGateway: Send + Sync {
 pub const SETTLE_HARD_CAP_MS: u64 = 10_000;
 /// Quiet window in milliseconds after DOMContentLoaded and last DOM change.
 pub const SETTLE_QUIET_WINDOW_MS: u64 = 500;
+/// Maximum cumulative pacing-wait extension credited to one render.
+pub const MAX_RENDER_SETTLE_EXTENSION_MS: u64 = 30_000;
+/// Maximum total wall-clock budget for one render, including bounded pacing waits.
+pub const MAX_RENDER_TOTAL_MS: u64 = SETTLE_HARD_CAP_MS + MAX_RENDER_SETTLE_EXTENSION_MS;
+
+/// Clamp reported pacing-wait milliseconds to the per-render extension budget.
+#[must_use]
+pub const fn bounded_settle_extension_ms(reported_ms: u64) -> u64 {
+    if reported_ms > MAX_RENDER_SETTLE_EXTENSION_MS {
+        MAX_RENDER_SETTLE_EXTENSION_MS
+    } else {
+        reported_ms
+    }
+}
 
 /// Detect an installed browser in preference order Chrome, Edge, Chromium.
 #[must_use]
@@ -273,14 +287,19 @@ pub fn browser_site_key(registrable_domain: &str) -> String {
 /// Dedicated persistent profile directory for a site.
 #[must_use]
 pub fn profile_directory(registrable_domain: &str) -> PathBuf {
-    let key = browser_site_key(registrable_domain);
     if let Some(root) = test_profile_root() {
-        return root.join(key);
+        return root.join(browser_site_key(registrable_domain));
     }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("MultiCrawler"));
-    base.join("MultiCrawler").join("browser-profiles").join(key)
+        .unwrap_or_else(std::env::temp_dir);
+    profile_directory_under(&base, registrable_domain)
+}
+
+fn profile_directory_under(base: &Path, registrable_domain: &str) -> PathBuf {
+    base.join("MultiCrawler")
+        .join("browser-profiles")
+        .join(browser_site_key(registrable_domain))
 }
 
 fn browser_candidate_paths(kind: BrowserKind) -> Vec<PathBuf> {
@@ -510,7 +529,11 @@ pub(crate) fn test_launch_args() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::browser_site_key;
+    use super::{
+        MAX_RENDER_SETTLE_EXTENSION_MS, MAX_RENDER_TOTAL_MS, SETTLE_HARD_CAP_MS,
+        bounded_settle_extension_ms, browser_site_key, profile_directory_under,
+    };
+    use std::path::Path;
 
     #[test]
     fn site_key_is_lowercase_sha256_of_normalized_domain() {
@@ -522,5 +545,26 @@ mod tests {
         );
         assert_eq!(key, browser_site_key("example.com"));
         assert_ne!(key, browser_site_key("example.co.uk"));
+        let path = profile_directory_under(Path::new("C:\\base"), "example.com");
+        assert_eq!(
+            path,
+            Path::new("C:\\base")
+                .join("MultiCrawler")
+                .join("browser-profiles")
+                .join(&key)
+        );
+    }
+
+    #[test]
+    fn render_budgets_are_bounded() {
+        assert_eq!(
+            MAX_RENDER_TOTAL_MS,
+            SETTLE_HARD_CAP_MS + MAX_RENDER_SETTLE_EXTENSION_MS
+        );
+        assert_eq!(bounded_settle_extension_ms(0), 0);
+        assert_eq!(
+            bounded_settle_extension_ms(MAX_RENDER_SETTLE_EXTENSION_MS + 1),
+            MAX_RENDER_SETTLE_EXTENSION_MS
+        );
     }
 }

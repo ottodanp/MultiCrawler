@@ -136,13 +136,12 @@ fn list_root(
             total_bytes = total_bytes.saturating_add(artifact.size_bytes);
         }
     }
-    let missing = entries.is_empty();
     Ok(FileListing {
         directory: String::new(),
         entries,
         total_files,
         total_bytes,
-        missing,
+        missing: false,
     })
 }
 

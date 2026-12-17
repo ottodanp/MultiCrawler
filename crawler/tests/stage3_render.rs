@@ -22,6 +22,78 @@ use uuid::Uuid;
 // them so `cargo test -- --ignored` is safe under the default test harness.
 static REAL_BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// RAII guard for process-global real-browser launch hooks. Resets profile root
+/// and launch args on every exit path (including assertion panics).
+struct RealBrowserHooks;
+
+impl RealBrowserHooks {
+    fn install(profile_root: &Path, launch_args: impl IntoIterator<Item = String>) -> Self {
+        multicrawler_crawler::browser::set_test_browser_profile_root(Some(profile_root));
+        for arg in launch_args {
+            multicrawler_crawler::browser::add_test_browser_launch_arg(arg);
+        }
+        Self
+    }
+}
+
+impl Drop for RealBrowserHooks {
+    fn drop(&mut self) {
+        multicrawler_crawler::browser::set_test_browser_profile_root(None);
+        multicrawler_crawler::browser::clear_test_browser_launch_args();
+    }
+}
+
+#[cfg(windows)]
+fn browser_processes_matching(marker: &str) -> Vec<u32> {
+    let escaped = marker.replace('\'', "''");
+    let script = format!(
+        "$needle = '{escaped}'; @(Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match '^(chrome|msedge|chromium)\\.exe$' -and $_.CommandLine -and $_.CommandLine.Contains($needle) }} | Select-Object -ExpandProperty ProcessId) -join ','"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .expect("query browser processes");
+    assert!(
+        output.status.success(),
+        "process query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split(',')
+        .filter_map(|part| part.trim().parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn browser_processes_matching(marker: &str) -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-eo", "pid=,args="])
+        .output()
+        .expect("query browser processes");
+    assert!(output.status.success(), "process query failed");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(marker))
+        .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
+        .collect()
+}
+
+async fn assert_no_browser_processes_for_profile(profile_root: &Path) {
+    let marker = profile_root.to_string_lossy().into_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = browser_processes_matching(&marker);
+        if remaining.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "leftover browser processes for profile {marker}: {remaining:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -76,16 +148,18 @@ fn spec_for(root_url: &str, js_mode: JsMode) -> CrawlRunSpec {
 }
 
 async fn start_run(run_dir: &Path, spec: CrawlRunSpec) -> (CrawlHandle, mpsc::Receiver<RunEvent>) {
+    start_run_with_gate(run_dir, spec, RequestGate::new(4)).await
+}
+
+async fn start_run_with_gate(
+    run_dir: &Path,
+    spec: CrawlRunSpec,
+    gate: Arc<RequestGate>,
+) -> (CrawlHandle, mpsc::Receiver<RunEvent>) {
     let (events_tx, events_rx) = mpsc::channel(1024);
-    let handle = CrawlRun::start(
-        run_dir,
-        spec,
-        RunSecrets::default(),
-        RequestGate::new(4),
-        events_tx,
-    )
-    .await
-    .expect("start run");
+    let handle = CrawlRun::start(run_dir, spec, RunSecrets::default(), gate, events_tx)
+        .await
+        .expect("start run");
     (handle, events_rx)
 }
 
@@ -901,6 +975,425 @@ async fn top_level_browser_redirect_to_excluded_host_records_excluded_row() {
 }
 
 #[tokio::test]
+async fn always_cross_host_final_url_mirrors_and_accounts_final_host() {
+    let fixture = FixtureServer::start().await;
+    let domain = "render-cross.test";
+    let final_host = "other.render-cross.test";
+    let port = fixture.addr.port();
+    let root = base_url(&fixture, domain, "/start");
+    let final_url = base_url(&fixture, final_host, "/landing");
+    let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+    let dom = r#"<html><body><a href="http://outside-cross.test/x">External</a><p>crossflag</p></body></html>"#;
+    gateway.set_page(&root, FakePage::dom(dom).with_final_url(&final_url));
+    register_fake(domain, &gateway);
+    let mut spec = spec_for(&root, JsMode::Always);
+    spec.mirror_site = true;
+    spec.save_raw_responses = true;
+    spec.pattern_sets = vec![pattern_set("crossflag")];
+    let temp = TempDir::new("stage3-render-cross-always");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert!(snapshot.pause_reason.is_none());
+    assert_eq!(gateway.render_calls(), vec![root.clone()]);
+    let expected_mirror = format!("mirror/{final_host}~p{port}/landing.html");
+    assert_eq!(
+        fs::read_to_string(run_dir.join(&expected_mirror)).expect("cross-host mirror"),
+        dom
+    );
+    let manifest = read_manifest(&run_dir);
+    assert!(manifest.files.iter().any(|file| {
+        file.kind == "mirror"
+            && file.path == expected_mirror
+            && file.host.as_deref() == Some(final_host)
+    }));
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let mirror_content_type: Option<String> = connection
+        .query_row(
+            "SELECT content_type FROM artifacts WHERE kind = 'mirror' AND state = 'committed'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("mirror artifact content type");
+    assert_eq!(
+        mirror_content_type.as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    let matches = handle
+        .matches(MatchQuery::default())
+        .await
+        .expect("matches");
+    assert_eq!(matches.items.len(), 1);
+    assert_eq!(matches.items[0].host, final_host);
+    assert_eq!(matches.items[0].url, final_url);
+    let external = handle
+        .links(LinkQuery::new(LinkClassification::External))
+        .await
+        .expect("external links");
+    assert!(
+        external
+            .items
+            .iter()
+            .any(|row| { row.source_url == final_url && row.source_host == final_host })
+    );
+    let subdomains = handle.subdomains().await.expect("subdomains");
+    let start_record = subdomains
+        .active
+        .iter()
+        .find(|record| record.host == domain)
+        .expect("start host record");
+    assert_eq!(
+        (start_record.discovered_urls, start_record.crawled_urls),
+        (1, 1)
+    );
+    let final_record = subdomains
+        .active
+        .iter()
+        .find(|record| record.host == final_host)
+        .expect("final host accounted");
+    assert!(!final_record.is_root);
+    assert_eq!(
+        (final_record.discovered_urls, final_record.crawled_urls),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn auto_shell_cross_host_final_url_mirrors_and_accounts_final_host() {
+    let fixture = FixtureServer::start().await;
+    let domain = "render-auto-cross.test";
+    let final_host = "other.render-auto-cross.test";
+    let port = fixture.addr.port();
+    let root = base_url(&fixture, domain, "/");
+    let final_url = base_url(&fixture, final_host, "/final");
+    let shell =
+        r#"<html><body><div id="root"></div><script src="/app.bundle.js"></script></body></html>"#;
+    fixture.set_page(domain, "/", shell);
+    let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+    let dom = "<html><body><p>autocrossflag</p></body></html>";
+    gateway.set_page(&root, FakePage::dom(dom).with_final_url(&final_url));
+    register_fake(domain, &gateway);
+    let mut spec = spec_for(&root, JsMode::Auto);
+    spec.mirror_site = true;
+    spec.save_raw_responses = true;
+    spec.pattern_sets = vec![pattern_set("autocrossflag")];
+    let temp = TempDir::new("stage3-render-cross-auto");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert!(snapshot.pause_reason.is_none());
+    assert_eq!(fixture.request_count("/"), 1);
+    assert_eq!(gateway.render_calls(), vec![root.clone()]);
+    let mirror_path = run_dir
+        .join("mirror")
+        .join(format!("{final_host}~p{port}"))
+        .join("final.html");
+    assert_eq!(fs::read_to_string(&mirror_path).expect("mirror"), dom);
+    let matches = handle
+        .matches(MatchQuery::default())
+        .await
+        .expect("matches");
+    assert_eq!(matches.items.len(), 1);
+    assert_eq!(matches.items[0].host, final_host);
+    let manifest = read_manifest(&run_dir);
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|file| { file.kind == "raw" && file.host.as_deref() == Some(domain) })
+    );
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|file| { file.kind == "mirror" && file.host.as_deref() == Some(final_host) })
+    );
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let mirror_content_type: Option<String> = connection
+        .query_row(
+            "SELECT content_type FROM artifacts WHERE kind = 'mirror' AND state = 'committed'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("mirror artifact content type");
+    assert_eq!(
+        mirror_content_type.as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    let subdomains = handle.subdomains().await.expect("subdomains");
+    for host in [domain, final_host] {
+        let record = subdomains
+            .active
+            .iter()
+            .find(|record| record.host == host)
+            .unwrap_or_else(|| panic!("missing host {host}"));
+        assert_eq!(
+            (record.discovered_urls, record.crawled_urls),
+            (1, 1),
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_render_robots_fetch_with_single_global_slot_does_not_deadlock() {
+    let fixture = FixtureServer::start().await;
+    let host = "render-robots-gate.test";
+    let sub = "sub.render-robots-gate.test";
+    let root = base_url(&fixture, host, "/page");
+    fixture.set_robots(host, 404, "");
+    fixture.set_robots(sub, 200, "User-agent: *\nAllow: /\n");
+    fixture.set_route(
+        sub,
+        "/style.css",
+        RouteSpec {
+            status: 200,
+            body: b"body{}".to_vec(),
+            content_type: "text/css".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+    gateway.set_page(
+        &root,
+        FakePage::dom("<html><body>ok</body></html>").with_subresources(vec![
+            FakeSubresource::new(
+                &base_url(&fixture, sub, "/style.css"),
+                BrowserResourceType::Stylesheet,
+                true,
+            ),
+        ]),
+    );
+    register_fake(host, &gateway);
+    let mut spec = spec_for(&root, JsMode::Always);
+    spec.respect_robots_txt = true;
+    let temp = TempDir::new("stage3-render-robots-gate");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run_with_gate(&run_dir, spec, RequestGate::new(1)).await;
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+        .await
+        .expect("render must not deadlock the single global slot")
+        .expect("run result");
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(fixture.request_count("/style.css"), 1);
+    assert!(
+        fixture
+            .requests_for_host(sub)
+            .iter()
+            .any(|request| request.path == "/robots.txt"),
+        "uncached render-origin robots fetch should use HTTP without a second global permit"
+    );
+    assert_eq!(gateway.performed_subresources().len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_during_render_robots_wait_is_prompt() {
+    let fixture = FixtureServer::start().await;
+    let host = "render-cancel-robots.test";
+    let sub = "slow.render-cancel-robots.test";
+    let root = base_url(&fixture, host, "/page");
+    fixture.set_robots(host, 200, "User-agent: *\nAllow: /\n");
+    fixture.set_route(
+        sub,
+        "/robots.txt",
+        RouteSpec::text("User-agent: *\nAllow: /\n").delay_ms(5000),
+    );
+    fixture.set_route(
+        sub,
+        "/asset.js",
+        RouteSpec {
+            status: 200,
+            body: b"console.log(1)".to_vec(),
+            content_type: "application/javascript".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+    gateway.set_page(
+        &root,
+        FakePage::dom("<html><body>cancel</body></html>").with_subresources(vec![
+            FakeSubresource::new(
+                &base_url(&fixture, sub, "/asset.js"),
+                BrowserResourceType::Script,
+                true,
+            ),
+        ]),
+    );
+    register_fake(host, &gateway);
+    let mut spec = spec_for(&root, JsMode::Always);
+    spec.respect_robots_txt = true;
+    let temp = TempDir::new("stage3-render-cancel-robots");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run_with_gate(&run_dir, spec, RequestGate::new(2)).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fixture
+        .requests_for_host(sub)
+        .iter()
+        .any(|request| request.path == "/robots.txt")
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        fixture
+            .requests_for_host(sub)
+            .iter()
+            .any(|request| request.path == "/robots.txt"),
+        "robots fetch should be in flight"
+    );
+    let started = Instant::now();
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), handle.cancel())
+        .await
+        .expect("cancel should abort prompt")
+        .expect("cancel result");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "cancel took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    assert_eq!(snapshot.progress.done, 0);
+    assert_eq!(fixture.request_count("/asset.js"), 0);
+}
+
+#[tokio::test]
+async fn always_cancellation_during_render_does_not_commit_partial_page() {
+    let fixture = FixtureServer::start().await;
+    let host = "render-cancel-always.test";
+    let root = base_url(&fixture, host, "/");
+    let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+    gateway.set_page(
+        &root,
+        FakePage::dom("<html><body><p>partialflag</p></body></html>").with_settle_delay_ms(500),
+    );
+    register_fake(host, &gateway);
+    let mut spec = spec_for(&root, JsMode::Always);
+    spec.mirror_site = true;
+    spec.pattern_sets = vec![pattern_set("partialflag")];
+    let temp = TempDir::new("stage3-render-cancel-always");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while gateway.render_calls().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(gateway.render_calls().len(), 1);
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), handle.cancel())
+        .await
+        .expect("cancel completes")
+        .expect("cancel result");
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    assert_eq!(snapshot.progress.done, 0);
+    assert_eq!(snapshot.progress.queued, 1);
+    let matches = handle
+        .matches(MatchQuery::default())
+        .await
+        .expect("matches");
+    assert!(matches.items.is_empty());
+    assert_eq!(matches.coverage.pages_scanned, 0);
+    let manifest = read_manifest(&run_dir);
+    assert_eq!(manifest.counts.done, 0);
+    assert_eq!(manifest.counts.matches, 0);
+    assert!(manifest.files.is_empty());
+    assert!(!run_dir.join("mirror").exists() || list_files(&run_dir.join("mirror")).is_empty());
+}
+
+#[tokio::test]
+async fn auto_timeout_and_failed_render_fall_back_to_http_with_warnings() {
+    let fixture = FixtureServer::start().await;
+    let cases = [
+        (
+            "render-auto-timeout.test",
+            FakeError::Timeout,
+            "render_timeout",
+        ),
+        (
+            "render-auto-failed.test",
+            FakeError::Failed,
+            "render_failed",
+        ),
+    ];
+    for (host, error, expected_label) in cases {
+        let root = base_url(&fixture, host, "/");
+        fixture.set_page(
+            host,
+            "/",
+            r#"<html><body><div id="root"></div><script src="/app.bundle.js"></script><p>httpfallbackflag</p></body></html>"#,
+        );
+        let gateway = Arc::new(FakeGateway::new("FakeChrome/159.0.0"));
+        gateway.set_page(&root, FakePage::dom("").with_error(error));
+        register_fake(host, &gateway);
+        let mut spec = spec_for(&root, JsMode::Auto);
+        spec.pattern_sets = vec![pattern_set("httpfallbackflag")];
+        let temp = TempDir::new(&format!("stage3-render-{host}"));
+        let run_dir = temp.run_dir("run");
+        let (handle, _events) = start_run(&run_dir, spec).await;
+        let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+        assert_eq!(snapshot.state, RunState::Completed, "{host}");
+        assert_eq!(snapshot.progress.failed, 0, "{host}");
+        assert_eq!(gateway.render_calls().len(), 1, "{host}");
+        let matches = handle
+            .matches(MatchQuery::default())
+            .await
+            .expect("matches");
+        assert_eq!(matches.items.len(), 1, "{host}");
+        assert_eq!(matches.items[0].r#match, "httpfallbackflag", "{host}");
+        let logs = handle.logs(None, 100).await.expect("logs");
+        assert!(
+            logs.items.iter().any(|entry| {
+                entry.message.contains("keeping HTTP result")
+                    && entry.message.contains(expected_label)
+            }),
+            "{host}: {:?}",
+            logs.items
+                .iter()
+                .map(|entry| &entry.message)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn profile_preferences_disable_password_storage_and_autofill() {
+    let temp = TempDir::new("profile-prefs");
+    let profile = temp.path.join("profile");
+    fs::create_dir_all(profile.join("Default")).expect("default dir");
+    fs::write(
+        profile.join("Default/Preferences"),
+        r#"{"keep":true,"profile":{"keep_profile":true,"password_manager_enabled":true},"autofill":{"keep_autofill":true}}"#,
+    )
+    .expect("seed prefs");
+    multicrawler_crawler::browser::chromium::prepare_profile_preferences(&profile)
+        .expect("prepare preferences");
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.join("Default/Preferences")).expect("read prefs"))
+            .expect("json");
+    assert_eq!(value["keep"], true);
+    assert_eq!(value["credentials_enable_service"], false);
+    assert_eq!(value["credentials_enable_autofill"], false);
+    assert_eq!(value["profile"]["keep_profile"], true);
+    assert_eq!(value["profile"]["password_manager_enabled"], false);
+    assert_eq!(value["profile"]["password_manager_leak_detection"], false);
+    assert_eq!(value["autofill"]["keep_autofill"], true);
+    assert_eq!(value["autofill"]["enabled"], false);
+    assert_eq!(value["autofill"]["profile_enabled"], false);
+    multicrawler_crawler::browser::chromium::prepare_profile_preferences(&profile)
+        .expect("idempotent preferences");
+}
+
+#[tokio::test]
 #[ignore = "requires an installed Chrome, Edge, or Chromium and loopback fixture"]
 async fn real_installed_chromium_renders_spa_shell_and_closes_cleanly() {
     let _real_browser_guard = REAL_BROWSER_TEST_LOCK.lock().await;
@@ -927,7 +1420,10 @@ async fn real_installed_chromium_renders_spa_shell_and_closes_cleanly() {
     </body></html>"#
     );
     fixture.set_page(host, "/", &shell);
-    fixture.set_page(host, "/page2", "<html><body>page two static</body></html>");
+    let page_two = r#"<html><body><p>page two static</p><div id="second"></div>
+        <script>document.getElementById('second').textContent = 'secondrealflag';</script>
+    </body></html>"#;
+    fixture.set_page(host, "/page2", page_two);
     fixture.set_route(
         host,
         "/ok.png",
@@ -964,11 +1460,12 @@ async fn real_installed_chromium_renders_spa_shell_and_closes_cleanly() {
     let temp = TempDir::new("stage3-real-browser");
     let profile_root = temp.path.join("profiles");
     fs::create_dir_all(&profile_root).expect("profile root");
-    multicrawler_crawler::browser::set_test_browser_profile_root(Some(&profile_root));
-    multicrawler_crawler::browser::add_test_browser_launch_arg(format!(
-        "--host-resolver-rules=MAP {host} 127.0.0.1, MAP {outside} 127.0.0.1"
-    ));
-    multicrawler_crawler::browser::clear_test_browser_gateways();
+    let _hooks = RealBrowserHooks::install(
+        &profile_root,
+        [format!(
+            "--host-resolver-rules=MAP {host} 127.0.0.1, MAP {outside} 127.0.0.1"
+        )],
+    );
     let mut spec = spec_for(&root, JsMode::Auto);
     spec.save_raw_responses = true;
     spec.mirror_site = true;
@@ -1060,17 +1557,39 @@ async fn real_installed_chromium_renders_spa_shell_and_closes_cleanly() {
             .any(|message| message.contains("robots_disallowed")),
         "{messages:?}"
     );
-    // Verify the profile lock was released by starting and shutting down once more.
+    // Verify the profile lock was released and the same profile can launch a
+    // second real browser render session after the first shutdown.
     let second_run = temp.run_dir("run2");
-    let mut second_spec = spec_for(&root, JsMode::Never);
+    let second_root = base_url(&fixture, host, "/page2");
+    let mut second_spec = spec_for(&second_root, JsMode::Always);
     second_spec.save_raw_responses = false;
     second_spec.mirror_site = false;
-    second_spec.pattern_sets.clear();
+    second_spec.pattern_sets = vec![pattern_set("secondrealflag")];
     let (second_handle, _second_events) = start_run(&second_run, second_spec).await;
-    let second_snapshot = wait_run(&second_handle, Duration::from_secs(15)).await;
+    let second_snapshot = wait_run(&second_handle, Duration::from_secs(60)).await;
     assert_eq!(second_snapshot.state, RunState::Completed);
-    multicrawler_crawler::browser::set_test_browser_profile_root(None);
-    multicrawler_crawler::browser::clear_test_browser_launch_args();
+    let second_matches = second_handle
+        .matches(MatchQuery::default())
+        .await
+        .expect("second matches");
+    assert_eq!(
+        second_matches.items.len(),
+        1,
+        "second real browser render should execute page script"
+    );
+    assert_eq!(second_matches.items[0].r#match, "secondrealflag");
+    let second_manifest = read_manifest(&second_run);
+    assert!(
+        second_manifest.browser_version.is_some(),
+        "second run must launch the real browser again"
+    );
+    let prefs: serde_json::Value = serde_json::from_slice(
+        &fs::read(profile_dir.join("Default/Preferences")).expect("profile preferences"),
+    )
+    .expect("profile preferences json");
+    assert_eq!(prefs["credentials_enable_service"], false);
+    assert_eq!(prefs["credentials_enable_autofill"], false);
+    assert_no_browser_processes_for_profile(&profile_root).await;
 }
 
 #[tokio::test]
@@ -1092,11 +1611,12 @@ async fn real_installed_chromium_blocks_top_level_external_redirect() {
     let temp = TempDir::new("stage3-real-browser-redirect");
     let profile_root = temp.path.join("profiles");
     fs::create_dir_all(&profile_root).expect("profile root");
-    multicrawler_crawler::browser::set_test_browser_profile_root(Some(&profile_root));
-    multicrawler_crawler::browser::add_test_browser_launch_arg(format!(
-        "--host-resolver-rules=MAP {host} 127.0.0.1, MAP {outside} 127.0.0.1"
-    ));
-    multicrawler_crawler::browser::clear_test_browser_gateways();
+    let _hooks = RealBrowserHooks::install(
+        &profile_root,
+        [format!(
+            "--host-resolver-rules=MAP {host} 127.0.0.1, MAP {outside} 127.0.0.1"
+        )],
+    );
     let run_dir = temp.run_dir("run");
     let (handle, _events) = start_run(&run_dir, spec_for(&root, JsMode::Always)).await;
     let snapshot = wait_run(&handle, Duration::from_secs(40)).await;
@@ -1126,6 +1646,5 @@ async fn real_installed_chromium_blocks_top_level_external_redirect() {
             .any(|entry| entry.message.contains("out_of_scope")),
         "blocked redirect should be logged"
     );
-    multicrawler_crawler::browser::set_test_browser_profile_root(None);
-    multicrawler_crawler::browser::clear_test_browser_launch_args();
+    assert_no_browser_processes_for_profile(&profile_root).await;
 }

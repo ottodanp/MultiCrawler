@@ -213,6 +213,25 @@ fn dot_and_encoded_traversal_segments_are_rejected() {
 }
 
 #[test]
+fn near_budget_collision_path_is_reshortened_within_budget() {
+    let base = format!(
+        "mirror/example.test/{}/{}/name.html",
+        "a".repeat(80),
+        "b".repeat(80)
+    );
+    assert!(base.len() <= MAX_RELATIVE_PATH_LEN);
+    let collided = collision_suffixed_path(&base, b"near-budget-seed");
+    assert!(
+        collided.len() <= MAX_RELATIVE_PATH_LEN,
+        "collision path len {} exceeds budget: {collided}",
+        collided.len()
+    );
+    assert!(is_safe_relative_path(&collided));
+    assert!(collided.ends_with(".html"));
+    assert_ne!(collided, base);
+}
+
+#[test]
 fn safe_relative_path_validation_rejects_escapes() {
     for path in [
         "",

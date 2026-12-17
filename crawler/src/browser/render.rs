@@ -10,7 +10,6 @@ use url::Url;
 use crate::api::{LinkKind, LinkRow};
 use crate::events::LogLevel;
 use crate::frontier::FrontierPolicy;
-use crate::gate::RequestGate;
 use crate::robots::{RobotsLoader, origin_key};
 use crate::run::{EventEmitter, OriginPacer, RunControl, emit_log};
 use crate::store::Store;
@@ -28,7 +27,6 @@ pub(crate) struct RunRenderPolicy<'a> {
     store: &'a Store,
     emitter: &'a EventEmitter,
     control: &'a RunControl,
-    gate: &'a RequestGate,
     pacer: &'a OriginPacer,
     robots: Option<&'a RobotsLoader>,
     scope_info: &'a ScopeInfo,
@@ -45,7 +43,6 @@ impl<'a> RunRenderPolicy<'a> {
         store: &'a Store,
         emitter: &'a EventEmitter,
         control: &'a RunControl,
-        gate: &'a RequestGate,
         pacer: &'a OriginPacer,
         robots: Option<&'a RobotsLoader>,
         scope_info: &'a ScopeInfo,
@@ -57,7 +54,6 @@ impl<'a> RunRenderPolicy<'a> {
             store,
             emitter,
             control,
-            gate,
             pacer,
             robots,
             scope_info,
@@ -127,25 +123,44 @@ impl<'a> RunRenderPolicy<'a> {
         let mut delay = Duration::from_millis(self.request_delay_ms);
         if let Some(robots) = self.robots {
             let started = Instant::now();
-            let rules = match robots
-                .rules_for_paced(
-                    &url,
-                    self.store,
-                    self.gate,
-                    self.pacer,
-                    self.request_delay_ms,
-                )
-                .await
-            {
+            let mut receiver = self.control.subscribe();
+            let rules_future =
+                robots.rules_for_render_paced(&url, self.store, self.pacer, self.request_delay_ms);
+            tokio::pin!(rules_future);
+            let rules_result = loop {
+                if self.control.is_cancelled() {
+                    self.record_pacing_wait(started.elapsed());
+                    return InterceptDecision::Block {
+                        reason: BlockReason::RunStopped,
+                    };
+                }
+                if self.control.is_host_excluded(&host)
+                    || self.store.is_host_excluded(&host).unwrap_or(false)
+                {
+                    self.record_pacing_wait(started.elapsed());
+                    if request.is_navigation && request.is_redirect {
+                        self.record_redirect(&url, &host);
+                    }
+                    return self.block_and_log(&url, BlockReason::ExcludedHost).await;
+                }
+                tokio::select! {
+                    result = &mut rules_future => break result,
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            break rules_future.await;
+                        }
+                    }
+                }
+            };
+            self.record_pacing_wait(started.elapsed());
+            let rules = match rules_result {
                 Ok(rules) => rules,
                 Err(_) => {
-                    self.record_pacing_wait(started.elapsed());
                     return self
                         .block_and_log(&url, BlockReason::RobotsDisallowed)
                         .await;
                 }
             };
-            self.record_pacing_wait(started.elapsed());
             if self.control.is_cancelled() {
                 return InterceptDecision::Block {
                     reason: BlockReason::RunStopped,
@@ -201,7 +216,11 @@ impl<'a> RunRenderPolicy<'a> {
 
     fn record_pacing_wait(&self, elapsed: Duration) {
         let millis = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-        self.pacing_wait_ms.fetch_add(millis, Ordering::Relaxed);
+        let _ = self
+            .pacing_wait_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(millis))
+            });
     }
 
     async fn wait_with_control(&self, duration: Duration, host: &str) -> bool {
@@ -284,6 +303,6 @@ impl BrowserRequestPolicy for RunRenderPolicy<'_> {
     }
 
     fn settle_extension_ms(&self) -> u64 {
-        self.pacing_wait_ms.load(Ordering::Relaxed)
+        super::bounded_settle_extension_ms(self.pacing_wait_ms.load(Ordering::Relaxed))
     }
 }

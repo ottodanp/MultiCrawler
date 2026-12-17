@@ -783,6 +783,489 @@ async fn robots_and_excluded_hosts_prevent_asset_fetches() {
 }
 
 #[tokio::test]
+async fn mirror_follows_in_scope_asset_redirect_across_hosts_and_publishes() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-asset-redir.test";
+    let mid = "mid.out-asset-redir.test";
+    let cdn = "cdn.out-asset-redir.test";
+    let port = fixture.addr.port();
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(
+        host,
+        "/",
+        &format!(r#"<link rel="stylesheet" href="http://{mid}:{port}/style.css">"#),
+    );
+    fixture.set_redirect(mid, "/style.css", &format!("http://{cdn}:{port}/real.css"));
+    let css_body = "body{color:red}";
+    fixture.set_route(
+        cdn,
+        "/real.css",
+        RouteSpec {
+            status: 200,
+            body: css_body.as_bytes().to_vec(),
+            content_type: "text/css".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    let temp = TempDir::new("stage3-output-asset-redir");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert!(snapshot.pause_reason.is_none());
+    assert_eq!(fixture.request_count("/style.css"), 1);
+    assert_eq!(fixture.request_count("/real.css"), 1);
+    let mirrored_path = run_dir
+        .join("mirror")
+        .join(format!("{cdn}~p{port}"))
+        .join("real.css");
+    assert_eq!(
+        fs::read_to_string(&mirrored_path).expect("mirrored redirected asset"),
+        css_body
+    );
+    let manifest = read_manifest(&run_dir);
+    let asset = manifest
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("/real.css"))
+        .expect("redirected asset in manifest");
+    assert_eq!(asset.kind, "asset");
+    assert_eq!(asset.host.as_deref(), Some(cdn));
+}
+
+#[tokio::test]
+async fn asset_url_patterns_skip_html_css_redirect_and_css_discovered_assets() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-asset-patterns.test";
+    let port = fixture.addr.port();
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(
+        host,
+        "/",
+        r#"<html><body>
+                <img src="/blocked.png">
+                <img src="/include-blocked.png">
+                <img src="/allowed.png">
+                <img src="/redirect-asset.png">
+                <link rel="stylesheet" href="/style.css">
+            </body></html>"#,
+    );
+    for path in [
+        "/blocked.png",
+        "/include-blocked.png",
+        "/allowed.png",
+        "/redirect-asset.png",
+        "/blocked-css.png",
+        "/include-blocked-css.png",
+        "/allowed-css.png",
+    ] {
+        fixture.set_route(
+            host,
+            path,
+            RouteSpec {
+                status: 200,
+                body: format!("DATA:{path}").into_bytes(),
+                content_type: "image/png".to_owned(),
+                headers: Vec::new(),
+                delay_ms: 0,
+            },
+        );
+    }
+    fixture.set_route(
+        host,
+        "/style.css",
+        RouteSpec {
+            status: 200,
+            body:
+                br#"a{background:url('/blocked-css.png')} b{background:url('/include-blocked-css.png')} c{background:url('/allowed-css.png')}"#
+                    .to_vec(),
+            content_type: "text/css".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    fixture.set_redirect(host, "/redirect-asset.png", "/blocked-redirect-target.png");
+    fixture.set_route(
+        host,
+        "/blocked-redirect-target.png",
+        RouteSpec {
+            status: 200,
+            body: b"TARGET".to_vec(),
+            content_type: "image/png".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    spec.url_exclude_patterns = vec![
+        r"/blocked\.png$".to_owned(),
+        r"/blocked-css\.png$".to_owned(),
+        r"/blocked-redirect-target\.png$".to_owned(),
+    ];
+    spec.url_include_patterns = vec![format!(
+        r"^http://out-asset-patterns\.test:{port}/($|allowed\.png$|style\.css$|allowed-css\.png$|redirect-asset\.png$)"
+    )];
+    let temp = TempDir::new("stage3-output-asset-patterns");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    for blocked in [
+        "/blocked.png",
+        "/include-blocked.png",
+        "/blocked-css.png",
+        "/include-blocked-css.png",
+        "/blocked-redirect-target.png",
+    ] {
+        assert_eq!(
+            fixture.request_count(blocked),
+            0,
+            "{blocked} must not be fetched"
+        );
+    }
+    for allowed in [
+        "/allowed.png",
+        "/style.css",
+        "/allowed-css.png",
+        "/redirect-asset.png",
+    ] {
+        assert_eq!(
+            fixture.request_count(allowed),
+            1,
+            "{allowed} should be fetched"
+        );
+    }
+    let manifest = read_manifest(&run_dir);
+    let paths: Vec<&str> = manifest
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert!(paths.iter().any(|path| path.ends_with("/allowed.png")));
+    assert!(paths.iter().any(|path| path.ends_with("/style.css")));
+    assert!(paths.iter().any(|path| path.ends_with("/allowed-css.png")));
+    assert!(paths.iter().all(|path| !path.contains("blocked")));
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let reason = |suffix: &str| -> String {
+        connection
+            .query_row(
+                "SELECT COALESCE(skip_reason, '') FROM urls
+                 WHERE canonical_url LIKE '%' || ?1 || '%' ORDER BY rowid LIMIT 1",
+                [suffix],
+                |row| row.get(0),
+            )
+            .unwrap_or_default()
+    };
+    assert_eq!(reason("/blocked.png"), "url_exclude_pattern");
+    assert_eq!(reason("/include-blocked.png"), "url_include_pattern");
+    assert_eq!(reason("/blocked-css.png"), "url_exclude_pattern");
+    assert_eq!(reason("/include-blocked-css.png"), "url_include_pattern");
+    assert_eq!(reason("/redirect-asset.png"), "url_exclude_pattern");
+}
+
+#[tokio::test]
+async fn mirror_decoded_windows_1252_html_records_utf8_artifact_content_type() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-encoding.test";
+    let root = base_url(&fixture, host, "/");
+    let html = "<html><head><meta charset=windows-1252></head><body>café mirror</body></html>";
+    let (encoded, _, _) = encoding_rs::WINDOWS_1252.encode(html);
+    fixture.set_route(
+        host,
+        "/",
+        RouteSpec {
+            status: 200,
+            body: encoded.to_vec(),
+            content_type: "text/html".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    let temp = TempDir::new("stage3-output-encoding");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let (relative_path, content_type): (String, Option<String>) = connection
+        .query_row(
+            "SELECT relative_path, content_type FROM artifacts
+             WHERE kind = 'mirror' AND state = 'committed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("mirror artifact row");
+    assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+    let bytes = fs::read(run_dir.join(&relative_path)).expect("mirror bytes");
+    let decoded = multicrawler_crawler::flags::decode_body(content_type.as_deref(), &bytes);
+    assert_eq!(decoded.text, html);
+    assert!(decoded.text.contains("café mirror"), "{}", decoded.text);
+    assert!(std::str::from_utf8(&bytes).is_ok());
+    assert_eq!(bytes, html.as_bytes());
+}
+
+#[tokio::test]
+async fn mirror_decoded_shift_jis_html_records_utf8_artifact_content_type() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-encoding-sjis.test";
+    let root = base_url(&fixture, host, "/");
+    let html = "<html><head><meta charset=shift_jis></head><body>日本語ミラー</body></html>";
+    let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(html);
+    assert!(!had_errors, "fixture text must encode as Shift_JIS");
+    fixture.set_route(
+        host,
+        "/",
+        RouteSpec {
+            status: 200,
+            body: encoded.to_vec(),
+            content_type: "text/html".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    let temp = TempDir::new("stage3-output-encoding-sjis");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let (relative_path, content_type): (String, Option<String>) = connection
+        .query_row(
+            "SELECT relative_path, content_type FROM artifacts
+             WHERE kind = 'mirror' AND state = 'committed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("mirror artifact row");
+    assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+    let bytes = fs::read(run_dir.join(&relative_path)).expect("mirror bytes");
+    assert_eq!(std::str::from_utf8(&bytes).expect("mirror is UTF-8"), html);
+    let decoded = multicrawler_crawler::flags::decode_body(content_type.as_deref(), &bytes);
+    assert_eq!(decoded.text, html);
+    assert!(decoded.text.contains("日本語ミラー"), "{}", decoded.text);
+}
+
+#[tokio::test]
+async fn files_root_listing_with_no_outputs_is_not_missing() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-empty.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(host, "/", "<html><body>no output toggles</body></html>");
+    let temp = TempDir::new("stage3-output-empty");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&root)).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let root_listing = handle.files(None).await.expect("root listing");
+    assert!(!root_listing.missing);
+    assert!(root_listing.entries.is_empty());
+    assert_eq!(root_listing.total_files, 0);
+    assert_eq!(root_listing.total_bytes, 0);
+    let saved = handle.files(Some("saved")).await.expect("saved listing");
+    assert!(saved.missing);
+    let mirror = handle.files(Some("mirror")).await.expect("mirror listing");
+    assert!(mirror.missing);
+    let reader = RunReader::open(&run_dir).expect("reader");
+    assert_eq!(
+        reader.files(None).expect("reader root listing"),
+        root_listing
+    );
+}
+
+#[tokio::test]
+async fn exclusion_racing_artifact_publish_discards_late_result_without_storage_pause() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let fixture = FixtureServer::start().await;
+    let host = "out-artifact-race.test";
+    let blog = "blog.out-artifact-race.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(
+        host,
+        "/",
+        &format!(
+            r#"<link rel="stylesheet" href="http://{blog}:{}/style.css">"#,
+            fixture.addr.port()
+        ),
+    );
+    fixture.set_route(
+        blog,
+        "/style.css",
+        RouteSpec {
+            status: 200,
+            body: b"body{}".to_vec(),
+            content_type: "text/css".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    let hook_entered = Arc::clone(&entered);
+    let hook_proceed = Arc::clone(&proceed);
+    let blocked_host = blog.to_owned();
+    let hook: multicrawler_crawler::outputs::publish::AfterPendingArtifactHook =
+        Arc::new(move |_path: String, artifact_host: String| {
+            let entered = Arc::clone(&hook_entered);
+            let proceed = Arc::clone(&hook_proceed);
+            let blocked_host = blocked_host.clone();
+            Box::pin(async move {
+                if artifact_host == blocked_host {
+                    entered.notify_one();
+                    proceed.notified().await;
+                }
+            })
+        });
+    multicrawler_crawler::outputs::publish::set_test_after_pending_artifact_hook(Some(hook));
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    let temp = TempDir::new("stage3-output-artifact-race");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("artifact publish hook reached");
+    let excluded = tokio::time::timeout(Duration::from_secs(3), handle.exclude_subdomain(blog))
+        .await
+        .expect("exclusion should not block on hook")
+        .expect("exclude blog");
+    assert!(excluded.excluded_at.is_some());
+    proceed.notify_one();
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    multicrawler_crawler::outputs::publish::set_test_after_pending_artifact_hook(None);
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert!(snapshot.pause_reason.is_none());
+    let expected_path = run_dir
+        .join("mirror")
+        .join(format!("{blog}~p{}", fixture.addr.port()))
+        .join("style.css");
+    assert!(!expected_path.exists());
+    assert!(
+        list_relative_files(&run_dir.join("mirror"))
+            .iter()
+            .all(|path| !path.contains(".tmp-") && !path.ends_with("style.css"))
+    );
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let states: Vec<String> = {
+        let mut statement = connection
+            .prepare("SELECT state FROM artifacts WHERE host = ?1")
+            .expect("prepare");
+        statement
+            .query_map([blog], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("collect")
+    };
+    assert!(states.iter().all(|state| state == "removed"), "{states:?}");
+    let logs = handle.logs(None, 100).await.expect("logs");
+    assert!(
+        logs.items
+            .iter()
+            .all(|entry| !entry.message.contains("storage error")),
+        "{:?}",
+        logs.items.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn pending_artifact_cleanup_rejects_reparse_junction_and_preserves_outside_file() {
+    let fixture = FixtureServer::start().await;
+    let host = "out-junction.test";
+    let blog = "blog.out-junction.test";
+    let root = base_url(&fixture, host, "/");
+    let blog_url = base_url(&fixture, blog, "/slow");
+    fixture.set_page(host, "/", &format!(r#"<a href="{blog_url}">slow blog</a>"#));
+    fixture.set_route(
+        blog,
+        "/slow",
+        RouteSpec::html("<html><body>slow</body></html>").delay_ms(1200),
+    );
+    let temp = TempDir::new("stage3-output-junction");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&root)).await;
+    wait_for_request(&fixture, "/slow", Duration::from_secs(5)).await;
+    let outside = temp.path.join("outside");
+    fs::create_dir_all(&outside).expect("outside dir");
+    let outside_file = outside.join("escape.bin");
+    fs::write(&outside_file, b"keep me").expect("outside file");
+    fs::create_dir_all(run_dir.join("saved")).expect("saved dir");
+    let junction = run_dir.join("saved").join("junction");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .status()
+        .expect("mklink junction");
+    assert!(status.success(), "junction creation failed");
+    let blog_key = multicrawler_crawler::store::queries::url_key_for(&blog_url);
+    let blog_for_insert = blog.to_owned();
+    let side_store = Store::open_in_run_dir(&run_dir).expect("side store");
+    side_store
+        .write(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO artifacts (
+                        artifact_id, url_key, kind, relative_path, temp_path, sha256,
+                        size_bytes, state, host, excluded, created_at, committed_at, content_type
+                     ) VALUES ('junction-pending', ?1, 'raw', 'saved/junction/escape.bin',
+                               'saved/junction/.tmp-escape', 'hash', 7, 'pending', ?2, 0,
+                               't0', NULL, 'text/html')",
+                    rusqlite::params![blog_key, blog_for_insert],
+                )
+                .map_err(|error| multicrawler_crawler::CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })?;
+            Ok(())
+        })
+        .await
+        .expect("insert pending artifact");
+    drop(side_store);
+    let record = handle.exclude_subdomain(blog).await.expect("exclude blog");
+    assert!(record.excluded_at.is_some());
+    assert!(
+        outside_file.is_file(),
+        "cleanup must not traverse a junction and delete outside files"
+    );
+    let logs = handle.logs(None, 100).await.expect("logs");
+    assert!(
+        logs.items
+            .iter()
+            .any(|entry| entry.message.contains("Failed to remove pending artifact")),
+        "{:?}",
+        logs.items.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let _ = fs::remove_dir(&junction);
+}
+
+#[tokio::test]
 async fn fenced_pending_artifact_is_omitted_and_exclusion_cleanup_removes_final_file() {
     let temp = TempDir::new("stage3-output-pending");
     let run_dir = temp.run_dir("run");

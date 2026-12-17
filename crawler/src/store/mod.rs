@@ -21,9 +21,9 @@ use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
 
 pub use queries::{
     ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
-    CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, NewRun,
-    PageCommitData, PendingArtifact, PendingArtifactOutcome, RobotsOutcome, ScanInsert, StoredRun,
-    UrlCompletion, UrlKind, load_run, load_run_snapshot, max_event_seq, run_progress,
+    CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, FinalPageAccount,
+    NewRun, PageCommitData, PendingArtifact, PendingArtifactOutcome, RobotsOutcome, ScanInsert,
+    StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot, max_event_seq, run_progress,
 };
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -490,6 +490,13 @@ impl Store {
     ) -> Result<PendingArtifactOutcome, CrawlError> {
         self.write(move |connection| queries::begin_pending_artifact(connection, &pending))
             .await
+    }
+
+    /// Whether a claim is still owned by the supplied lease token.
+    pub fn claim_is_owned(&self, url_key: &str, lease_token: &str) -> Result<bool, CrawlError> {
+        let url_key = url_key.to_owned();
+        let lease_token = lease_token.to_owned();
+        self.read(move |connection| queries::claim_is_owned(connection, &url_key, &lease_token))
     }
 
     /// Mark a pending artifact row removed after a fenced or excluded publish.

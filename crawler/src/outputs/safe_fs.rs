@@ -139,29 +139,60 @@ pub(crate) fn prepare_destination(run_dir: &Path, relative: &str) -> Result<Path
     Ok(current)
 }
 
-/// Remove a file identified by a safe run-relative path, ignoring missing files.
+/// Remove a file identified by a safe run-relative path, rejecting traversal,
+/// symlink, and reparse-point paths. Missing files are treated as already gone.
 pub(crate) fn remove_relative_file(run_dir: &Path, relative: &str) -> Result<(), CrawlError> {
-    if !crate::paths::is_safe_relative_path(relative) {
-        return Err(CrawlError::Storage {
-            path: Some(PathBuf::from(relative)),
-            message: "unsafe relative path for file removal".to_owned(),
-        });
-    }
-    let target = run_dir.join(relative);
-    match fs::symlink_metadata(&target) {
-        Ok(metadata) => {
-            if metadata.is_dir() && !is_link_like(&metadata) {
-                return Ok(());
+    validate_relative_string(relative)?;
+    let root = canonical_real_directory(run_dir)?;
+    let parts: Vec<&str> = relative.split('/').collect();
+    let mut current = root.clone();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let is_last = index + 1 == parts.len();
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if is_link_like(&metadata) {
+                    return Err(CrawlError::Storage {
+                        path: Some(current),
+                        message: "refusing to remove a symlink or reparse point path".to_owned(),
+                    });
+                }
+                if is_last {
+                    if metadata.is_dir() {
+                        return Err(CrawlError::Storage {
+                            path: Some(current),
+                            message: "refusing to remove a directory as an artifact file"
+                                .to_owned(),
+                        });
+                    }
+                    if let Some(parent) = current.parent() {
+                        let canonical_parent = fs::canonicalize(parent)
+                            .map_err(|error| storage_error(parent, error))?;
+                        if !canonical_parent.starts_with(&root) {
+                            return Err(CrawlError::Storage {
+                                path: Some(current),
+                                message: "artifact removal escapes the run root".to_owned(),
+                            });
+                        }
+                    }
+                    match fs::remove_file(&current) {
+                        Ok(()) => return Ok(()),
+                        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                        Err(error) => return Err(storage_error(&current, error)),
+                    }
+                }
+                if !metadata.is_dir() {
+                    return Err(CrawlError::Storage {
+                        path: Some(current),
+                        message: "parent path is not a directory".to_owned(),
+                    });
+                }
             }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(storage_error(&current, error)),
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(storage_error(&target, error)),
     }
-    match fs::remove_file(&target) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(storage_error(&target, error)),
-    }
+    Ok(())
 }
 
 /// Whether an existing run-relative file exists and has no link/reparse

@@ -341,6 +341,125 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
 }
 
 #[tokio::test]
+async fn upgrading_v2_and_v3_databases_applies_v4_migration_preserving_rows_and_defaults() {
+    for target_version in [2_i64, 3_i64] {
+        let temp = TempDir::new(&format!("store-upgrade-v{target_version}"));
+        let run_dir = temp.run_dir();
+        {
+            let store = initialized_store(&run_dir, "https://example.com/").await;
+            complete_seed(&store, "2026-12-16T00:00:02.000Z").await;
+            store
+                .insert_link(LinkRow {
+                    source_url: "https://example.com/".to_owned(),
+                    target_url: "https://example.com/about".to_owned(),
+                    anchor_text: "About".to_owned(),
+                    kind: LinkKind::Link,
+                    source_host: "example.com".to_owned(),
+                    target_host: "example.com".to_owned(),
+                    source_depth: 0,
+                    exclusion_reason: None,
+                })
+                .await
+                .expect("insert link");
+            let log_message = format!("pre-v{target_version} log");
+            store
+                .append_log(LogLevel::Info, &log_message)
+                .await
+                .expect("log");
+            let root_key =
+                multicrawler_crawler::store::queries::url_key_for("https://example.com/");
+            store
+                .write(move |connection| {
+                    connection
+                        .execute(
+                            "INSERT INTO artifacts (
+                                artifact_id, url_key, kind, relative_path, temp_path, sha256,
+                                size_bytes, state, host, excluded, created_at, committed_at,
+                                content_type
+                             ) VALUES ('pre-v4-artifact', ?1, 'raw', 'saved/pre-v4',
+                                       NULL, 'abc123', 4, 'committed', 'example.com', 0,
+                                       't0', 't0', 'text/html; charset=windows-1252')",
+                            params![root_key],
+                        )
+                        .map_err(db_err)?;
+                    Ok(())
+                })
+                .await
+                .expect("insert artifact");
+        }
+        {
+            let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open");
+            let mut downgrade = String::from(
+                "DROP TABLE matches;
+                 DROP TABLE scan_results;
+                 DROP TABLE mirror_paths;
+                 ALTER TABLE artifacts DROP COLUMN content_type;
+                 ALTER TABLE urls DROP COLUMN raw_skipped;
+                 ALTER TABLE urls DROP COLUMN css_depth;",
+            );
+            if target_version == 2 {
+                downgrade.push_str("ALTER TABLE urls DROP COLUMN redirect_hops;");
+            }
+            downgrade.push_str(&format!("PRAGMA user_version = {target_version};"));
+            connection
+                .execute_batch(&downgrade)
+                .expect("downgrade to target version");
+        }
+        let upgraded = Store::open_in_run_dir(&run_dir).expect("upgrade store");
+        let version: i64 = upgraded
+            .read(|connection| {
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(db_err)
+            })
+            .expect("user_version");
+        assert_eq!(version, 4, "target version {target_version}");
+        let run = upgraded.load_run().expect("run preserved");
+        assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
+        let logs = upgraded.list_logs(None, 10).expect("logs preserved");
+        assert!(
+            logs.items
+                .iter()
+                .any(|entry| entry.message == format!("pre-v{target_version} log"))
+        );
+        assert_eq!(upgraded.links_all().expect("links preserved").len(), 1);
+        upgraded
+            .write(|connection| {
+                let tables = {
+                    let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
+                    let rows = statement
+                        .query_map([], |row| row.get::<_, String>(1))
+                        .map_err(db_err)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+                };
+                for expected in ["matches", "scan_results", "mirror_paths"] {
+                    assert!(tables.iter().any(|name| name == expected));
+                }
+                let artifact: (String, i64, Option<String>) = connection
+                    .query_row(
+                        "SELECT state, size_bytes, content_type FROM artifacts
+                         WHERE artifact_id = 'pre-v4-artifact'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(artifact, ("committed".to_owned(), 4, None));
+                let (raw_skipped, css_depth, redirect_hops): (i64, i64, i64) = connection
+                    .query_row(
+                        "SELECT raw_skipped, css_depth, redirect_hops FROM urls LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!((raw_skipped, css_depth, redirect_hops), (0, 0, 0));
+                Ok(())
+            })
+            .await
+            .expect("v4 schema defaults and preserved rows");
+    }
+}
+
+#[tokio::test]
 async fn stale_lease_completion_is_rejected_and_row_state_stays_unchanged() {
     let temp = TempDir::new("store-lease");
     let run_dir = temp.run_dir();

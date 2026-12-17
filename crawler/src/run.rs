@@ -33,8 +33,8 @@ use crate::outputs::publish::{StageOutcome, StagedArtifact, cleanup_staged_artif
 use crate::robots::{RobotsLoader, RobotsRules, origin_key};
 use crate::run_dir;
 use crate::store::queries::{
-    AttemptRecord, CommitOutcome, DiscoveredItem, DiscoveryDisposition, NewRun, PageCommitData,
-    ScanInsert, UrlCompletion, UrlKind,
+    AttemptRecord, CommitOutcome, DiscoveredItem, DiscoveryDisposition, FinalPageAccount, NewRun,
+    PageCommitData, ScanInsert, UrlCompletion, UrlKind,
 };
 use crate::store::{ClaimedUrl, Store};
 use crate::url_scope::{ScopeInfo, canonicalize_url, is_in_scope, scope_host_key};
@@ -351,6 +351,7 @@ enum RenderAttempt {
         redirect_links: Vec<LinkRow>,
         blocked_count: u64,
     },
+    Cancelled,
     Unavailable,
     Failed {
         message: String,
@@ -575,6 +576,7 @@ struct CommitExtras {
     scan: Option<ScanInsert>,
     raw_skipped: bool,
     staged_artifacts: Vec<StagedArtifact>,
+    final_page: Option<FinalPageAccount>,
 }
 
 fn control_state(control: &RunControl, host: &str) -> Option<WaitOutcome> {
@@ -870,9 +872,13 @@ impl<'a> RunContext<'a> {
         if self.control.is_host_excluded(host) || self.store.is_host_excluded(host)? {
             return Ok(TargetCheck::Disposition(DiscoveryDisposition::ExcludedHost));
         }
-        if kind == UrlKind::Page
-            && let Precheck::Skip(reason) = self.filters.precheck_page(target.as_str(), depth)
-        {
+        if kind == UrlKind::Page {
+            if let Precheck::Skip(reason) = self.filters.precheck_page(target.as_str(), depth) {
+                return Ok(TargetCheck::Disposition(DiscoveryDisposition::Skip(
+                    reason.to_owned(),
+                )));
+            }
+        } else if let Some(reason) = self.filters.pattern_precheck(target.as_str()) {
             return Ok(TargetCheck::Disposition(DiscoveryDisposition::Skip(
                 reason.to_owned(),
             )));
@@ -1160,13 +1166,35 @@ impl<'a> RunContext<'a> {
         let Some(gateway) = self.browser.gateway.clone() else {
             return RenderAttempt::Unavailable;
         };
+        let control = self.control;
         let gate = self.gate;
-        let permit = gate.acquire().await;
+        if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+            return RenderAttempt::Cancelled;
+        }
+        let mut receiver = control.subscribe();
+        let acquire = gate.acquire();
+        tokio::pin!(acquire);
+        let permit = loop {
+            if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+                return RenderAttempt::Cancelled;
+            }
+            tokio::select! {
+                permit = &mut acquire => break permit,
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        break acquire.await;
+                    }
+                }
+            }
+        };
+        if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+            drop(permit);
+            return RenderAttempt::Cancelled;
+        }
         let policy = Arc::new(RunRenderPolicy::new(
             self.store,
             self.emitter,
             self.control,
-            self.gate,
             self.pacer.as_ref(),
             self.robots,
             self.scope_info,
@@ -1183,6 +1211,9 @@ impl<'a> RunContext<'a> {
         let redirect_links = policy.take_redirect_links();
         let blocked_count = policy.blocked_count();
         drop(policy);
+        if control.is_cancelled() || control.is_host_excluded(&claim.host) {
+            return RenderAttempt::Cancelled;
+        }
         match result {
             Ok(outcome) => RenderAttempt::Success {
                 outcome,
@@ -1234,7 +1265,22 @@ impl<'a> RunContext<'a> {
         let attempt_started = now_timestamp();
         let attempt = self.attempt_render(&claim, &current_url).await;
         let attempt_finished = now_timestamp();
+        if self.control.is_cancelled() {
+            self.release_claim(&claim).await?;
+            return Ok(ProcessOutcome::Cancelled);
+        }
+        if self.control.is_host_excluded(&claim.host) || self.store.is_host_excluded(&claim.host)? {
+            return Ok(ProcessOutcome::Continue);
+        }
         match attempt {
+            RenderAttempt::Cancelled => {
+                self.release_claim(&claim).await?;
+                if self.control.is_cancelled() {
+                    Ok(ProcessOutcome::Cancelled)
+                } else {
+                    Ok(ProcessOutcome::Continue)
+                }
+            }
             RenderAttempt::Unavailable => {
                 let message = format!(
                     "browser unavailable while rendering {current_url}: rendering is disabled for this run"
@@ -1406,6 +1452,14 @@ impl<'a> RunContext<'a> {
                     }
                 }
                 let mut extras = CommitExtras::default();
+                if doc_host != claim.host {
+                    extras.final_page = Some(FinalPageAccount {
+                        url_key: crate::store::queries::url_key_for(&source_url),
+                        url: source_url.clone(),
+                        host: doc_host.clone(),
+                        depth: claim.depth,
+                    });
+                }
                 let match_count = if !self.compiled_flags.is_empty() {
                     let scan = crate::flags::scan_html_page(
                         self.compiled_flags,
@@ -1442,7 +1496,32 @@ impl<'a> RunContext<'a> {
                         }
                         return Err(lease_lost());
                     }
-                    StageFlow::ExcludedHost => return Ok(ProcessOutcome::Continue),
+                    StageFlow::ExcludedHost => {
+                        if !(self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?)
+                        {
+                            self.release_claim(&claim).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
+                }
+                if self.control.is_cancelled() {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    self.release_claim(&claim).await?;
+                    return Ok(ProcessOutcome::Cancelled);
+                }
+                if self.control.is_host_excluded(&claim.host)
+                    || self.store.is_host_excluded(&claim.host)?
+                    || self.control.is_host_excluded(&doc_host)
+                    || self.store.is_host_excluded(&doc_host)?
+                {
+                    self.abandon_staged(&extras.staged_artifacts).await?;
+                    if !(self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?)
+                    {
+                        self.release_claim(&claim).await?;
+                    }
+                    return Ok(ProcessOutcome::Continue);
                 }
                 let completion = UrlCompletion {
                     http_status: None,
@@ -1515,6 +1594,7 @@ impl<'a> RunContext<'a> {
                 scan: extras.scan,
                 raw_skipped: extras.raw_skipped,
                 completed_artifacts,
+                final_page: extras.final_page,
                 now: now_timestamp(),
             })
             .await;
@@ -1723,7 +1803,24 @@ impl<'a> RunContext<'a> {
                                 .unwrap_or_default(),
                         )
                     {
-                        match self.attempt_render(&claim, &response.url).await {
+                        let render_attempt = self.attempt_render(&claim, &response.url).await;
+                        if self.control.is_cancelled() {
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                        {
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                        match render_attempt {
+                            RenderAttempt::Cancelled => {
+                                self.release_claim(&claim).await?;
+                                if self.control.is_cancelled() {
+                                    return Ok(ProcessOutcome::Cancelled);
+                                }
+                                return Ok(ProcessOutcome::Continue);
+                            }
                             RenderAttempt::Success {
                                 outcome,
                                 redirect_links,
@@ -1816,6 +1913,14 @@ impl<'a> RunContext<'a> {
                                 }
                             }
                         }
+                        if doc_host != claim.host {
+                            extras.final_page = Some(FinalPageAccount {
+                                url_key: crate::store::queries::url_key_for(&final_url_text),
+                                url: final_url_text.clone(),
+                                host: doc_host.clone(),
+                                depth: claim.depth,
+                            });
+                        }
                         if !self.compiled_flags.is_empty() {
                             let scan = crate::flags::scan_html_page(
                                 self.compiled_flags,
@@ -1854,7 +1959,32 @@ impl<'a> RunContext<'a> {
                                 }
                                 return Err(lease_lost());
                             }
-                            StageFlow::ExcludedHost => return Ok(ProcessOutcome::Continue),
+                            StageFlow::ExcludedHost => {
+                                if !(self.control.is_host_excluded(&claim.host)
+                                    || self.store.is_host_excluded(&claim.host)?)
+                                {
+                                    self.release_claim(&claim).await?;
+                                }
+                                return Ok(ProcessOutcome::Continue);
+                            }
+                        }
+                        if self.control.is_cancelled() {
+                            self.abandon_staged(&extras.staged_artifacts).await?;
+                            self.release_claim(&claim).await?;
+                            return Ok(ProcessOutcome::Cancelled);
+                        }
+                        if self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?
+                            || self.control.is_host_excluded(&doc_host)
+                            || self.store.is_host_excluded(&doc_host)?
+                        {
+                            self.abandon_staged(&extras.staged_artifacts).await?;
+                            if !(self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?)
+                            {
+                                self.release_claim(&claim).await?;
+                            }
+                            return Ok(ProcessOutcome::Continue);
                         }
                         let blocked_note = if blocked_count > 0 {
                             format!(", {blocked_count} browser requests blocked")
@@ -1929,6 +2059,17 @@ impl<'a> RunContext<'a> {
                         Some(decoded) => decoded.text.as_bytes(),
                         None => &response.body,
                     };
+                    let mirror_content_type = if decoded_html.is_some() {
+                        match crate::flags::parse_mime(response.content_type.as_deref()).as_deref()
+                        {
+                            Some("application/xhtml+xml") => {
+                                Some("application/xhtml+xml; charset=utf-8".to_owned())
+                            }
+                            _ => Some("text/html; charset=utf-8".to_owned()),
+                        }
+                    } else {
+                        response.content_type.clone()
+                    };
                     let stage = self
                         .stage_page_artifacts(
                             &claim,
@@ -1940,7 +2081,7 @@ impl<'a> RunContext<'a> {
                             )),
                             Some((
                                 &response.url,
-                                response.content_type.as_deref(),
+                                mirror_content_type.as_deref(),
                                 selected_bytes,
                                 &current_host,
                             )),
@@ -1956,7 +2097,19 @@ impl<'a> RunContext<'a> {
                             }
                             return Err(lease_lost());
                         }
-                        StageFlow::ExcludedHost => return Ok(ProcessOutcome::Continue),
+                        StageFlow::ExcludedHost => {
+                            if !(self.control.is_host_excluded(&claim.host)
+                                || self.store.is_host_excluded(&claim.host)?)
+                            {
+                                self.release_claim(&claim).await?;
+                            }
+                            return Ok(ProcessOutcome::Continue);
+                        }
+                    }
+                    if self.control.is_cancelled() {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
                     }
                     let completion = UrlCompletion {
                         http_status: Some(response.status),
@@ -2480,6 +2633,9 @@ impl<'a> RunContext<'a> {
                 path: None,
                 message: format!("stored canonical asset URL is invalid: {error}"),
             })?;
+        if let Some(reason) = self.filters.pattern_precheck(&claim.canonical_url) {
+            return self.skip_claimed(&claim, reason).await;
+        }
         let mut current_host = claim.host.clone();
         let mut redirects_followed = 0_u32;
         let mut retries_in_hop = 0_u32;
@@ -2690,6 +2846,24 @@ impl<'a> RunContext<'a> {
                             }
                         }
                     }
+                    if self.control.is_cancelled() {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        self.release_claim(&claim).await?;
+                        return Ok(ProcessOutcome::Cancelled);
+                    }
+                    if self.control.is_host_excluded(&claim.host)
+                        || self.store.is_host_excluded(&claim.host)?
+                        || self.control.is_host_excluded(&current_host)
+                        || self.store.is_host_excluded(&current_host)?
+                    {
+                        self.abandon_staged(&extras.staged_artifacts).await?;
+                        if !(self.control.is_host_excluded(&claim.host)
+                            || self.store.is_host_excluded(&claim.host)?)
+                        {
+                            self.release_claim(&claim).await?;
+                        }
+                        return Ok(ProcessOutcome::Continue);
+                    }
                     let message = format!(
                         "Fetched asset {} -> HTTP {} ({} bytes, {} new assets)",
                         response.url,
@@ -2747,6 +2921,9 @@ impl<'a> RunContext<'a> {
                     };
                     if !is_in_scope(self.scope_info, &target) {
                         return self.skip_claimed(&claim, "external_redirect").await;
+                    }
+                    if let Some(reason) = self.filters.pattern_precheck(target.as_str()) {
+                        return self.skip_claimed(&claim, reason).await;
                     }
                     let target_host = target.host_str().map(scope_host_key).unwrap_or_default();
                     if self.control.is_host_excluded(&target_host)

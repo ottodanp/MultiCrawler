@@ -4,7 +4,7 @@
 //! and return a typed [`CrawlError::NotImplemented`] until wired.
 
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -543,29 +543,7 @@ impl CrawlHandle {
 }
 
 fn remove_pending_artifact(run_dir: &Path, relative_path: &str) -> Result<(), CrawlError> {
-    let relative = Path::new(relative_path);
-    if relative.is_absolute()
-        || relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(CrawlError::Storage {
-            path: Some(relative.to_path_buf()),
-            message: "unsafe pending artifact path".to_owned(),
-        });
-    }
-    let target = run_dir.join(relative);
-    match std::fs::remove_file(&target) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CrawlError::Storage {
-            path: Some(target),
-            message: error.to_string(),
-        }),
-    }
+    crate::outputs::safe_fs::remove_relative_file(run_dir, relative_path)
 }
 
 /// Read-only access to a run directory's `run.db` without an active supervisor.

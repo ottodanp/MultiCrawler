@@ -600,6 +600,55 @@ fn scanner_handles_non_text_and_partial_prefix_without_running_engine() {
 }
 
 #[tokio::test]
+async fn scan_ignores_script_style_hidden_content_and_caps_collapsed_context() {
+    let fixture = FixtureServer::start().await;
+    let host = "flags-visible.test";
+    let root = base_url(&fixture, host, "/");
+    let surrounding = "surrounding words with   irregular\twhitespace ".repeat(8);
+    let html = format!(
+        r#"<html><head>
+            <style>.x{{content:"styleflag"}}</style>
+            <script>var scriptvalue = "scriptflag";</script>
+        </head><body>
+            <p hidden>hiddenflag</p>
+            <p style="display: none">displaynoneflag</p>
+            <noscript>noscriptflag</noscript>
+            <div>{surrounding}visibleflag {surrounding}</div>
+        </body></html>"#
+    );
+    fixture.set_page(host, "/", &html);
+    let sets = vec![pattern_set(
+        "Visible",
+        vec![
+            literal("visibleflag", false),
+            literal("scriptflag", false),
+            literal("styleflag", false),
+            literal("hiddenflag", false),
+            literal("displaynoneflag", false),
+            literal("noscriptflag", false),
+        ],
+    )];
+    let temp = TempDir::new("stage3-flags-visible");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run_with(&run_dir, &root, sets).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let page = handle
+        .matches(MatchQuery::default())
+        .await
+        .expect("matches");
+    assert_eq!(page.items.len(), 1, "{:?}", page.items);
+    let row = &page.items[0];
+    assert_eq!(row.r#match, "visibleflag");
+    assert!(row.context.contains("visibleflag"));
+    assert!(row.context.chars().count() <= 300);
+    assert!(!row.context.contains('\n'));
+    assert!(!row.context.contains('\t'));
+    assert!(!row.context.contains("  "));
+    assert!(row.context.len() >= 120, "expected surrounding snippet");
+}
+
+#[tokio::test]
 async fn excluding_host_withholds_matches_from_queries_jsonl_and_coverage() {
     let fixture = FixtureServer::start().await;
     let domain = "flags-excl.test";

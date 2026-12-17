@@ -138,7 +138,8 @@ pub fn mirror_path_for_url(
     Ok(relative)
 }
 
-/// Add a deterministic collision suffix before the final file extension.
+/// Add a deterministic collision suffix before the final file extension while
+/// preserving the relative-path length budget.
 pub fn collision_suffixed_path(base_relative: &str, seed: &[u8]) -> String {
     let hash = short_hash(seed);
     let (directory, file_name) = match base_relative.rsplit_once('/') {
@@ -153,10 +154,44 @@ pub fn collision_suffixed_path(base_relative: &str, seed: &[u8]) -> String {
     } else {
         extended
     };
-    match directory {
+    let candidate = match directory {
         Some(directory) => format!("{directory}/{shortened}"),
         None => shortened,
+    };
+    fit_path_budget(candidate)
+}
+
+fn fit_path_budget(relative: String) -> String {
+    if relative.len() <= MAX_RELATIVE_PATH_LEN {
+        return relative;
     }
+    let components: Vec<&str> = relative.split('/').collect();
+    if components.len() < 3 {
+        return shorten_segment(&relative, MAX_RELATIVE_PATH_LEN, true);
+    }
+    let prefix = components[0];
+    let host = components[1];
+    let file_name = components[components.len() - 1];
+    let path_hash = short_hash(relative.as_bytes());
+    let directory = format!("_d{path_hash}");
+    let candidate = format!("{prefix}/{host}/{directory}/{file_name}");
+    if candidate.len() <= MAX_RELATIVE_PATH_LEN {
+        return candidate;
+    }
+    let short_host = shorten_segment(host, 32, false);
+    let candidate = format!("{prefix}/{short_host}/{directory}/{file_name}");
+    if candidate.len() <= MAX_RELATIVE_PATH_LEN {
+        return candidate;
+    }
+    let fixed = format!("{prefix}/{short_host}/{directory}/");
+    let remaining = MAX_RELATIVE_PATH_LEN.saturating_sub(fixed.len()).max(16);
+    let candidate = format!("{fixed}{}", shorten_segment(file_name, remaining, true));
+    if candidate.len() <= MAX_RELATIVE_PATH_LEN {
+        return candidate;
+    }
+    let compact = format!("{prefix}/{directory}/");
+    let remaining = MAX_RELATIVE_PATH_LEN.saturating_sub(compact.len()).max(16);
+    format!("{compact}{}", shorten_segment(file_name, remaining, true))
 }
 
 /// Validate that a run-relative path is safe and uses forward slashes without

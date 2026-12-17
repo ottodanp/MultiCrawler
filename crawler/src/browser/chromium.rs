@@ -26,9 +26,86 @@ use url::Url;
 
 use super::{
     BoxFuture, BrowserGateway, BrowserRenderError, BrowserRequest, BrowserResourceType,
-    InstalledBrowser, InterceptDecision, RenderOutcome, RenderRequest, SETTLE_HARD_CAP_MS,
-    SETTLE_QUIET_WINDOW_MS,
+    InstalledBrowser, InterceptDecision, MAX_RENDER_TOTAL_MS, RenderOutcome, RenderRequest,
+    SETTLE_HARD_CAP_MS, SETTLE_QUIET_WINDOW_MS,
 };
+
+/// Seed/merge profile preferences that disable browser password storage and
+/// autofill before the first launch, preserving unrelated existing settings.
+pub fn prepare_profile_preferences(profile_dir: &Path) -> Result<(), String> {
+    use serde_json::{Map, Value, json};
+
+    let default_dir = profile_dir.join("Default");
+    std::fs::create_dir_all(&default_dir).map_err(|error| {
+        format!(
+            "failed to create profile directory {}: {error}",
+            default_dir.display()
+        )
+    })?;
+    let preferences_path = default_dir.join("Preferences");
+    let mut root = match std::fs::read(&preferences_path) {
+        Ok(bytes) => {
+            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                format!(
+                    "existing profile Preferences is not valid JSON at {}: {error}",
+                    preferences_path.display()
+                )
+            })?;
+            match value {
+                Value::Object(map) => Value::Object(map),
+                _ => {
+                    return Err(format!(
+                        "existing profile Preferences is not a JSON object at {}",
+                        preferences_path.display()
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(format!(
+                "failed to read profile Preferences at {}: {error}",
+                preferences_path.display()
+            ));
+        }
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err("profile Preferences root is not an object".to_owned());
+    };
+    root_obj.insert("credentials_enable_service".to_owned(), Value::Bool(false));
+    root_obj.insert("credentials_enable_autofill".to_owned(), Value::Bool(false));
+    let autofill = root_obj
+        .entry("autofill".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !autofill.is_object() {
+        *autofill = Value::Object(Map::new());
+    }
+    if let Some(autofill_obj) = autofill.as_object_mut() {
+        autofill_obj.insert("enabled".to_owned(), Value::Bool(false));
+        autofill_obj.insert("profile_enabled".to_owned(), Value::Bool(false));
+    }
+    let profile = root_obj
+        .entry("profile".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !profile.is_object() {
+        *profile = Value::Object(Map::new());
+    }
+    if let Some(profile_obj) = profile.as_object_mut() {
+        profile_obj.insert("password_manager_enabled".to_owned(), Value::Bool(false));
+        profile_obj.insert(
+            "password_manager_leak_detection".to_owned(),
+            Value::Bool(false),
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(&root)
+        .map_err(|error| format!("failed to serialize profile Preferences: {error}"))?;
+    std::fs::write(&preferences_path, bytes).map_err(|error| {
+        format!(
+            "failed to write profile Preferences at {}: {error}",
+            preferences_path.display()
+        )
+    })
+}
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(25);
@@ -97,6 +174,7 @@ impl ChromiumGateway {
                 self.profile_dir.display()
             ))
         })?;
+        prepare_profile_preferences(&self.profile_dir).map_err(BrowserRenderError::LaunchFailed)?;
         let mut builder = BrowserConfig::builder()
             .chrome_executable(&self.installation.executable)
             .user_data_dir(&self.profile_dir)
@@ -196,18 +274,32 @@ impl ChromiumGateway {
             .ok()
             .and_then(|result| result.ok())
             .flatten();
-        let request_paused = command(
+        let request_paused = match command(
             "registering interception listener",
             COMMAND_TIMEOUT,
             page.event_listener::<EventRequestPaused>(),
         )
-        .await?;
-        let dialogs = command(
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(error);
+            }
+        };
+        let dialogs = match command(
             "registering dialog listener",
             COMMAND_TIMEOUT,
             page.event_listener::<EventJavascriptDialogOpening>(),
         )
-        .await?;
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), page.close()).await;
+                return Err(error);
+            }
+        };
         tokio::pin!(request_paused);
         tokio::pin!(dialogs);
 
@@ -231,6 +323,7 @@ impl ChromiumGateway {
         let started = Instant::now();
         let quiet_window = Duration::from_millis(SETTLE_QUIET_WINDOW_MS);
         let hard_cap = Duration::from_millis(SETTLE_HARD_CAP_MS);
+        let total_budget = Duration::from_millis(MAX_RENDER_TOTAL_MS);
         let mut saw_dom_ready = false;
         let mut last_length = 0_usize;
         let mut last_change: Option<Instant> = None;
@@ -277,7 +370,30 @@ impl ChromiumGateway {
                         method: event.request.method.clone(),
                         resource_type: map_resource_type(&event.resource_type),
                     };
-                    match policy.decide(browser_request).await {
+                    let remaining_budget = total_budget.saturating_sub(started.elapsed());
+                    if remaining_budget.is_zero() {
+                        terminal_error = Some(BrowserRenderError::Timeout(
+                            "render total budget exceeded while waiting for request policy"
+                                .to_owned(),
+                        ));
+                        break;
+                    }
+                    let decision = match tokio::time::timeout(
+                        remaining_budget,
+                        policy.decide(browser_request),
+                    )
+                    .await
+                    {
+                        Ok(decision) => decision,
+                        Err(_) => {
+                            terminal_error = Some(BrowserRenderError::Timeout(
+                                "render total budget exceeded while pacing a browser request"
+                                    .to_owned(),
+                            ));
+                            break;
+                        }
+                    };
+                    match decision {
                         InterceptDecision::Allow => {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(3),
@@ -364,7 +480,7 @@ impl ChromiumGateway {
                     }
                     let extension = Duration::from_millis(policy.settle_extension_ms());
                     let effective_elapsed = started.elapsed().saturating_sub(extension);
-                    if effective_elapsed >= hard_cap {
+                    if effective_elapsed >= hard_cap || started.elapsed() >= total_budget {
                         break;
                     }
                 }
@@ -464,6 +580,10 @@ impl BrowserGateway for ChromiumGateway {
             if let Some(mut session) = guard.take() {
                 let close_result =
                     tokio::time::timeout(CLOSE_TIMEOUT, session.browser.close()).await;
+                if matches!(&close_result, Ok(Ok(_))) {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), session.browser.wait()).await;
+                }
                 let _ =
                     tokio::time::timeout(Duration::from_secs(3), &mut session.handler_task).await;
                 session.handler_task.abort();

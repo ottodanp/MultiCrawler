@@ -242,6 +242,20 @@ pub struct ScanInsert {
     pub replacement_chars: bool,
 }
 
+/// Accounting row for a rendered page whose final browser URL is on another
+/// in-scope host than the claimed URL row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalPageAccount {
+    /// SHA-256 key of the canonical final URL.
+    pub url_key: String,
+    /// Canonical final URL.
+    pub url: String,
+    /// Normalized final URL host.
+    pub host: String,
+    /// Depth recorded on the final URL row.
+    pub depth: u32,
+}
+
 /// Fenced page commit input: completion fields, link edges, and discovered URLs.
 #[derive(Debug, Clone)]
 pub struct PageCommitData {
@@ -267,6 +281,8 @@ pub struct PageCommitData {
     pub raw_skipped: bool,
     /// Pending artifact IDs to mark committed inside the fenced transaction.
     pub completed_artifacts: Vec<String>,
+    /// Optional cross-host final URL accounting row for rendered pages.
+    pub final_page: Option<FinalPageAccount>,
     /// Commit timestamp.
     pub now: Timestamp,
 }
@@ -961,6 +977,62 @@ pub fn commit_page_result(
             inserted_urls: 0,
         });
     }
+    // Validate pending artifact ownership before mutating any rows so a race
+    // with exclusion cleanup maps to an excluded/stale outcome rather than a
+    // storage error that would pause the run.
+    let mut validated_hosts: Vec<String> = Vec::with_capacity(data.completed_artifacts.len());
+    let mut artifact_outcome: Option<CommitOutcome> = None;
+    for artifact_id in &data.completed_artifacts {
+        let row: Option<(String, String, String)> = transaction
+            .query_row(
+                "SELECT url_key, state, host FROM artifacts WHERE artifact_id = ?1",
+                params![artifact_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((artifact_url_key, state, artifact_host)) = row else {
+            return Err(CrawlError::Storage {
+                path: None,
+                message: format!(
+                    "pending artifact {artifact_id} is missing while committing URL {}",
+                    data.url_key
+                ),
+            });
+        };
+        if artifact_url_key != data.url_key {
+            return Err(CrawlError::Storage {
+                path: None,
+                message: format!("pending artifact {artifact_id} belongs to a different URL row"),
+            });
+        }
+        validated_hosts.push(artifact_host.clone());
+        let host_excluded: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM excluded_hosts WHERE host = ?1 OR host = ?2
+                 )",
+                params![data.host, artifact_host],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if state != "pending" || host_excluded {
+            artifact_outcome = Some(if host_excluded {
+                CommitOutcome::ExcludedHost
+            } else {
+                CommitOutcome::StaleLease
+            });
+            break;
+        }
+    }
+    if let Some(outcome) = artifact_outcome {
+        drop(transaction);
+        return Ok(CommitPageResult {
+            outcome,
+            inserted_links: 0,
+            inserted_urls: 0,
+        });
+    }
     let changed = transaction
         .execute(
             "UPDATE urls
@@ -991,7 +1063,7 @@ pub fn commit_page_result(
         });
     }
 
-    for artifact_id in &data.completed_artifacts {
+    for (index, artifact_id) in data.completed_artifacts.iter().enumerate() {
         let changed = transaction
             .execute(
                 "UPDATE artifacts
@@ -1001,14 +1073,67 @@ pub fn commit_page_result(
             )
             .map_err(storage_error)?;
         if changed != 1 {
-            return Err(CrawlError::Storage {
-                path: None,
-                message: format!(
-                    "pending artifact {artifact_id} is not owned by URL {} at commit",
-                    data.url_key
-                ),
+            let artifact_host = validated_hosts
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or(&data.host);
+            let host_excluded: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM excluded_hosts WHERE host = ?1 OR host = ?2)",
+                    params![data.host, artifact_host],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            drop(transaction);
+            return Ok(CommitPageResult {
+                outcome: if host_excluded {
+                    CommitOutcome::ExcludedHost
+                } else {
+                    CommitOutcome::StaleLease
+                },
+                inserted_links: 0,
+                inserted_urls: 0,
             });
         }
+    }
+
+    if let Some(final_page) = &data.final_page
+        && final_page.url_key != data.url_key
+    {
+        transaction
+            .execute(
+                "INSERT INTO urls (
+                    url_key, original_url, canonical_url, host, kind, depth, state,
+                    http_status, content_type, body_size, final_url, error, next_attempt_at,
+                    attempt_count, created_at, updated_at, completed_at
+                 ) VALUES (?1, ?2, ?2, ?3, 'page', ?4, 'done', ?5, ?6, ?7, ?2,
+                           NULL, NULL, 0, ?8, ?8, ?8)
+                 ON CONFLICT(url_key) DO UPDATE SET
+                    host = excluded.host,
+                    state = 'done',
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    http_status = excluded.http_status,
+                    content_type = excluded.content_type,
+                    body_size = excluded.body_size,
+                    final_url = excluded.final_url,
+                    error = NULL,
+                    next_attempt_at = NULL,
+                    completed_at = excluded.completed_at,
+                    updated_at = excluded.updated_at
+                 WHERE urls.state != 'excluded'",
+                params![
+                    final_page.url_key,
+                    final_page.url,
+                    final_page.host,
+                    i64::from(final_page.depth),
+                    data.completion.http_status.map(i64::from),
+                    data.completion.content_type,
+                    data.completion.body_size.map(|value| value as i64),
+                    data.now,
+                ],
+            )
+            .map_err(storage_error)?;
     }
 
     for row in &data.matches {
@@ -2577,30 +2702,31 @@ pub fn begin_pending_artifact(
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_error)?;
+    let owner_host: Option<String> = transaction
+        .query_row(
+            "SELECT host FROM urls
+             WHERE url_key = ?1 AND state = 'in_flight' AND lease_token = ?2",
+            params![pending.url_key, pending.lease_token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some(owner_host) = owner_host else {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(PendingArtifactOutcome::StaleLease);
+    };
     let excluded: bool = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM excluded_hosts WHERE host = ?1)",
-            params![pending.host],
+            "SELECT EXISTS(
+                SELECT 1 FROM excluded_hosts WHERE host = ?1 OR host = ?2
+             )",
+            params![owner_host, pending.host],
             |row| row.get(0),
         )
         .map_err(storage_error)?;
     if excluded {
         transaction.commit().map_err(storage_error)?;
         return Ok(PendingArtifactOutcome::ExcludedHost);
-    }
-    let owned: bool = transaction
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM urls
-                WHERE url_key = ?1 AND state = 'in_flight' AND lease_token = ?2 AND host = ?3
-             )",
-            params![pending.url_key, pending.lease_token, pending.host],
-            |row| row.get(0),
-        )
-        .map_err(storage_error)?;
-    if !owned {
-        transaction.commit().map_err(storage_error)?;
-        return Ok(PendingArtifactOutcome::StaleLease);
     }
     transaction
         .execute(
@@ -2624,6 +2750,25 @@ pub fn begin_pending_artifact(
         .map_err(storage_error)?;
     transaction.commit().map_err(storage_error)?;
     Ok(PendingArtifactOutcome::Inserted)
+}
+
+/// Whether a claim is still owned by the supplied lease token.
+pub fn claim_is_owned(
+    conn: &Connection,
+    url_key: &str,
+    lease_token: &str,
+) -> Result<bool, CrawlError> {
+    let owned: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM urls
+                WHERE url_key = ?1 AND state = 'in_flight' AND lease_token = ?2
+             )",
+            params![url_key, lease_token],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(owned)
 }
 
 /// Mark a pending artifact row removed after a fenced or excluded publish.
