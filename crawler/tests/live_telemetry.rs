@@ -145,6 +145,39 @@ fn attempt_count(run_dir: &Path) -> i64 {
         .expect("attempt count")
 }
 
+fn event_count(run_dir: &Path, kind: &str) -> i64 {
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open run.db read-only");
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM run_events WHERE kind = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .expect("event count")
+}
+
+fn copy_dir_all(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).expect("create copy destination");
+    for entry in fs::read_dir(source).expect("read source dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == ".crawler.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = destination.join(&name);
+        if entry.file_type().expect("file type").is_dir() {
+            copy_dir_all(&from, &to);
+        } else {
+            fs::copy(&from, &to).expect("copy file");
+        }
+    }
+}
+
 #[tokio::test]
 async fn live_events_and_snapshots_track_exact_concurrency_and_transfer_bytes() {
     let fixture = FixtureServer::start().await;
@@ -598,6 +631,279 @@ async fn failed_network_attempts_count_request_bytes_per_attempt_without_leaking
         snapshot.progress.uploaded_bytes % 3,
         0,
         "three identical failed attempts must each add the same approximate request size"
+    );
+}
+
+#[tokio::test]
+async fn idle_awaiting_verification_emits_no_repeated_progress_events() {
+    let fixture = FixtureServer::start().await;
+    let host = "telemetry-idle-verify.test";
+    let root = base_url(&fixture, host, "/challenge");
+    fixture.set_route(
+        host,
+        "/challenge",
+        RouteSpec::html(
+            "<html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>",
+        )
+        .status(403)
+        .header("cf-mitigated", "challenge"),
+    );
+    let temp = TempDir::new("telemetry-idle-verify");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let awaiting = wait_for_snapshot(&handle, Duration::from_secs(5), |snapshot| {
+        snapshot.state == RunState::AwaitingVerification && snapshot.pending_verification.is_some()
+    })
+    .await;
+    assert_eq!(awaiting.progress.in_flight_requests, 0);
+
+    // Let any coalesced startup/worker progress flush before measuring idle.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let _ = drain_events(&mut rx);
+    let progress_before = event_count(&run_dir, "run_progress");
+    assert!(
+        progress_before >= 1,
+        "initial progress event should still be emitted"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let progress_after = event_count(&run_dir, "run_progress");
+    assert_eq!(
+        progress_after, progress_before,
+        "idle awaiting-verification run must not persist repeated identical progress events"
+    );
+    let repeated = drain_events(&mut rx);
+    assert!(
+        !repeated
+            .iter()
+            .any(|event| matches!(event, RunEvent::RunProgress { .. })),
+        "idle awaiting-verification run emitted progress events: {repeated:?}"
+    );
+    let still_awaiting = handle.snapshot().await.expect("snapshot");
+    assert_eq!(still_awaiting.state, RunState::AwaitingVerification);
+    assert_eq!(still_awaiting.progress.in_flight_requests, 0);
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel())
+        .await
+        .expect("cancel timeout")
+        .expect("cancel result");
+}
+
+#[tokio::test]
+async fn idle_parked_retry_emits_no_repeated_progress_events() {
+    let fixture = FixtureServer::start().await;
+    let host = "telemetry-idle-retry.test";
+    let first_body = "<html>try later</html>";
+    let second_body = "<html><body>recovered after park</body></html>";
+    fixture.set_sequence(
+        host,
+        "/parked",
+        vec![
+            RouteSpec::html(first_body)
+                .status(429)
+                .header("retry-after", "3"),
+            RouteSpec::html(second_body),
+        ],
+    );
+    let root = base_url(&fixture, host, "/parked");
+    let temp = TempDir::new("telemetry-idle-retry");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    wait_for_requests(&fixture, "/parked", 1, Duration::from_secs(5)).await;
+    let _ = wait_for_snapshot(&handle, Duration::from_secs(4), |snapshot| {
+        snapshot.state == RunState::Running && snapshot.progress.in_flight_requests == 0
+    })
+    .await;
+
+    // Let the park transition's coalesced progress flush, then observe the
+    // idle Retry-After window before the second attempt is due.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let _ = drain_events(&mut rx);
+    let progress_before = event_count(&run_dir, "run_progress");
+    assert!(progress_before >= 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let progress_after = event_count(&run_dir, "run_progress");
+    assert_eq!(
+        progress_after, progress_before,
+        "parked retry wait must not persist repeated identical progress events"
+    );
+    assert_eq!(fixture.request_count("/parked"), 1);
+    let repeated = drain_events(&mut rx);
+    assert!(
+        !repeated
+            .iter()
+            .any(|event| matches!(event, RunEvent::RunProgress { .. })),
+        "parked retry wait emitted progress events: {repeated:?}"
+    );
+
+    let snapshot = wait_run(&handle, Duration::from_secs(8)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.done, 1);
+    assert_eq!(snapshot.progress.in_flight_requests, 0);
+    assert_eq!(
+        snapshot.progress.downloaded_bytes,
+        (first_body.len() + second_body.len()) as u64
+    );
+}
+
+#[tokio::test]
+async fn active_slow_stream_keeps_emitting_updated_progress_telemetry() {
+    let fixture = FixtureServer::start().await;
+    let host = "telemetry-slow-stream.test";
+    fixture.register_host(host);
+    let root = base_url(&fixture, host, "/slow-body?ms=1200");
+    let temp = TempDir::new("telemetry-slow-stream");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(8)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.done, 1);
+    assert_eq!(snapshot.progress.in_flight_requests, 0);
+    let first_chunk = "first chunk ".len() as u64;
+    let full_body = ("first chunk ".len() + "second chunk".len()) as u64;
+    assert_eq!(snapshot.progress.downloaded_bytes, full_body);
+    assert!(snapshot.progress.uploaded_bytes > 0);
+
+    let events = drain_events(&mut rx);
+    let active_progress: Vec<&RunProgress> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::RunProgress { progress, .. } if progress.in_flight_requests > 0 => {
+                Some(progress)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        active_progress.len() >= 2,
+        "slow streaming response must emit periodic active progress updates: {events:?}"
+    );
+    assert!(
+        active_progress
+            .iter()
+            .any(|progress| progress.downloaded_bytes == first_chunk
+                && progress.uploaded_bytes > 0),
+        "active progress must report the received first chunk while the response is still in flight: {events:?}"
+    );
+    assert!(
+        active_progress
+            .iter()
+            .all(|progress| progress.downloaded_bytes <= full_body),
+        "no progress event may report bytes beyond the received body"
+    );
+    assert_eq!(finished_progress(&events), Some(snapshot.progress.clone()));
+}
+
+#[tokio::test]
+async fn robots_and_asset_requests_contribute_to_live_telemetry() {
+    let fixture = FixtureServer::start().await;
+    let host = "telemetry-robots-assets.test";
+    let robots_body = "User-agent: *\nAllow: /\n";
+    let root_body = r#"<html><body><img src="/asset.bin"></body></html>"#;
+    let asset_body = b"\x89PNG\r\n\x1a\nfake-asset-payload-bytes";
+    fixture.set_robots(host, 200, robots_body);
+    fixture.set_page(host, "/", root_body);
+    fixture.set_route(
+        host,
+        "/asset.bin",
+        RouteSpec {
+            status: 200,
+            body: asset_body.to_vec(),
+            content_type: "application/octet-stream".to_owned(),
+            headers: Vec::new(),
+            delay_ms: 0,
+        },
+    );
+    let root = base_url(&fixture, host, "/");
+    let mut spec = spec_for(&root);
+    spec.mirror_site = true;
+    spec.respect_robots_txt = true;
+    let temp = TempDir::new("telemetry-robots-assets");
+    let run_dir = temp.run_dir("run");
+    let (handle, _rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(8)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.progress.in_flight_requests, 0);
+    assert_eq!(fixture.request_count("/robots.txt"), 1);
+    assert_eq!(fixture.request_count("/"), 1);
+    assert_eq!(fixture.request_count("/asset.bin"), 1);
+    let expected = (robots_body.len() + root_body.len() + asset_body.len()) as u64;
+    assert_eq!(
+        snapshot.progress.downloaded_bytes, expected,
+        "robots, page, and asset bodies must each be counted once"
+    );
+    assert!(
+        snapshot.progress.uploaded_bytes >= 3 * 100,
+        "robots, page, and asset attempts must each count uploaded bytes: {}",
+        snapshot.progress.uploaded_bytes
+    );
+}
+
+#[tokio::test]
+async fn fresh_process_restore_reader_reports_zero_and_resume_accumulates_new_bytes() {
+    let fixture = FixtureServer::start().await;
+    let host = "telemetry-restart.test";
+    let root_body = r#"<html><body><a href="/slow">slow</a></body></html>"#;
+    fixture.set_page(host, "/", root_body);
+    fixture.set_route(
+        host,
+        "/slow",
+        RouteSpec::html("<html><body>slow before pause</body></html>").delay_ms(4000),
+    );
+    let root = base_url(&fixture, host, "/");
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 2;
+    let temp = TempDir::new("telemetry-restart");
+    let original_dir = temp.run_dir("original");
+    let (handle, _rx) = start_run(&original_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_requests(&fixture, "/slow", 1, Duration::from_secs(5)).await;
+    let _ = wait_for_snapshot(&handle, Duration::from_secs(4), |snapshot| {
+        snapshot.progress.in_flight_requests == 1
+    })
+    .await;
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.progress.downloaded_bytes, root_body.len() as u64);
+    assert!(paused.progress.uploaded_bytes > 0);
+    drop(handle);
+
+    // Flush WAL and copy the paused run to a fresh path, simulating a process
+    // restart where no in-process live metrics object exists.
+    let source = rusqlite::Connection::open(original_dir.join("run.db")).expect("open source db");
+    source
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    drop(source);
+    let restored_dir = temp.run_dir("restored");
+    copy_dir_all(&original_dir, &restored_dir);
+    let restored_paused = RunReader::open(&restored_dir)
+        .expect("open restored reader")
+        .snapshot()
+        .expect("restored paused snapshot");
+    assert_eq!(restored_paused.state, RunState::Paused);
+    assert_eq!(restored_paused.progress.in_flight_requests, 0);
+    assert_eq!(restored_paused.progress.downloaded_bytes, 0);
+    assert_eq!(restored_paused.progress.uploaded_bytes, 0);
+
+    let slow_body = "<html><body>slow after restart</body></html>";
+    fixture.set_route(host, "/slow", RouteSpec::html(slow_body));
+    let (resumed, _resume_rx) = resume_run(&restored_dir, spec, RunSecrets::default()).await;
+    let completed = wait_run(&resumed, Duration::from_secs(8)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.progress.in_flight_requests, 0);
+    assert_eq!(
+        completed.progress.downloaded_bytes,
+        slow_body.len() as u64,
+        "fresh-process resume accumulates only requests performed after restart"
+    );
+    assert!(completed.progress.uploaded_bytes > 0);
+    assert_eq!(
+        RunReader::open(&restored_dir)
+            .expect("reader after resume")
+            .snapshot()
+            .expect("snapshot after resume"),
+        completed
     );
 }
 

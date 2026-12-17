@@ -39,7 +39,7 @@ use crate::http::{
     AttemptOutcome, ChallengeSignal, FetchFailureKind, HttpSession, MAX_ATTEMPTS,
     MAX_REDIRECT_HOPS, MAX_RETRY_AFTER, detect_rendered_challenge, jittered_backoff,
 };
-use crate::metrics::RunMetrics;
+use crate::metrics::{MetricsSnapshot, RunMetrics};
 use crate::outputs::publish::{StageOutcome, StagedArtifact, cleanup_staged_artifact};
 use crate::robots::{RobotsLoader, RobotsRules, origin_key};
 use crate::run_dir;
@@ -308,6 +308,7 @@ pub(crate) struct EventEmitter {
     pending: std::sync::Mutex<PendingEvents>,
     last_progress_emit: std::sync::Mutex<Option<Instant>>,
     last_data_emit: std::sync::Mutex<Option<Instant>>,
+    last_periodic_metrics: std::sync::Mutex<MetricsSnapshot>,
     metrics: Option<Arc<RunMetrics>>,
 }
 
@@ -327,6 +328,10 @@ impl EventEmitter {
         persisted_max_seq: u64,
         metrics: Option<Arc<RunMetrics>>,
     ) -> Self {
+        let last_periodic_metrics = metrics
+            .as_ref()
+            .map(|metrics| metrics.snapshot())
+            .unwrap_or_default();
         Self {
             run_id,
             sender,
@@ -336,8 +341,37 @@ impl EventEmitter {
             pending: std::sync::Mutex::new(PendingEvents::default()),
             last_progress_emit: std::sync::Mutex::new(None),
             last_data_emit: std::sync::Mutex::new(None),
+            last_periodic_metrics: std::sync::Mutex::new(last_periodic_metrics),
             metrics,
         }
+    }
+
+    /// Queue a fresh progress snapshot only when live telemetry is active or
+    /// changed since the previous tick. This keeps long streaming requests
+    /// reporting live bytes without emitting identical progress events (or
+    /// scanning frontier progress) while an idle run awaits verification or a
+    /// parked retry.
+    pub(crate) fn queue_periodic_progress(&self, store: &Store) -> Result<(), CrawlError> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let current = metrics.snapshot();
+        let should_queue = {
+            let mut last = self
+                .last_periodic_metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = current != *last;
+            *last = current;
+            current.in_flight_requests > 0 || changed
+        };
+        if !should_queue {
+            return Ok(());
+        }
+        let mut snapshot = store.snapshot()?;
+        metrics.apply_to_progress(&mut snapshot.progress);
+        self.queue_progress(snapshot.state, snapshot.progress);
+        Ok(())
     }
 
     pub(crate) async fn emit<F>(
@@ -611,19 +645,15 @@ pub(crate) async fn emit_progress(
     Ok(())
 }
 
-/// Queue a fresh persisted progress snapshot with live telemetry applied.
-/// Used by periodic flush ticks so long or streaming requests still produce
-/// live progress updates even when URL counters do not change.
+/// Queue a fresh persisted progress snapshot with live telemetry applied when
+/// the periodic tick observes active or changed live telemetry. Used by flush
+/// ticks so long or streaming requests still produce live progress updates
+/// even when URL counters do not change, while idle waits stay quiet.
 pub(crate) fn queue_current_progress(
     store: &Store,
     emitter: &EventEmitter,
 ) -> Result<(), CrawlError> {
-    let mut snapshot = store.snapshot()?;
-    if let Some(metrics) = store.metrics() {
-        metrics.apply_to_progress(&mut snapshot.progress);
-    }
-    emitter.queue_progress(snapshot.state, snapshot.progress);
-    Ok(())
+    emitter.queue_periodic_progress(store)
 }
 
 pub(crate) async fn emit_data_changed(
@@ -985,13 +1015,13 @@ pub(crate) async fn start_run(
             batch_id: batch_id.clone(),
             original_root_url,
             config,
-            created_at,
+            created_at: created_at.clone(),
         })
         .await?;
     if let Some(version) = provision.version.clone() {
         store.set_browser_version(Some(version)).await?;
     }
-    let metrics = crate::metrics::fresh_metrics_for_run_dir(run_dir);
+    let metrics = crate::metrics::fresh_metrics_for_run_dir(run_dir, &run_id, &created_at);
     store.attach_metrics(Arc::clone(&metrics));
 
     let persisted_max_seq = store.max_event_seq()?;
@@ -1061,7 +1091,8 @@ pub(crate) async fn resume_run(
 
     let lock = acquire_run_ownership(run_dir, stored.state)?;
     store.verify_writable().await?;
-    let metrics = crate::metrics::resume_metrics_for_run_dir(run_dir);
+    let metrics =
+        crate::metrics::resume_metrics_for_run_dir(run_dir, &stored.run_id, &stored.created_at);
     store.attach_metrics(Arc::clone(&metrics));
     let now = now_timestamp();
     store.requeue_in_flight(&now).await?;

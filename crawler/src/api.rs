@@ -720,8 +720,14 @@ impl RunReader {
     /// telemetry when this process owns or recently ran the run.
     pub fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
         let connection = open_read_connection(&self.db_path)?;
-        let mut snapshot = queries::load_run_snapshot(&connection)?;
-        crate::metrics::apply_run_dir_metrics(&self.run_dir, &mut snapshot.progress);
+        let (mut snapshot, run_id, created_at) =
+            queries::load_run_snapshot_with_identity(&connection)?;
+        crate::metrics::apply_run_metrics(
+            &self.run_dir,
+            &run_id,
+            &created_at,
+            &mut snapshot.progress,
+        );
         Ok(snapshot)
     }
 
