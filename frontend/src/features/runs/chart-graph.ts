@@ -124,12 +124,37 @@ export function shortenLabel(label: string, maxChars = 28): string {
   return `${label.slice(0, maxChars - 1)}…`;
 }
 
+function hashHost(host: string): number {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < host.length; index += 1) {
+    hash ^= host.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/** Host color depends only on the host string, never on the host set. */
+export function hostColorFor(host: string): string {
+  return CHART_HOST_PALETTE[hashHost(host) % CHART_HOST_PALETTE.length];
+}
+
 export function assignHostColors(hosts: readonly string[]): Record<string, string> {
   const colors: Record<string, string> = {};
-  hosts.forEach((host, index) => {
-    colors[host] = CHART_HOST_PALETTE[index % CHART_HOST_PALETTE.length];
-  });
+  for (const host of hosts) {
+    colors[host] = hostColorFor(host);
+  }
   return colors;
+}
+
+/**
+ * Stable identity of a graph's topology (sorted node IDs + sorted directed
+ * edge IDs). Metadata-only refetches keep the same key so layout/simulation
+ * does not reheat or move nodes.
+ */
+export function chartTopologyKey(graph: ChartGraph): string {
+  const nodeIds = graph.nodes.map((node) => node.id).sort();
+  const edgeIds = graph.edges.map((edge) => edge.id).sort();
+  return JSON.stringify([nodeIds, edgeIds]);
 }
 
 export function chartHostColor(graph: ChartGraph, host: string): string {

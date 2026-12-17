@@ -63,7 +63,11 @@ const externalRowTwo = row({
   anchor_text: "External changelog",
 });
 
-function createMockContext() {
+type MockFn = ReturnType<typeof vi.fn>;
+type MockCanvasContext = Record<string, MockFn>;
+let canvasContext: MockCanvasContext;
+
+function createMockContext(): MockCanvasContext {
   const methods = [
     "setTransform",
     "clearRect",
@@ -78,7 +82,7 @@ function createMockContext() {
     "save",
     "restore",
   ];
-  const context: Record<string, unknown> = {};
+  const context: MockCanvasContext = {};
   for (const method of methods) {
     context[method] = vi.fn();
   }
@@ -86,9 +90,48 @@ function createMockContext() {
 }
 
 function installCanvasMock() {
+  canvasContext = createMockContext();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
-    (() => createMockContext()) as unknown as HTMLCanvasElement["getContext"],
+    (() => canvasContext) as unknown as HTMLCanvasElement["getContext"],
   );
+}
+
+const originalGetBoundingClientRect =
+  HTMLElement.prototype.getBoundingClientRect;
+
+function installChartLayoutMock() {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList?.contains("mc-chart-canvas-wrap")) {
+        return {
+          x: 0,
+          y: 0,
+          width: 800,
+          height: 600,
+          top: 0,
+          left: 0,
+          right: 800,
+          bottom: 600,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    },
+  );
+}
+
+function uniqueDrawnArcs(): string[] {
+  const calls = canvasContext.arc.mock.calls as unknown as Array<
+    [number, number, number]
+  >;
+  return [
+    ...new Set(
+      calls.map(
+        ([x, y, radius]) =>
+          `${x.toFixed(3)},${y.toFixed(3)},${radius.toFixed(3)}`,
+      ),
+    ),
+  ].sort();
 }
 
 function installReducedMotionMatchMedia() {
@@ -121,6 +164,7 @@ describe("ChartTab", () => {
   beforeEach(() => {
     window.history.replaceState(null, "", "/");
     installCanvasMock();
+    installChartLayoutMock();
     installReducedMotionMatchMedia();
     const globalWindow = window as unknown as Record<string, unknown>;
     delete globalWindow.__chart_xss;
@@ -653,5 +697,217 @@ describe("ChartTab", () => {
     expect(
       screen.getByRole("table", { name: "Chart pages" }),
     ).toBeTruthy();
+  });
+
+  it("keeps node positions and view stable across identical refetch and host hide/show", async () => {
+    const api = new MockApi();
+    const listSpy = vi.spyOn(api, "listRunLinks").mockResolvedValue({
+      items: [row({}), blogRow],
+      next_cursor: null,
+    });
+    renderChart(api);
+
+    const pagesTable = await screen.findByRole("table", {
+      name: "Chart pages",
+    });
+    await waitFor(() => {
+      expect(within(pagesTable).getByText("https://docs.example.test/")).toBeTruthy();
+    });
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    canvasContext.arc.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Fit view" }));
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    const initialArcs = uniqueDrawnArcs();
+    expect(initialArcs.length).toBeGreaterThan(0);
+
+    // Identical refetch keeps topology, positions, and view unchanged.
+    canvasContext.arc.mockClear();
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 60,
+        kinds: ["links"],
+      });
+    });
+    await waitFor(
+      () => {
+        expect(listSpy).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 1500 },
+    );
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    expect(uniqueDrawnArcs()).toEqual(initialArcs);
+
+    // Host hide/show does not reheat or move the remaining visible nodes.
+    const hostGroup = screen.getByRole("group", { name: "Host filters" });
+    canvasContext.arc.mockClear();
+    fireEvent.click(
+      within(hostGroup).getByRole("button", { name: /blog\.example\.test/ }),
+    );
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    expect(
+      within(screen.getByRole("table", { name: "Chart pages" })).queryByText(
+        "https://blog.example.test/news",
+      ),
+    ).toBeNull();
+    canvasContext.arc.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Show all hosts" }));
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    expect(uniqueDrawnArcs()).toEqual(initialArcs);
+  });
+
+  it("keeps the chart mounted and preserves view/selection when retrying a refresh error", async () => {
+    const api = new MockApi();
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockResolvedValueOnce(structuredClone(fixtureLinkPage))
+      .mockRejectedValueOnce({
+        code: "transient_error",
+        message: "refresh failed",
+        field: null,
+      })
+      .mockResolvedValueOnce(structuredClone(fixtureLinkPage));
+    renderChart(api);
+
+    const pagesTable = await screen.findByRole("table", {
+      name: "Chart pages",
+    });
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    fireEvent.click(
+      within(pagesTable).getAllByRole("button", { name: /Focus page/ })[0],
+    );
+    const details = screen.getByRole("complementary", {
+      name: "Chart details",
+    });
+    expect(await within(details).findByText("Page details")).toBeTruthy();
+    const canvas = screen.getByRole("img", { name: /Page link graph/ });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    canvasContext.arc.mockClear();
+    fireEvent.click(
+      within(pagesTable).getAllByRole("button", { name: /Focus page/ })[0],
+    );
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    const initialArcs = uniqueDrawnArcs();
+
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 61,
+        kinds: ["links"],
+      });
+    });
+    expect(await screen.findByText("Could not refresh chart links")).toBeTruthy();
+    expect(screen.getByText("refresh failed")).toBeTruthy();
+    expect(screen.getByRole("table", { name: "Chart pages" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: /Page link graph/ })).toBe(canvas);
+
+    canvasContext.arc.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Could not refresh chart links")).toBeNull();
+      expect(listSpy).toHaveBeenCalledTimes(3);
+    });
+    await waitFor(() => {
+      expect(uniqueDrawnArcs().length).toBeGreaterThan(0);
+    });
+    expect(screen.getByRole("img", { name: /Page link graph/ })).toBe(canvas);
+    expect(within(details).getByText("Page details")).toBeTruthy();
+    expect(details.textContent).toContain("https://docs.example.test/");
+    expect(uniqueDrawnArcs()).toEqual(initialArcs);
+  });
+
+  it("re-reads the computed label color when theme attributes change", async () => {
+    const api = new MockApi();
+    const originalGetComputedStyle = window.getComputedStyle.bind(window);
+    let themeColor = "rgb(171, 205, 239)";
+    vi.spyOn(window, "getComputedStyle").mockImplementation(
+      (element: Element) => {
+        if (
+          element instanceof HTMLElement &&
+          element.classList.contains("mc-chart-canvas-wrap")
+        ) {
+          return { color: themeColor } as CSSStyleDeclaration;
+        }
+        return originalGetComputedStyle(element);
+      },
+    );
+    renderChart(api);
+
+    await screen.findByRole("table", { name: "Chart pages" });
+    await waitFor(() => {
+      expect(canvasContext.fillStyle).toBe("rgb(171, 205, 239)");
+    });
+    themeColor = "rgb(18, 52, 86)";
+    act(() => {
+      document.documentElement.setAttribute("data-theme", "light");
+    });
+    await waitFor(() => {
+      expect(canvasContext.fillStyle).toBe("rgb(18, 52, 86)");
+    });
+  });
+
+  it("cleans up pointer interactions on cancel, lost capture, window blur, and window pointerup", async () => {
+    const api = new MockApi();
+    renderChart(api);
+    await screen.findByRole("table", { name: "Chart pages" });
+    const canvas = screen.getByRole("img", { name: /Page link graph/ });
+
+    fireEvent.pointerDown(canvas, {
+      pointerId: 1,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 20, clientY: 20 });
+    fireEvent.pointerCancel(canvas, { pointerId: 1 });
+    fireEvent.pointerDown(canvas, {
+      pointerId: 2,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent.lostPointerCapture(canvas, { pointerId: 2 });
+    fireEvent.pointerDown(canvas, {
+      pointerId: 3,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent(window, new Event("pointerup"));
+    fireEvent.pointerDown(canvas, {
+      pointerId: 4,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent(window, new Event("blur"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(screen.getByRole("img", { name: /Page link graph/ })).toBe(canvas);
   });
 });

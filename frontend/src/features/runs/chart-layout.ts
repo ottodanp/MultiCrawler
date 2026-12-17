@@ -136,6 +136,9 @@ export function createForceLayout(
 
 export function reheatLayout(state: LayoutState, alpha = 0.5): LayoutState {
   state.alpha = Math.max(state.alpha, alpha);
+  // Each reheat gets a fresh tick budget so repeated drags keep animating
+  // instead of immediately stopping at a cumulative maxTicks cap.
+  state.ticks = 0;
   return state;
 }
 

@@ -4,8 +4,10 @@ import {
   UNKNOWN_HOST,
   buildChartGraph,
   chartEdgeId,
+  chartTopologyKey,
   filterGraphByHosts,
   getOutboundEntries,
+  hostColorFor,
   searchChartGraph,
   shortenLabel,
 } from "@/features/runs/chart-graph";
@@ -69,8 +71,10 @@ describe("chart graph model", () => {
       "external.example.test",
     ]);
     expect(Object.keys(graph.hostColors)).toEqual(graph.hosts);
-    expect(graph.hostColors["blog.example.test"]).toBe(CHART_HOST_PALETTE[0]);
-    expect(graph.hostColors["docs.example.test"]).toBe(CHART_HOST_PALETTE[1]);
+    for (const host of graph.hosts) {
+      expect(graph.hostColors[host]).toBe(hostColorFor(host));
+      expect(CHART_HOST_PALETTE).toContain(graph.hostColors[host]);
+    }
 
     const root = graph.nodeById.get("https://docs.example.test/");
     expect(root?.isRoot).toBe(true);
@@ -162,6 +166,83 @@ describe("chart graph model", () => {
       "a very long…",
     );
     expect(shortenLabel("short", 12)).toBe("short");
+  });
+
+  it("keeps host colors stable when the host set changes", () => {
+    const base = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [row({}), blogRow],
+    });
+    const docsColor = base.hostColors["docs.example.test"];
+    expect(docsColor).toBe(hostColorFor("docs.example.test"));
+    expect(hostColorFor("docs.example.test")).toBe(docsColor);
+
+    const withEarlierHost = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [
+        row({}),
+        blogRow,
+        row({
+          target_url: "https://aaa.example.test/",
+          target_host: "aaa.example.test",
+        }),
+      ],
+    });
+    expect(withEarlierHost.hostColors["docs.example.test"]).toBe(docsColor);
+    expect(withEarlierHost.hostColors["blog.example.test"]).toBe(
+      base.hostColors["blog.example.test"],
+    );
+
+    const withoutBlog = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [row({})],
+    });
+    expect(withoutBlog.hostColors["docs.example.test"]).toBe(docsColor);
+  });
+
+  it("computes a stable topology key for identical graphs regardless of row order", () => {
+    const first = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [row({}), blogRow],
+    });
+    const sameTopology = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [
+        blogRow,
+        row({ anchor_text: "Changed anchor metadata" }),
+        duplicateEdgeRow,
+      ],
+    });
+    expect(chartTopologyKey(sameTopology)).toBe(chartTopologyKey(first));
+
+    const addedNode = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [row({}), blogRow, externalRow],
+    });
+    expect(chartTopologyKey(addedNode)).not.toBe(chartTopologyKey(first));
+
+    const addedEdge = buildChartGraph({
+      rootUrl: "https://docs.example.test/",
+      internal: [
+        row({}),
+        blogRow,
+        row({
+          source_url: "https://blog.example.test/news",
+          target_url: "https://docs.example.test/guide",
+          source_host: "blog.example.test",
+          target_host: "docs.example.test",
+          anchor_text: "Back to guide",
+          source_depth: 2,
+        }),
+      ],
+    });
+    expect(chartTopologyKey(addedEdge)).not.toBe(chartTopologyKey(first));
+
+    const withoutRoot = buildChartGraph({
+      rootUrl: null,
+      internal: [row({}), blogRow],
+    });
+    expect(chartTopologyKey(withoutRoot)).not.toBe(chartTopologyKey(first));
   });
 
   it("filters nodes and edges by hidden hosts and recomputes visible degrees", () => {
@@ -303,8 +384,14 @@ describe("chart force layout", () => {
     expect(preserved?.y).toBe(guide.y);
     expect(recreated.alpha).toBeGreaterThan(DEFAULT_FORCE_OPTIONS.alphaMin);
 
+    recreated.ticks = DEFAULT_FORCE_OPTIONS.maxTicks;
+    recreated.alpha = 0.5;
+    expect(stepForceLayout(recreated, null)).toBe(false);
     reheatLayout(recreated, 0.8);
     expect(recreated.alpha).toBeGreaterThanOrEqual(0.8);
+    expect(recreated.ticks).toBe(0);
+    expect(stepForceLayout(recreated, null)).toBe(true);
+    expect(recreated.ticks).toBe(1);
 
     resetLayoutPositions(recreated);
     const reset = recreated.nodeById.get("https://docs.example.test/guide");

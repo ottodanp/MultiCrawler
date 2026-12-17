@@ -73,7 +73,13 @@ function usePagedRunLinks(
   const requestIdRef = useRef(0);
 
   const retry = useCallback(() => {
-    setState({ rows: null, loading: enabled, error: null });
+    // Retry keeps already-loaded rows/chart mounted; only an initial error
+    // (rows === null) shows the blocking loading placeholder again.
+    setState((current) => ({
+      rows: current.rows,
+      loading: enabled,
+      error: null,
+    }));
     setReloadToken((current) => current + 1);
   }, [enabled]);
 

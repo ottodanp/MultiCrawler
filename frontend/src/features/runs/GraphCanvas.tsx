@@ -3,12 +3,13 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import type { ChartGraph, ChartNode } from "./chart-graph";
-import { chartHostColor, shortenLabel } from "./chart-graph";
+import { chartHostColor, chartTopologyKey, shortenLabel } from "./chart-graph";
 import {
   DEFAULT_FORCE_OPTIONS,
   computeLayoutBounds,
@@ -178,11 +179,13 @@ export function GraphCanvas({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const graphRef = useRef(graph);
   const visibleGraphRef = useRef(visibleGraph);
   const selectedNodeIdRef = useRef(selectedNodeId);
   const selectedEdgeIdRef = useRef(selectedEdgeId);
   const matchedNodeIdsRef = useRef(matchedNodeIds);
   const matchedEdgeIdsRef = useRef(matchedEdgeIds);
+  const topologyKey = useMemo(() => chartTopologyKey(graph), [graph]);
 
   const layoutRef = useRef<LayoutState | null>(null);
   const activeIdsRef = useRef<ReadonlySet<string> | null>(null);
@@ -473,6 +476,22 @@ export function GraphCanvas({
     });
   }, [draw]);
 
+  const refreshLabelColor = useCallback(() => {
+    const wrapper = wrapperRef.current;
+    if (
+      !wrapper ||
+      typeof window === "undefined" ||
+      typeof window.getComputedStyle !== "function"
+    ) {
+      return;
+    }
+    const color = window.getComputedStyle(wrapper).color;
+    if (color && color !== labelColorRef.current) {
+      labelColorRef.current = color;
+      scheduleDraw();
+    }
+  }, [scheduleDraw]);
+
   const cancelViewAnimation = useCallback(() => {
     if (viewAnimRafRef.current !== null) {
       cancelFrame(viewAnimRafRef.current);
@@ -591,6 +610,7 @@ export function GraphCanvas({
         runningRef.current = false;
         if (autoFitRef.current) {
           fitViewNow();
+          autoFitRef.current = false;
         }
         draw();
       }
@@ -628,7 +648,7 @@ export function GraphCanvas({
   );
 
   const fitViewAnimated = useCallback(() => {
-    autoFitRef.current = true;
+    autoFitRef.current = false;
     const target = computeFitView();
     if (!target) {
       return;
@@ -653,6 +673,7 @@ export function GraphCanvas({
         REDUCED_MOTION_ITERATIONS,
       );
       fitViewNow();
+      autoFitRef.current = false;
       scheduleDraw();
     } else {
       fitViewNow();
@@ -675,6 +696,35 @@ export function GraphCanvas({
       scheduleDraw();
     },
     [cancelViewAnimation, scheduleDraw],
+  );
+
+  const endPointerInteraction = useCallback(
+    (options: { clearHover?: boolean; reheatIfMoved?: boolean } = {}) => {
+      const state = pointerStateRef.current;
+      pointerStateRef.current = null;
+      pinnedNodeIdRef.current = null;
+      if (options.clearHover) {
+        hoverNodeIdRef.current = null;
+        hoverEdgeIdRef.current = null;
+      }
+      if (canvasRef.current) {
+        canvasRef.current.style.cursor = "grab";
+      }
+      const wasDrag =
+        options.reheatIfMoved === true &&
+        state?.mode === "node" &&
+        state.moved;
+      if (wasDrag) {
+        const layout = layoutRef.current;
+        if (layout && !reducedMotionRef.current) {
+          reheatLayout(layout, 0.35);
+          startSimulation();
+          return;
+        }
+      }
+      scheduleDraw();
+    },
+    [scheduleDraw, startSimulation],
   );
 
   // Reduced-motion preference.
@@ -748,12 +798,7 @@ export function GraphCanvas({
         return;
       }
       sizeRef.current = { width, height, dpr };
-      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-        const color = window.getComputedStyle(wrapper).color;
-        if (color) {
-          labelColorRef.current = color;
-        }
-      }
+      refreshLabelColor();
       if (width > 0 && height > 0) {
         canvas.width = Math.max(1, Math.round(width * dpr));
         canvas.height = Math.max(1, Math.round(height * dpr));
@@ -778,21 +823,76 @@ export function GraphCanvas({
         window.removeEventListener("resize", measure);
       }
     };
-  }, [fitViewNow, scheduleDraw]);
+  }, [fitViewNow, refreshLabelColor, scheduleDraw]);
 
-  // Build/reconcile the force layout whenever graph data or host visibility changes.
+  // Re-read label color when the theme attributes change.
   useEffect(() => {
+    refreshLabelColor();
+    if (typeof MutationObserver === "undefined" || typeof document === "undefined") {
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      refreshLabelColor();
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [
+        "data-theme",
+        "data-solid",
+        "data-brand",
+        "data-neutral",
+        "data-density",
+        "class",
+        "style",
+      ],
+    });
+    return () => observer.disconnect();
+  }, [refreshLabelColor]);
+
+  // Sync render props into refs for imperative drawing and redraw on changes.
+  // This runs before the topology effect so layout/fit sees the latest graph.
+  useEffect(() => {
+    graphRef.current = graph;
     visibleGraphRef.current = visibleGraph;
-    const previous = layoutRef.current;
-    const next = createForceLayout(graph.nodes, graph.edges, previous, graph.rootId);
-    layoutRef.current = next;
+    selectedNodeIdRef.current = selectedNodeId;
+    selectedEdgeIdRef.current = selectedEdgeId;
+    matchedNodeIdsRef.current = matchedNodeIds;
+    matchedEdgeIdsRef.current = matchedEdgeIds;
     activeIdsRef.current = new Set(visibleGraph.nodes.map((node) => node.id));
+    scheduleDraw();
+  }, [
+    graph,
+    matchedEdgeIds,
+    matchedNodeIds,
+    scheduleDraw,
+    selectedEdgeId,
+    selectedNodeId,
+    visibleGraph,
+  ]);
+
+  // Build/reconcile the force layout only when topology actually changes.
+  // Identical refetches and host visibility toggles keep positions and view.
+  useEffect(() => {
+    const currentGraph = graphRef.current;
+    const currentVisible = visibleGraphRef.current;
+    const previous = layoutRef.current;
+    const next = createForceLayout(
+      currentGraph.nodes,
+      currentGraph.edges,
+      previous,
+      currentGraph.rootId,
+    );
+    layoutRef.current = next;
+    activeIdsRef.current = new Set(
+      currentVisible.nodes.map((node) => node.id),
+    );
     hoverNodeIdRef.current = null;
     hoverEdgeIdRef.current = null;
     if (reducedMotionRef.current) {
       settleForceLayout(next, activeIdsRef.current, REDUCED_MOTION_ITERATIONS);
       if (autoFitRef.current) {
         fitViewNow();
+        autoFitRef.current = false;
       }
       scheduleDraw();
     } else {
@@ -801,24 +901,28 @@ export function GraphCanvas({
       }
       startSimulation();
     }
-  }, [fitViewNow, graph, scheduleDraw, startSimulation, visibleGraph]);
+  }, [fitViewNow, scheduleDraw, startSimulation, topologyKey]);
 
-  // Sync render props into refs for imperative drawing and redraw on changes.
+  // Window-level pointer fallbacks for failed/lost pointer capture.
   useEffect(() => {
-    visibleGraphRef.current = visibleGraph;
-    selectedNodeIdRef.current = selectedNodeId;
-    selectedEdgeIdRef.current = selectedEdgeId;
-    matchedNodeIdsRef.current = matchedNodeIds;
-    matchedEdgeIdsRef.current = matchedEdgeIds;
-    scheduleDraw();
-  }, [
-    matchedEdgeIds,
-    matchedNodeIds,
-    scheduleDraw,
-    selectedEdgeId,
-    selectedNodeId,
-    visibleGraph,
-  ]);
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleWindowPointerUp = () => {
+      if (pointerStateRef.current !== null) {
+        endPointerInteraction({ clearHover: true, reheatIfMoved: true });
+      }
+    };
+    const handleWindowBlur = () => {
+      endPointerInteraction({ clearHover: true, reheatIfMoved: false });
+    };
+    window.addEventListener("pointerup", handleWindowPointerUp);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("pointerup", handleWindowPointerUp);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [endPointerInteraction]);
 
   // Center/focus a node requested from search, details, or the accessible list.
   useEffect(() => {
@@ -996,6 +1100,7 @@ export function GraphCanvas({
         grabOffsetY: node ? node.y - worldY : 0,
       };
       pinnedNodeIdRef.current = nodeId;
+      autoFitRef.current = false;
       cancelViewAnimation();
       try {
         event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -1095,49 +1200,39 @@ export function GraphCanvas({
     if (!state || state.pointerId !== event.pointerId) {
       return;
     }
-    pointerStateRef.current = null;
     try {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
     } catch {
       // See above.
     }
-    if (canvasRef.current) {
-      canvasRef.current.style.cursor = "grab";
-    }
-    if (state.mode === "pan") {
-      if (!state.moved) {
-        onClearSelection();
-      }
-      return;
-    }
-    pinnedNodeIdRef.current = null;
-    if (state.moved) {
-      const layout = layoutRef.current;
-      if (layout && !reducedMotionRef.current) {
-        reheatLayout(layout, 0.35);
-        startSimulation();
-      } else {
-        scheduleDraw();
-      }
+    const wasBackgroundClick = state.mode === "pan" && !state.moved;
+    endPointerInteraction({ clearHover: false, reheatIfMoved: true });
+    if (wasBackgroundClick) {
+      onClearSelection();
     }
   }
 
   function handlePointerCancel(event: ReactPointerEvent<HTMLCanvasElement>) {
     const state = pointerStateRef.current;
-    if (!state || state.pointerId !== event.pointerId) {
+    if (state && state.pointerId !== event.pointerId) {
       return;
     }
-    pointerStateRef.current = null;
-    pinnedNodeIdRef.current = null;
     try {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
     } catch {
       // See above.
     }
-    if (canvasRef.current) {
-      canvasRef.current.style.cursor = "grab";
+    endPointerInteraction({ clearHover: true, reheatIfMoved: false });
+  }
+
+  function handleLostPointerCapture(
+    event: ReactPointerEvent<HTMLCanvasElement>,
+  ) {
+    const state = pointerStateRef.current;
+    if (!state || state.pointerId !== event.pointerId) {
+      return;
     }
-    scheduleDraw();
+    endPointerInteraction({ clearHover: true, reheatIfMoved: false });
   }
 
   function handlePointerLeave() {
@@ -1219,6 +1314,7 @@ export function GraphCanvas({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handleLostPointerCapture}
         onPointerLeave={handlePointerLeave}
         onKeyDown={handleKeyDown}
       />
