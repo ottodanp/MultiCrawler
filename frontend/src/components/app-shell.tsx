@@ -22,9 +22,8 @@ import {
 import { ViewShell } from "@/components/view-shell";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import { SiteList } from "@/features/sites/SiteList";
-import { RunOverview } from "@/features/runs/RunOverview";
+import { RunDetail } from "@/features/runs/RunDetail";
 import {
-  RUN_TABS,
   routeNavKey,
   routeTitle,
   useHashRoute,
@@ -182,29 +181,13 @@ function RouteView({
         </ViewShell>
       );
     case "run":
-      if (route.tab === "overview") {
-        return <RunOverview key={route.runId} runId={route.runId} navigate={navigate} />;
-      }
       return (
-        <ViewShell title="Run details" description="Run progress, links, findings, files, and logs.">
-          <Column fillWidth border radius="l" padding="16" gap="8">
-            <Text textVariant="body-default-s">Run ID: {route.runId}</Text>
-            <Row gap="8" wrap vertical="center">
-              <Text textVariant="body-default-s" onBackground="neutral-weak">
-                Active tab:
-              </Text>
-              {RUN_TABS.map((tab) => (
-                <Tag
-                  key={tab}
-                  size="s"
-                  label={tab}
-                  tone={tab === route.tab ? "brand" : "neutral"}
-                  variant={tab === route.tab ? "solid" : "default"}
-                />
-              ))}
-            </Row>
-          </Column>
-        </ViewShell>
+        <RunDetail
+          key={route.runId}
+          runId={route.runId}
+          tab={route.tab}
+          navigate={navigate}
+        />
       );
     case "history":
       return (

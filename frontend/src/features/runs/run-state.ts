@@ -1,0 +1,33 @@
+import type { RunState, RunSummary } from "@/lib/ipc/types";
+
+export const RUN_STATE_META: Record<
+  RunState,
+  {
+    label: string;
+    tone: "neutral" | "info" | "warning" | "success" | "danger";
+  }
+> = {
+  queued: { label: "Queued", tone: "neutral" },
+  running: { label: "Running", tone: "info" },
+  awaiting_verification: { label: "Awaiting verification", tone: "warning" },
+  paused: { label: "Paused", tone: "warning" },
+  interrupted: { label: "Interrupted", tone: "warning" },
+  cancelled: { label: "Cancelled", tone: "neutral" },
+  completed: { label: "Completed", tone: "success" },
+  completed_with_errors: { label: "Completed with errors", tone: "warning" },
+  failed: { label: "Failed", tone: "danger" },
+};
+
+export function pauseReasonLabel(run: RunSummary): string | null {
+  if (run.state !== "paused" || !run.pause_reason) {
+    return null;
+  }
+  switch (run.pause_reason) {
+    case "user":
+      return "Paused by you";
+    case "app_close":
+      return "Paused when app closed";
+    case "storage_error":
+      return "Paused: storage error";
+  }
+}

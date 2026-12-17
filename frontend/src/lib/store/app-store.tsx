@@ -16,6 +16,7 @@ import type {
   AppEvent,
   AppInfo,
   AppSettings,
+  DataKind,
   LogEntry,
   PatternSet,
   RunConfigSnapshot,
@@ -42,6 +43,7 @@ export interface AppStoreState extends EventReducerState {
   runLogCursors: Record<string, string | null>;
   runLogsLoaded: Record<string, boolean>;
   runConfigs: Record<string, RunConfigSnapshot>;
+  runDataSeq: Record<string, Partial<Record<DataKind, number>>>;
 }
 
 export const initialAppStoreState: AppStoreState = {
@@ -58,6 +60,7 @@ export const initialAppStoreState: AppStoreState = {
   runLogCursors: {},
   runLogsLoaded: {},
   runConfigs: {},
+  runDataSeq: {},
 };
 
 export type AppStoreAction =
@@ -81,7 +84,8 @@ export type AppStoreAction =
       runId: string;
       items: LogEntry[];
       nextCursor: string | null;
-    };
+    }
+  | { type: "host_excluded"; runId: string; host: string };
 
 function upsertById<T, K extends keyof T>(
   items: T[],
@@ -123,8 +127,25 @@ export function appStoreReducer(
     }
     case "load_failed":
       return { ...state, loading: false, error: action.message };
-    case "event_received":
-      return applyAppEvent(state, action.event);
+    case "event_received": {
+      const applied = applyAppEvent(state, action.event);
+      if (applied === state) {
+        return state;
+      }
+      if (action.event.type === "run_data_changed") {
+        const runId = action.event.run_id;
+        const existing = state.runDataSeq[runId] ?? {};
+        const nextKinds = { ...existing };
+        for (const kind of action.event.kinds) {
+          nextKinds[kind] = action.event.seq;
+        }
+        return {
+          ...applied,
+          runDataSeq: { ...state.runDataSeq, [runId]: nextKinds },
+        };
+      }
+      return applied;
+    }
     case "site_saved":
       return {
         ...state,
@@ -157,6 +178,20 @@ export function appStoreReducer(
         },
         runLogsLoaded: { ...state.runLogsLoaded, [action.runId]: true },
       };
+    }
+    case "host_excluded": {
+      let changed = false;
+      const runs = state.runs.map((run) => {
+        if (
+          run.run_id === action.runId &&
+          run.pending_verification?.host === action.host
+        ) {
+          changed = true;
+          return { ...run, pending_verification: null };
+        }
+        return run;
+      });
+      return changed ? { ...state, runs } : state;
     }
   }
 }

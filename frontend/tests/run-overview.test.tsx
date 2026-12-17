@@ -39,20 +39,20 @@ describe("RunOverview", () => {
     expect(getConfigSpy).toHaveBeenCalledWith(fixtureRunIds.primary);
     expect(listLogsSpy).toHaveBeenCalledWith(fixtureRunIds.primary);
 
-    expect(screen.getByText("Completed")).toBeTruthy();
+    expect(screen.getByText("Running")).toBeTruthy();
     expect(screen.getByText("Output folder")).toBeTruthy();
     expect(screen.getByText(fixtureRunSummary.output_dir)).toBeTruthy();
     expect(screen.getByText("Configuration snapshot")).toBeTruthy();
     expect(screen.getByText("example.test and all subdomains")).toBeTruthy();
     expect(screen.getByText("Sensitive markers")).toBeTruthy();
-    expect(counterValue("Queued")).toContain("0");
-    expect(counterValue("In flight")).toContain("0");
-    expect(counterValue("Done")).toContain("19");
+    expect(counterValue("Queued")).toContain("2");
+    expect(counterValue("In flight")).toContain("1");
+    expect(counterValue("Done")).toContain("14");
     expect(counterValue("Failed")).toContain("1");
     expect(counterValue("Skipped")).toContain("2");
     expect(counterValue("Excluded")).toContain("1");
     expect(counterValue("Active hosts")).toContain("2");
-    expect(counterValue("Pages/sec")).toContain("—");
+    expect(counterValue("Pages/sec")).toContain("3.5");
 
     expect(await screen.findByText("Fetched https://docs.example.test/")).toBeTruthy();
     expect(screen.getByText("Scanned page content")).toBeTruthy();
@@ -78,7 +78,7 @@ describe("RunOverview", () => {
       </Providers>,
     );
     expect(await screen.findByText(fixtureSiteDocs.name)).toBeTruthy();
-    expect(counterValue("Done")).toContain("19");
+    expect(counterValue("Done")).toContain("14");
 
     const progressEvent: RunProgressEvent = {
       type: "run_progress",

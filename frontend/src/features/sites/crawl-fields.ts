@@ -37,6 +37,7 @@ export const EMPTY_SITE_FORM_VALUES: SiteFormValues = {
   max_pages: String(SITE_DEFAULTS.max_pages),
   url_include_patterns: "",
   url_exclude_patterns: "",
+  respect_robots_txt: SITE_DEFAULTS.respect_robots_txt,
 };
 
 export function siteFormValuesFromSite(
@@ -54,6 +55,8 @@ export function siteFormValuesFromSite(
     max_pages: String(site.max_pages),
     url_include_patterns: joinPatternLines(site.url_include_patterns),
     url_exclude_patterns: joinPatternLines(site.url_exclude_patterns),
+    respect_robots_txt:
+      site.respect_robots_txt ?? SITE_DEFAULTS.respect_robots_txt,
   };
 }
 
@@ -83,8 +86,7 @@ export function siteInputFromForm(
     ),
     url_include_patterns: splitPatternLines(values.url_include_patterns),
     url_exclude_patterns: splitPatternLines(values.url_exclude_patterns),
-    respect_robots_txt:
-      baseSite?.respect_robots_txt ?? SITE_DEFAULTS.respect_robots_txt,
+    respect_robots_txt: values.respect_robots_txt,
     js_mode: baseSite?.js_mode ?? SITE_DEFAULTS.js_mode,
     save_raw_responses:
       baseSite?.save_raw_responses ?? SITE_DEFAULTS.save_raw_responses,
@@ -113,7 +115,7 @@ export const CRAWL_FIELD_HELP = {
   max_pages:
     "Unique in-scope page URLs eligible for fetch, 0-1,000,000 (default 10,000). 0 means unlimited.",
   url_include_patterns:
-    "Rust regexes tested against normalized URLs, one per line. Empty includes all in-scope URLs.",
+    "Rust regexes tested against normalized URLs, one per line. Empty includes all in-scope URLs. Exclude patterns win when both match.",
   url_exclude_patterns:
-    "Rust regexes tested against normalized URLs, one per line. Matching URLs are skipped and recorded.",
+    "Rust regexes tested against normalized URLs, one per line. Matching URLs are skipped and recorded. Exclude wins over include when both match.",
 } as const;

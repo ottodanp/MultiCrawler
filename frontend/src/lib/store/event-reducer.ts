@@ -35,7 +35,7 @@ export function mergeLogEntries(
   return merged.length > capacity ? merged.slice(-capacity) : merged;
 }
 
-function isTerminalState(state: RunSummary["state"]): boolean {
+export function isTerminalRunState(state: RunSummary["state"]): boolean {
   return (
     state === "cancelled" ||
     state === "completed" ||
@@ -43,6 +43,8 @@ function isTerminalState(state: RunSummary["state"]): boolean {
     state === "failed"
   );
 }
+
+const isTerminalState = isTerminalRunState;
 
 function updateRun(
   runs: RunSummary[],

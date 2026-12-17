@@ -17,43 +17,11 @@ import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type {
   OpenRunFolderSubpath,
   RunConfigSnapshot,
-  RunState,
-  RunSummary,
 } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { describeError, useAppStore } from "@/lib/store/app-store";
-
-const RUN_STATE_META: Record<
-  RunState,
-  {
-    label: string;
-    tone: "neutral" | "info" | "warning" | "success" | "danger";
-  }
-> = {
-  queued: { label: "Queued", tone: "neutral" },
-  running: { label: "Running", tone: "info" },
-  awaiting_verification: { label: "Awaiting verification", tone: "warning" },
-  paused: { label: "Paused", tone: "warning" },
-  interrupted: { label: "Interrupted", tone: "warning" },
-  cancelled: { label: "Cancelled", tone: "neutral" },
-  completed: { label: "Completed", tone: "success" },
-  completed_with_errors: { label: "Completed with errors", tone: "warning" },
-  failed: { label: "Failed", tone: "danger" },
-};
-
-function pauseReasonLabel(run: RunSummary): string | null {
-  if (run.state !== "paused" || !run.pause_reason) {
-    return null;
-  }
-  switch (run.pause_reason) {
-    case "user":
-      return "Paused by you";
-    case "app_close":
-      return "Paused when app closed";
-    case "storage_error":
-      return "Paused: storage error";
-  }
-}
+import { OverviewWarnings } from "./OverviewWarnings";
+import { pauseReasonLabel, RUN_STATE_META } from "./run-state";
 
 function defaultNavigate(route: Route) {
   if (typeof window !== "undefined") {
@@ -145,7 +113,7 @@ function SnapshotSummary({
     [
       "robots.txt",
       config.respect_robots_txt
-        ? "Honor robots.txt"
+        ? "On (honors rules and Crawl-delay)"
         : "Off (no robots.txt requests)",
     ],
     ["JS mode", config.js_mode],
@@ -194,9 +162,14 @@ function SnapshotSummary({
 export interface RunOverviewProps {
   runId: string;
   navigate?: (route: Route) => void;
+  embedded?: boolean;
 }
 
-export function RunOverview({ runId, navigate }: RunOverviewProps) {
+export function RunOverview({
+  runId,
+  navigate,
+  embedded = false,
+}: RunOverviewProps) {
   const api = useMultiCrawlerApi();
   const { state, dispatch, resubscribeEvents } = useAppStore();
   const { addToast } = useToast();
@@ -316,18 +289,15 @@ export function RunOverview({ runId, navigate }: RunOverviewProps) {
   }
 
   if (!run) {
-    return (
-      <ViewShell
-        title="Run details"
-        description="Live progress, configuration snapshot, and run log."
-      >
+    const missingContent = (
+      <Column gap="12" fillWidth>
         {loading ? (
           <Text textVariant="body-default-s" onBackground="neutral-weak">
             Loading run…
           </Text>
         ) : null}
         {loadError ? (
-          <Column gap="12" fillWidth>
+          <>
             <Feedback
               tone="danger"
               title="Could not load run"
@@ -341,8 +311,19 @@ export function RunOverview({ runId, navigate }: RunOverviewProps) {
                 onClick={() => go({ view: "sites" })}
               />
             </Row>
-          </Column>
+          </>
         ) : null}
+      </Column>
+    );
+    if (embedded) {
+      return missingContent;
+    }
+    return (
+      <ViewShell
+        title="Run details"
+        description="Live progress, configuration snapshot, and run log."
+      >
+        {missingContent}
       </ViewShell>
     );
   }
@@ -351,12 +332,9 @@ export function RunOverview({ runId, navigate }: RunOverviewProps) {
   const pauseLabel = pauseReasonLabel(run);
   const progress = run.progress;
 
-  return (
-    <ViewShell
-      title="Run details"
-      description="Live progress, configuration snapshot, and run log."
-    >
-      <Column gap="16" fillWidth>
+  const content = (
+    <Column gap="16" fillWidth>
+      {!embedded ? (
         <Column gap="4" fillWidth>
           <Row gap="8" vertical="center" wrap>
             <Heading as="h2" textVariant="display-strong-xs">
@@ -372,94 +350,109 @@ export function RunOverview({ runId, navigate }: RunOverviewProps) {
             Run ID: {run.run_id}
           </Text>
         </Column>
+      ) : null}
 
-        {loadError ? (
-          <Feedback tone="danger" title="Could not refresh run" description={loadError} />
-        ) : null}
-        {pauseLabel ? (
-          <Feedback
-            tone={run.pause_reason === "storage_error" ? "danger" : "warning"}
-            title={pauseLabel}
-            description={
-              run.pause_reason === "storage_error"
-                ? `${run.error_summary ? `${run.error_summary}. ` : ""}Fix the storage path before resuming.`
-                : run.error_summary ?? undefined
-            }
-          />
-        ) : run.error_summary ? (
-          <Feedback
-            tone={run.state === "failed" ? "danger" : "warning"}
-            title="Run error"
-            description={run.error_summary}
-          />
-        ) : null}
+      {loadError ? (
+        <Feedback tone="danger" title="Could not refresh run" description={loadError} />
+      ) : null}
+      {pauseLabel ? (
+        <Feedback
+          tone={run.pause_reason === "storage_error" ? "danger" : "warning"}
+          title={pauseLabel}
+          description={
+            run.pause_reason === "storage_error"
+              ? `${run.error_summary ? `${run.error_summary}. ` : ""}Fix the storage path before resuming.`
+              : run.error_summary ?? undefined
+          }
+        />
+      ) : run.error_summary ? (
+        <Feedback
+          tone={run.state === "failed" ? "danger" : "warning"}
+          title="Run error"
+          description={run.error_summary}
+        />
+      ) : null}
 
-        <Row gap="12" wrap fillWidth>
-          <CounterTile label="Queued" value={progress.queued} />
-          <CounterTile label="In flight" value={progress.in_flight} />
-          <CounterTile label="Done" value={progress.done} />
-          <CounterTile label="Failed" value={progress.failed} />
-          <CounterTile label="Skipped" value={progress.skipped} />
-          <CounterTile label="Excluded" value={progress.excluded} />
-          <CounterTile label="Active hosts" value={progress.active_hosts} />
-          <CounterTile
-            label="Pages/sec"
-            value={
-              progress.pages_per_second === null
-                ? "—"
-                : progress.pages_per_second.toFixed(1)
-            }
+      <OverviewWarnings run={run} config={config} />
+
+      <Row gap="12" wrap fillWidth>
+        <CounterTile label="Queued" value={progress.queued} />
+        <CounterTile label="In flight" value={progress.in_flight} />
+        <CounterTile label="Done" value={progress.done} />
+        <CounterTile label="Failed" value={progress.failed} />
+        <CounterTile label="Skipped" value={progress.skipped} />
+        <CounterTile label="Excluded" value={progress.excluded} />
+        <CounterTile label="Active hosts" value={progress.active_hosts} />
+        <CounterTile
+          label="Pages/sec"
+          value={
+            progress.pages_per_second === null
+              ? "—"
+              : progress.pages_per_second.toFixed(1)
+          }
+        />
+      </Row>
+
+      <Column fillWidth border radius="l" padding="16" gap="12">
+        <Text textVariant="label-strong-s">Output folder</Text>
+        <Text textVariant="body-default-s" style={{ overflowWrap: "anywhere" }}>
+          {run.output_dir}
+        </Text>
+        <Row gap="8" wrap>
+          <Button
+            variant="secondary"
+            prefixIcon="folder"
+            label="Open folder"
+            aria-label="Open folder"
+            loading={folderPending === "root"}
+            disabled={folderPending !== null}
+            onClick={() => {
+              void openFolder();
+            }}
+          />
+          <Button
+            variant="secondary"
+            prefixIcon="terminal"
+            label="Open logs"
+            aria-label="Open logs"
+            loading={folderPending === "logs"}
+            disabled={folderPending !== null}
+            onClick={() => {
+              void openFolder("logs");
+            }}
           />
         </Row>
-
-        <Column fillWidth border radius="l" padding="16" gap="12">
-          <Text textVariant="label-strong-s">Output folder</Text>
-          <Text textVariant="body-default-s" style={{ overflowWrap: "anywhere" }}>
-            {run.output_dir}
-          </Text>
-          <Row gap="8" wrap>
-            <Button
-              variant="secondary"
-              prefixIcon="folder"
-              label="Open folder"
-              aria-label="Open folder"
-              loading={folderPending === "root"}
-              disabled={folderPending !== null}
-              onClick={() => {
-                void openFolder();
-              }}
-            />
-            <Button
-              variant="secondary"
-              prefixIcon="terminal"
-              label="Open logs"
-              aria-label="Open logs"
-              loading={folderPending === "logs"}
-              disabled={folderPending !== null}
-              onClick={() => {
-                void openFolder("logs");
-              }}
-            />
-          </Row>
-        </Column>
-
-        <SnapshotSummary config={config} error={configError} />
-
-        <Column fillWidth gap="8">
-          <Heading as="h2" textVariant="display-strong-xs">
-            Log
-          </Heading>
-          <LogPanel
-            entries={logs}
-            onLoadOlder={() => {
-              void loadOlderLogs();
-            }}
-            hasOlder={hasOlderLogs}
-            loadingOlder={loadingOlder}
-            error={logError}
-          />
-        </Column>
       </Column>
+
+      <SnapshotSummary config={config} error={configError} />
+
+      <Column fillWidth gap="8">
+        <Heading as="h2" textVariant="display-strong-xs">
+          Log
+        </Heading>
+        <LogPanel
+          entries={logs}
+          onLoadOlder={() => {
+            void loadOlderLogs();
+          }}
+          hasOlder={hasOlderLogs}
+          loadingOlder={loadingOlder}
+          error={logError}
+        />
+      </Column>
+    </Column>
+  );
+
+  if (embedded) {
+    return content;
+  }
+
+  return (
+    <ViewShell
+      title="Run details"
+      description="Live progress, configuration snapshot, and run log."
+    >
+      {content}
     </ViewShell>
   );
 }

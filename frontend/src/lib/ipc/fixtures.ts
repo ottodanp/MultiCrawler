@@ -163,13 +163,13 @@ export const fixtureSiteInput = {
 } satisfies SiteInput;
 
 export const fixtureRunProgress = {
-  queued: 0,
-  in_flight: 0,
-  done: 19,
+  queued: 2,
+  in_flight: 1,
+  done: 14,
   failed: 1,
   skipped: 2,
   excluded: 1,
-  pages_per_second: null,
+  pages_per_second: 3.5,
   active_hosts: 2,
 } satisfies RunProgress;
 
@@ -189,12 +189,12 @@ export const fixtureRunSummary = {
   registrable_domain: fixtureSiteDocs.registrable_domain,
   output_dir:
     "C:\\Users\\demo\\Documents\\MultiCrawler\\example-test_20260115-120000_0193f0c0",
-  state: "completed",
+  state: "running",
   pause_reason: null,
   error_summary: null,
   created_at: FIXTURE_CREATED_AT,
   started_at: "2026-01-15T12:00:01.000Z",
-  finished_at: "2026-01-15T12:03:00.000Z",
+  finished_at: null,
   progress: fixtureRunProgress,
   pending_verification: null,
 } satisfies RunSummary;
@@ -234,9 +234,9 @@ export const fixtureBatchSummary = {
   created_at: FIXTURE_CREATED_AT,
   global_concurrency: fixtureAppSettings.global_concurrency,
   total_runs: 1,
-  active_runs: 0,
+  active_runs: 1,
   queued_runs: 0,
-  completed_runs: 1,
+  completed_runs: 0,
   failed_runs: 0,
   runs: [fixtureRunSummary],
 } satisfies BatchSummary;
@@ -283,8 +283,19 @@ export const fixtureLinkRow = {
   exclusion_reason: null,
 } satisfies LinkRow;
 
+export const fixtureLinkRowBlog = {
+  source_url: "https://docs.example.test/guide",
+  target_url: "https://blog.example.test/news",
+  anchor_text: "Blog",
+  kind: "link",
+  source_host: "docs.example.test",
+  target_host: "blog.example.test",
+  source_depth: 1,
+  exclusion_reason: null,
+} satisfies LinkRow;
+
 export const fixtureLinkPage = {
-  items: [fixtureLinkRow],
+  items: [fixtureLinkRow, fixtureLinkRowBlog],
   next_cursor: null,
 } satisfies LinkPage;
 
@@ -437,14 +448,14 @@ export const fixtureRunProgressEvent = {
   run_id: fixtureRunSummary.run_id,
   seq: 2,
   state: "running",
-  queued: 2,
-  in_flight: 1,
-  done: 14,
-  failed: 1,
-  skipped: 2,
-  excluded: 1,
-  pages_per_second: 3.5,
-  active_hosts: 2,
+  queued: fixtureRunProgress.queued,
+  in_flight: fixtureRunProgress.in_flight,
+  done: fixtureRunProgress.done,
+  failed: fixtureRunProgress.failed,
+  skipped: fixtureRunProgress.skipped,
+  excluded: fixtureRunProgress.excluded,
+  pages_per_second: fixtureRunProgress.pages_per_second,
+  active_hosts: fixtureRunProgress.active_hosts,
 } satisfies RunProgressEvent;
 
 export const fixtureRunLogEvent = {
