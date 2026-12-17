@@ -1,13 +1,13 @@
 # Current Project State — Read This First
 
-**Last updated:** 2026-12-17 (Stage 4 implementation started; crawler U10, client U6, frontend U7 in progress)
+**Last updated:** 2026-12-17 (Stage 4 U10 returned and under review; client U6/frontend U7 still in progress)
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
 **Fresh manager:** read [handover-for-new-manager.md](handover-for-new-manager.md), [orchestration-handbook.md](orchestration-handbook.md), and the [constitution](ai-software-development-constitution.md), then verify live state with the commands at the bottom.
 
 ## Right Now — Stage 4 Implementation In Progress
 
-Three DeepSeek V4.1 Flash implementation agents are running in parallel on the branch worktrees (one writer per branch, all synced to `main` `c0bd4cd`):
-- **crawler agent** (`ses_d7d5b77a4ffeUdRgkIU2udTjz4`): Stage 4 U10 session bridge, challenge handoff, browser-only fallback, schema v5/session persistence, opt-in real-browser session test.
+Three DeepSeek V4.1 Flash implementation agents were launched in parallel (one writer per branch, all synced to `main` `c0bd4cd`):
+- **crawler U10 returned** (`88a00e7`, branch `crawler`, pushed, clean): session bridge/challenge handoff/browser-only fallback, schema v5 (`origin_verification`, `session_state`), implemented `begin/complete/skip_verification`, 194 passed/3 ignored, ignored real-browser tests 3 passed (Chrome; one earlier combined run saw transient Stage 3 leftover-process failure that passed alone/final run). Independent read-only review now running; U11 (pause/resume/crash/storage recovery/concurrency) next.
 - **client agent** (`ses_d7d5b7799ffehGhoLH2A3vcIfG`): Stage 4 U6 batch launch/app-wide gate, pause/resume/cancel, startup reconciliation, shutdown hook, history/list_runs, DPAPI secret store + session commands, tests. Crawler pause/resume/verification are still stubs on current main; client tests blocked only by those may need a post-merge sync/rerun.
 - **frontend agent** (`ses_d7d5b7785ffea1sHdIBpEHWx8f`): Stage 4 U7 session settings/cookie import, shell-level verification alert/queue/dialog, run banner, event reducer, Stage 4 API/mocks/tests.
 
