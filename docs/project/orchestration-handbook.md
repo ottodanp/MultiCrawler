@@ -47,7 +47,7 @@ For every stage:
 6. **Integrate on `main`:** merge the reviewed branch commit into main, push, then run the full relevant suite on main. Sync other worktrees from main before their next stage.
 7. **Joint stage gate:** run the gate specified in the plans/stage contracts. For UI-observable behavior, use both automated tests and a real debug build/launch check where practical; record exactly what was and was not verified.
 8. **Live-site gate:** once crawling features for the stage are merged, run the bounded GeeksforGeeks smoke described in §8; never add live-network calls to automated test suites.
-9. **Update persistent docs before/after acceptance:** roadmap, decisions, known issues, README if commands/setup changed. A stage is not complete until docs match reality.
+9. **Update persistent docs before/after acceptance:** roadmap, decisions, known issues, README if commands/setup changed, and `docs/test-results/stage-N.md` with actual commands/results, review outcomes, live-smoke observations, and gate status. Use `docs/test-results/TEMPLATE.md`; never record unexecuted checks as passed. A stage is not complete until docs match reality.
 
 ### Independent review checklist
 

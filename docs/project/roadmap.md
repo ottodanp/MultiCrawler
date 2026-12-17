@@ -9,7 +9,8 @@ This is the persistent source of truth for project status, active work, blockers
 - Each stage ships one PR from each branch to `main`. A stage is complete only when all three stage changes are merged, the checks pass on `main`, and the stage gate is verified jointly.
 - Implementer agents work in isolated git worktrees. The orchestrator reviews the actual changes, runs checks, and resolves findings before merging; implementation and independent review stay separate.
 - Every submission is analysed critically before acceptance: identify material choices and deviations, test the evidence behind them, and require the submitter to defend any non-obvious decision. Challenge only consequential choices, not settled rules or style preferences; once a choice is shown deliberate and correct, accept it and avoid re-litigating or spiralling into unrelated rewrites.
-- Automated tests never depend on the public internet. Live-site smoke tests (such as GeeksforGeeks) are run explicitly by the orchestrator against a bounded scope and recorded here.
+- Automated tests never depend on the public internet. Live-site smoke tests (such as GeeksforGeeks) are run explicitly by the orchestrator against a bounded scope and recorded in [test-results](../test-results/README.md) and here.
+- Verification evidence is recorded per stage in [`docs/test-results/`](../test-results/README.md) using the template; update it whenever a branch submission is verified, a finding is resolved, or a gate/live smoke is run.
 - Decisions and unresolved issues are recorded in [decisions.md](decisions.md) and [known-issues.md](known-issues.md).
 
 ## Current Stage Summary

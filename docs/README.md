@@ -9,6 +9,7 @@ Use this directory as the persistent source of truth. Do not rely on chat histor
 | [Roadmap and Status](project/roadmap.md) | Current stage status, completed work, active/blocked tasks, and next steps. |
 | [Decision Log](project/decisions.md) | Important architectural and process decisions with rationale. |
 | [Known Issues, Risks, and Technical Debt](project/known-issues.md) | Open defects, accepted limitations, risks, assumptions, and planned gaps. |
+| [Test Results by Stage](test-results/README.md) | Verification evidence, executed commands/results, live-smoke records, and gate status for each stage (`stage-0.md` … `stage-5.md`). |
 | [Stage Contracts](architecture/stage-contracts.md) | Normative cross-branch interface: DTOs, commands, events, run lifecycle, output layout, `Crawler Crate API (v1)`. |
 | [Crawler Plan](plans/2026-12-16-2221-feat-crawler-engine-plan.md) | Crawler branch development plan (Stages 0–5, units U1–U12). |
 | [Client Plan](plans/2026-12-16-2221-feat-client-orchestration-plan.md) | Client/Tauri branch development plan (Stages 0–5, units U1–U8). |
