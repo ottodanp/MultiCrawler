@@ -62,6 +62,7 @@ export function LogPanel({
   // null means follow the newest entries; a number is the start index of an
   // explicitly paged window over retained loaded entries.
   const [windowStart, setWindowStart] = useState<number | null>(null);
+  const [scrollNonce, setScrollNonce] = useState(0);
   const followTailRef = useRef(true);
   const previousSeqsRef = useRef<Set<number>>(new Set());
   const previousMinSeqRef = useRef<number | null>(null);
@@ -135,6 +136,7 @@ export function LogPanel({
       followTailRef.current = false;
       setAtBottom(false);
       pendingScrollRef.current = "top";
+      setScrollNonce((current) => current + 1);
     } else if (addedOlder.length > 0) {
       const heightDelta = element.scrollHeight - previousScrollHeightRef.current;
       if (heightDelta > 0) {
@@ -168,7 +170,7 @@ export function LogPanel({
     pendingScrollRef.current = null;
     element.scrollTop = pending === "top" ? 0 : bottomScrollTop(element);
     previousScrollHeightRef.current = element.scrollHeight;
-  }, [visibleStart]);
+  }, [visibleStart, scrollNonce]);
 
   const handleScroll = () => {
     const element = scrollRef.current;
@@ -188,6 +190,7 @@ export function LogPanel({
 
   const jumpToLatest = () => {
     const element = scrollRef.current;
+    pendingScrollRef.current = null;
     followTailRef.current = true;
     setWindowStart(null);
     setAtBottom(true);
@@ -207,6 +210,7 @@ export function LogPanel({
   const showNewerLoaded = () => {
     const nextStart = Math.min(maxWindow, visibleStart + maxEntries);
     if (nextStart >= maxWindow) {
+      pendingScrollRef.current = null;
       setWindowStart(null);
       followTailRef.current = true;
       setAtBottom(true);

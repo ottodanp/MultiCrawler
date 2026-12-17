@@ -217,6 +217,34 @@ describe("LogPanel", () => {
     expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
   });
 
+  it("does not leave a latched scroll-to-top after consecutive older loads", () => {
+    scrollHeightValue = 300;
+    const api = new MockApi();
+    const newest = [entry(2), entry(3), entry(4), entry(5)];
+    const { rerender } = render(
+      panel(api, <LogPanel entries={newest} maxEntries={3} />),
+    );
+    rerender(
+      panel(api, <LogPanel entries={[entry(1), ...newest]} maxEntries={3} />),
+    );
+    expect(screen.getByText("line 1")).toBeTruthy();
+    // Second older page while already at visibleStart 0: windowStart is
+    // unchanged, so the scroll-to-top request must still be consumed.
+    rerender(
+      panel(
+        api,
+        <LogPanel entries={[entry(0), entry(1), ...newest]} maxEntries={3} />,
+      ),
+    );
+    const log = screen.getByRole("log");
+    expect(log.scrollTop).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: /Jump to latest/ }));
+    expect(log.scrollTop).toBe(200);
+    expect(screen.getByText("line 5")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+  });
+
   it("loads older pages through the Load older control", () => {
     const onLoadOlder = vi.fn();
     scrollHeightValue = 300;

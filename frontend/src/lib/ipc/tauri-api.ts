@@ -71,7 +71,6 @@ export class TauriApi implements MultiCrawlerApi {
       }
     };
 
-    const previous = this.stopActiveSubscription;
     try {
       // Keep the previous channel forwarding until the backend confirms the
       // replacement, so events cannot fall into a handshake gap.
@@ -87,6 +86,9 @@ export class TauriApi implements MultiCrawlerApi {
       stopThis();
       return stopThis;
     }
+    // Read the currently accepted channel after the await so concurrent
+    // successes always stop the channel that was actually active.
+    const previous = this.stopActiveSubscription;
     this.acceptedSubscriptionGeneration = generation;
     this.stopActiveSubscription = stopThis;
     if (previous !== null && previous !== stopThis) {

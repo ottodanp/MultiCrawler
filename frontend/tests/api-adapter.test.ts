@@ -439,6 +439,45 @@ describe("TauriApi", () => {
     expect(firstEvents).toEqual([fixtureEvents[0]]);
   });
 
+  it("stops an earlier concurrently accepted channel when a newer subscribe succeeds", async () => {
+    const api = new TauriApi();
+    const firstEvents: AppEvent[] = [];
+    const secondEvents: AppEvent[] = [];
+    let resolveFirst!: (value: null) => void;
+    let resolveSecond!: (value: null) => void;
+    tauri.invoke.mockImplementationOnce(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const pendingFirst = api.subscribeEvents((event) => {
+      firstEvents.push(event);
+    });
+    tauri.invoke.mockImplementationOnce(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    const pendingSecond = api.subscribeEvents((event) => {
+      secondEvents.push(event);
+    });
+    const firstChannel = tauri.channels[0];
+    const secondChannel = tauri.channels[1];
+
+    resolveFirst(null);
+    await pendingFirst;
+    resolveSecond(null);
+    const stopSecond = await pendingSecond;
+
+    firstChannel.onmessage(fixtureEvents[0]);
+    expect(firstEvents).toEqual([]);
+    secondChannel.onmessage(fixtureEvents[0]);
+    expect(secondEvents).toEqual([fixtureEvents[0]]);
+    stopSecond();
+  });
+
   it("keeps an earlier in-flight subscribe active when a newer subscribe fails", async () => {
     const api = new TauriApi();
     const firstEvents: AppEvent[] = [];

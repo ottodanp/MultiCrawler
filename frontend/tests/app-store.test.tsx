@@ -317,6 +317,48 @@ describe("AppStore bootstrap", () => {
     expect(fixtureAppInfo.schema_version).toBe(1);
   });
 
+  it("shows the retained-subscription banner when a resubscribe fails on a run route", async () => {
+    const api = new MockApi();
+    const originalSubscribe = api.subscribeEvents.bind(api);
+    let callCount = 0;
+    const subscribeSpy = vi
+      .spyOn(api, "subscribeEvents")
+      .mockImplementation((handler) => {
+        callCount += 1;
+        if (callCount === 2) {
+          return Promise.reject("Command subscribe_events not found");
+        }
+        return originalSubscribe(handler);
+      });
+    window.history.replaceState(
+      null,
+      "",
+      `#/runs/${fixtureRunIds.primary}/overview`,
+    );
+    render(
+      <Providers api={api}>
+        <AppShell />
+      </Providers>,
+    );
+
+    expect(
+      await screen.findByText("Live updates could not be refreshed"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/existing subscription remains active/),
+    ).toBeTruthy();
+
+    subscribeSpy.mockRestore();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry live updates" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Live updates could not be refreshed"),
+      ).toBeNull();
+    });
+  });
+
   it("exposes subscription failures and clears them after an awaited retry", async () => {
     const api = new MockApi();
     const subscribeSpy = vi
