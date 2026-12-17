@@ -1,0 +1,245 @@
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::Path;
+use std::task::{Context, Poll, Waker};
+
+use multicrawler_client_lib::commands::get_app_info;
+use serde_json::{Value, json};
+
+fn block_on_ready<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("get_app_info future should complete without yielding"),
+    }
+}
+
+fn config() -> Value {
+    serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json is valid JSON")
+}
+
+fn capability_documents() -> Vec<(String, Value)> {
+    let capabilities_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+    let mut documents = Vec::new();
+    for entry in std::fs::read_dir(&capabilities_dir).expect("capabilities directory exists") {
+        let path = entry.expect("capability entry is readable").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("capability file name is UTF-8")
+            .to_owned();
+        let raw = std::fs::read_to_string(&path).expect("capability file is readable");
+        let parsed: Value = serde_json::from_str(&raw).expect("capability file is valid JSON");
+        documents.push((name, parsed));
+    }
+    assert!(
+        !documents.is_empty(),
+        "at least one capability file must exist"
+    );
+    documents
+}
+
+fn manifest_commands(build_rs: &str) -> Vec<String> {
+    let marker = ".commands(&[";
+    let start = build_rs
+        .find(marker)
+        .expect("build.rs declares an explicit command manifest")
+        + marker.len();
+    let rest = &build_rs[start..];
+    let end = rest.find(']').expect("command manifest array is closed");
+    rest[..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("command manifest entry {entry:?} is a quoted string"))
+                .to_owned()
+        })
+        .collect()
+}
+
+fn allow_permission(command: &str) -> String {
+    format!("allow-{}", command.replace('_', "-"))
+}
+
+#[test]
+fn tauri_config_pins_the_shell_contract() {
+    let config = config();
+
+    assert_eq!(config["productName"], "MultiCrawler");
+    assert_eq!(config["identifier"], "com.ottodanp.multicrawler");
+
+    let build = &config["build"];
+    assert_eq!(build["frontendDist"], "../../frontend/out");
+    assert_eq!(build["devUrl"], "http://localhost:3000");
+
+    let before_dev = &build["beforeDevCommand"];
+    assert_eq!(before_dev["cwd"], "../../frontend");
+    let dev_script = before_dev["script"]
+        .as_str()
+        .expect("beforeDevCommand.script is a string");
+    assert!(
+        dev_script.contains("npm") && dev_script.contains("dev"),
+        "unexpected beforeDevCommand: {dev_script}"
+    );
+
+    let before_build = &build["beforeBuildCommand"];
+    assert_eq!(before_build["cwd"], "../../frontend");
+    let build_script = before_build["script"]
+        .as_str()
+        .expect("beforeBuildCommand.script is a string");
+    assert!(
+        build_script.contains("npm") && build_script.contains("run build"),
+        "beforeBuildCommand must target the frontend build script: {build_script}"
+    );
+
+    let windows = config["app"]["windows"]
+        .as_array()
+        .expect("app.windows is an array");
+    assert_eq!(windows.len(), 1, "the app declares exactly one main window");
+    let main_window = &windows[0];
+    assert_eq!(main_window["label"], "main");
+    assert_eq!(main_window["minWidth"], 1024);
+    assert_eq!(main_window["minHeight"], 700);
+    assert_eq!(config["app"]["withGlobalTauri"], false);
+
+    let csp = config["app"]["security"]["csp"]
+        .as_str()
+        .expect("a CSP string is configured");
+    assert!(
+        csp.contains("default-src 'self'"),
+        "CSP must start from self-only defaults: {csp}"
+    );
+    assert!(
+        !csp.contains("unsafe-eval"),
+        "CSP must not allow unsafe-eval: {csp}"
+    );
+
+    let bundle = &config["bundle"];
+    assert_eq!(bundle["targets"], json!(["nsis"]));
+    assert_eq!(
+        bundle["windows"]["webviewInstallMode"]["type"],
+        "offlineInstaller"
+    );
+    assert_eq!(bundle["windows"]["nsis"]["installMode"], "currentUser");
+
+    let icons = bundle["icon"].as_array().expect("bundle.icon is an array");
+    assert!(
+        !icons.is_empty(),
+        "bundle.icon must list placeholder app icons"
+    );
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for icon in icons {
+        let icon_path = manifest_dir.join(icon.as_str().expect("icon path is a string"));
+        assert!(
+            icon_path.is_file(),
+            "icon {} must exist",
+            icon_path.display()
+        );
+    }
+}
+
+#[test]
+fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
+    let build_rs = include_str!("../build.rs");
+    let commands = manifest_commands(build_rs);
+    assert_eq!(commands, vec!["get_app_info".to_owned()]);
+
+    let expected_permissions: BTreeSet<String> = std::iter::once("core:default".to_owned())
+        .chain(commands.iter().map(|command| allow_permission(command)))
+        .collect();
+
+    let documents = capability_documents();
+    assert!(
+        documents.iter().any(|(name, _)| name == "default.json"),
+        "capabilities/default.json must exist"
+    );
+
+    for (name, capability) in &documents {
+        assert_eq!(capability["identifier"], "default", "{name} identifier");
+        assert_eq!(
+            capability["windows"],
+            json!(["main"]),
+            "{name} binds only the main window"
+        );
+
+        let permissions: BTreeSet<String> = capability["permissions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} permissions must be an array"))
+            .iter()
+            .map(|permission| {
+                permission
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name} permissions must be strings"))
+                    .to_owned()
+            })
+            .collect();
+
+        assert!(
+            permissions.contains("core:default"),
+            "{name} must include core:default"
+        );
+        for command in &commands {
+            let allowed = allow_permission(command);
+            assert!(
+                permissions.contains(&allowed),
+                "{name} must include generated permission {allowed}"
+            );
+        }
+        assert_eq!(
+            permissions, expected_permissions,
+            "{name} must grant only core:default and manifest command permissions"
+        );
+
+        for permission in &permissions {
+            for forbidden in ["fs:", "shell:", "http:", "dialog:", "opener:", "updater:"] {
+                assert!(
+                    !permission.starts_with(forbidden),
+                    "{name} must not grant plugin permission {permission}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn single_instance_plugin_is_registered_first() {
+    let lib_rs = include_str!("../src/lib.rs");
+    let single_instance = lib_rs
+        .find("tauri_plugin_single_instance::init")
+        .expect("single-instance plugin is registered");
+    for other_plugin in ["tauri_plugin_dialog::init", "tauri_plugin_opener::init"] {
+        if let Some(position) = lib_rs.find(other_plugin) {
+            assert!(
+                single_instance < position,
+                "single-instance plugin must be registered before {other_plugin}"
+            );
+        }
+    }
+}
+
+#[test]
+fn get_app_info_returns_contract_versions_and_snake_case_fields() {
+    let info = block_on_ready(get_app_info());
+
+    assert!(!info.app_version.trim().is_empty());
+    assert_eq!(info.contract_version, 1);
+    assert_eq!(info.schema_version, 1);
+
+    let serialized = serde_json::to_value(&info).expect("AppInfo serializes");
+    assert_eq!(
+        serialized,
+        json!({
+            "app_version": info.app_version,
+            "contract_version": 1,
+            "schema_version": 1,
+        })
+    );
+}

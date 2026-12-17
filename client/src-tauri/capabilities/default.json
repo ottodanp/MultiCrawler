@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for the MultiCrawler main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-get-app-info"
+  ]
+}
