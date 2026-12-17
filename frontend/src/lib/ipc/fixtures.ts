@@ -66,7 +66,7 @@ export const fixturePatternSetIds = {
 export const fixtureAppInfo = {
   app_version: "0.1.0",
   contract_version: 1,
-  schema_version: 1,
+  schema_version: 2,
 } satisfies AppInfo;
 
 export const fixtureAppSettings = {

@@ -7,6 +7,7 @@ import {
   mapPatternSetBackendError,
 } from "@/features/patterns/PatternSetEditor";
 import { REGEX_INLINE_CASE_HELP } from "@/features/patterns/PatternRow";
+import { PatternSetList } from "@/features/patterns/PatternSetList";
 import { RunOverview } from "@/features/runs/RunOverview";
 import { PatternSetSelector } from "@/features/sites/PatternSetSelector";
 import { SiteEditor } from "@/features/sites/SiteEditor";
@@ -21,6 +22,12 @@ import {
 } from "@/lib/ipc/fixtures";
 import { MockApi } from "@/lib/ipc/mock-api";
 import type { PatternSet } from "@/lib/ipc/types";
+import { useAppStore } from "@/lib/store/app-store";
+
+function GatedPatternSetList() {
+  const { state } = useAppStore();
+  return state.loading ? <div>boot</div> : <PatternSetList />;
+}
 
 function renderAppAt(api: MockApi, hash: string) {
   window.history.replaceState(null, "", hash);
@@ -220,6 +227,56 @@ describe("Pattern sets", () => {
     expect(
       screen.getByRole("group", { name: fixturePatternSet.name }),
     ).toBeTruthy();
+  });
+
+  it("clears loading and shows the empty state when a pending mount fetch is invalidated by delete", async () => {
+    const api = new MockApi();
+    const disposable = await api.savePatternSet({
+      pattern_set_id: null,
+      name: "Disposable pending set",
+      patterns: [
+        { kind: "literal", pattern: "throwaway", case_sensitive: false },
+      ],
+    });
+    let resolveStale!: (sets: PatternSet[]) => void;
+    const stalePromise = new Promise<PatternSet[]>((resolve) => {
+      resolveStale = resolve;
+    });
+    let callCount = 0;
+    vi.spyOn(api, "listPatternSets").mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve([disposable]);
+      }
+      return stalePromise;
+    });
+    render(
+      <Providers api={api}>
+        <GatedPatternSetList />
+      </Providers>,
+    );
+
+    const row = await screen.findByRole("group", {
+      name: "Disposable pending set",
+    });
+    fireEvent.click(within(row).getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Delete pattern set" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("group", { name: "Disposable pending set" }),
+      ).toBeNull();
+    });
+    expect(screen.getByText("No pattern sets saved yet.")).toBeTruthy();
+    expect(screen.queryByText("Loading pattern sets…")).toBeNull();
+
+    await act(async () => {
+      resolveStale([disposable]);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(screen.getByText("No pattern sets saved yet.")).toBeTruthy();
+    expect(screen.queryByText("Loading pattern sets…")).toBeNull();
   });
 
   it("recovers from a pattern list load failure with Retry", async () => {
@@ -655,22 +712,37 @@ describe("PatternSetSelector resilience", () => {
       resolveSets = resolve;
     });
     vi.spyOn(api, "listPatternSets").mockImplementation(() => pending);
-    renderSelector(api);
+    renderSelector(api, [fixturePatternSetIds.sensitive]);
 
     expect(screen.getByText("Loading pattern sets…")).toBeTruthy();
     expect(
       screen.queryByText(/No pattern sets saved yet/),
+    ).toBeNull();
+    expect(
+      screen.getByText(
+        `Selected pattern set IDs: ${fixturePatternSetIds.sensitive}`,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText(/not found in the saved library/),
     ).toBeNull();
 
     await act(async () => {
       resolveSets([fixturePatternSet]);
     });
     const group = await screen.findByRole("group", { name: "Pattern sets" });
+    const chip = await within(group).findByRole("button", {
+      name: fixturePatternSet.name,
+    });
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
     expect(
-      await within(group).findByRole("button", {
-        name: fixturePatternSet.name,
-      }),
+      screen.getByText(
+        `Selected pattern sets: ${fixturePatternSet.name}`,
+      ),
     ).toBeTruthy();
+    expect(
+      screen.queryByText(/not found in the saved library/),
+    ).toBeNull();
   });
 
   it("shows a load failure instead of an authoritative empty list and recovers on Retry", async () => {
@@ -678,7 +750,7 @@ describe("PatternSetSelector resilience", () => {
     const listSpy = vi
       .spyOn(api, "listPatternSets")
       .mockRejectedValue(new Error("pattern backend offline"));
-    renderSelector(api);
+    renderSelector(api, [fixturePatternSetIds.sensitive]);
 
     expect(
       await screen.findByText("Could not load pattern sets"),
@@ -687,16 +759,28 @@ describe("PatternSetSelector resilience", () => {
     expect(
       screen.queryByText(/No pattern sets saved yet/),
     ).toBeNull();
+    expect(
+      screen.getByText(
+        `Selected pattern set IDs: ${fixturePatternSetIds.sensitive}`,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText(/not found in the saved library/),
+    ).toBeNull();
 
     listSpy.mockResolvedValue([fixturePatternSet]);
     fireEvent.click(
       screen.getByRole("button", { name: "Retry pattern sets" }),
     );
     const group = await screen.findByRole("group", { name: "Pattern sets" });
+    const chip = await within(group).findByRole("button", {
+      name: fixturePatternSet.name,
+    });
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
     expect(
-      await within(group).findByRole("button", {
-        name: fixturePatternSet.name,
-      }),
+      screen.getByText(
+        `Selected pattern sets: ${fixturePatternSet.name}`,
+      ),
     ).toBeTruthy();
     expect(screen.queryByText("pattern backend offline")).toBeNull();
   });

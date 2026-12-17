@@ -96,17 +96,21 @@ export function PatternSetSelector({
     }
   }
 
+  const canResolveSelection = !loading && !loadError;
   const selectedNames = patternSets
     .filter((set) => selectedIds.includes(set.pattern_set_id))
     .map((set) => set.name);
-  const unresolvedIds = selectedIds.filter(
-    (id) =>
-      !patternSets.some((set) => set.pattern_set_id === id),
-  );
+  const unresolvedIds = canResolveSelection
+    ? selectedIds.filter(
+        (id) => !patternSets.some((set) => set.pattern_set_id === id),
+      )
+    : [];
   const selectedSummary =
-    selectedIds.length > 0
-      ? `Selected pattern sets: ${[...selectedNames, ...unresolvedIds].join(", ")}`
-      : "No pattern sets selected; this site will not scan pages for flag matches.";
+    selectedIds.length === 0
+      ? "No pattern sets selected; this site will not scan pages for flag matches."
+      : canResolveSelection
+        ? `Selected pattern sets: ${[...selectedNames, ...unresolvedIds].join(", ")}`
+        : `Selected pattern set IDs: ${selectedIds.join(", ")}`;
 
   return (
     <Column fillWidth gap="12">
@@ -169,7 +173,7 @@ export function PatternSetSelector({
         {selectedSummary}
       </Text>
 
-      {!loading && unresolvedIds.length > 0 ? (
+      {canResolveSelection && unresolvedIds.length > 0 ? (
         <Text
           role="status"
           textVariant="body-default-xs"
