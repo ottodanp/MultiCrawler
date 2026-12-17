@@ -18,6 +18,7 @@ use crate::clock::now_timestamp;
 use crate::config::{RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
+use crate::metrics::RunMetrics;
 
 pub use queries::{
     ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
@@ -41,6 +42,7 @@ struct StoreInner {
     export_lock: tokio::sync::Mutex<()>,
     redaction_values: RwLock<Vec<String>>,
     short_redaction_values: RwLock<Vec<String>>,
+    metrics: RwLock<Option<Arc<RunMetrics>>>,
 }
 
 impl Drop for StoreInner {
@@ -129,6 +131,7 @@ impl Store {
                 export_lock: tokio::sync::Mutex::new(()),
                 redaction_values: RwLock::new(Vec::new()),
                 short_redaction_values: RwLock::new(Vec::new()),
+                metrics: RwLock::new(None),
             }),
         })
     }
@@ -750,9 +753,29 @@ impl Store {
         self.read(queries::load_run)
     }
 
+    /// Attach the live telemetry object for this run.
+    pub(crate) fn attach_metrics(&self, metrics: Arc<RunMetrics>) {
+        if let Ok(mut guard) = self.inner.metrics.write() {
+            *guard = Some(metrics);
+        }
+    }
+
+    /// Live telemetry object for this run, when attached.
+    pub(crate) fn metrics(&self) -> Option<Arc<RunMetrics>> {
+        self.inner
+            .metrics
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     /// Load the run snapshot with live counters.
     pub fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
-        self.read(queries::load_run_snapshot)
+        let mut snapshot = self.read(queries::load_run_snapshot)?;
+        if let Some(metrics) = self.metrics() {
+            metrics.apply_to_progress(&mut snapshot.progress);
+        }
+        Ok(snapshot)
     }
 
     /// Load the frozen configuration snapshot.

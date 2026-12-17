@@ -590,20 +590,35 @@ pub fn run_progress(conn: &Connection) -> Result<RunProgress, CrawlError> {
         excluded: excluded.max(0) as u64,
         pages_per_second: None,
         active_hosts: active_hosts.max(0) as u64,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     })
 }
 
 /// Build a run snapshot from the stored run row and live URL counters.
 pub fn load_run_snapshot(conn: &Connection) -> Result<RunSnapshot, CrawlError> {
+    load_run_snapshot_with_identity(conn).map(|(snapshot, _, _)| snapshot)
+}
+
+/// Build a run snapshot together with the persisted run identity used to look
+/// up in-process live telemetry.
+pub(crate) fn load_run_snapshot_with_identity(
+    conn: &Connection,
+) -> Result<(RunSnapshot, RunId, Timestamp), CrawlError> {
     let run = load_run(conn)?;
     let progress = run_progress(conn)?;
-    Ok(RunSnapshot {
-        state: run.state,
-        pause_reason: run.pause_reason,
-        error_summary: run.error_summary,
-        progress,
-        pending_verification: run.pending_verification,
-    })
+    Ok((
+        RunSnapshot {
+            state: run.state,
+            pause_reason: run.pause_reason,
+            error_summary: run.error_summary,
+            progress,
+            pending_verification: run.pending_verification,
+        },
+        run.run_id,
+        run.created_at,
+    ))
 }
 
 /// Initialize the singleton run row and queue the root URL.

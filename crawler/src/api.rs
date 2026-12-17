@@ -716,10 +716,19 @@ impl RunReader {
         })
     }
 
-    /// Return the persisted run snapshot.
+    /// Return the persisted run snapshot augmented with in-process live
+    /// telemetry when this process owns or recently ran the run.
     pub fn snapshot(&self) -> Result<RunSnapshot, CrawlError> {
         let connection = open_read_connection(&self.db_path)?;
-        queries::load_run_snapshot(&connection)
+        let (mut snapshot, run_id, created_at) =
+            queries::load_run_snapshot_with_identity(&connection)?;
+        crate::metrics::apply_run_metrics(
+            &self.run_dir,
+            &run_id,
+            &created_at,
+            &mut snapshot.progress,
+        );
+        Ok(snapshot)
     }
 
     /// Return the persisted configuration snapshot.
