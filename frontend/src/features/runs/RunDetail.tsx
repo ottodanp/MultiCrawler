@@ -27,10 +27,10 @@ import {
   useAppStore,
 } from "@/lib/store/app-store";
 import { combineLogEntries, isTerminalRunState } from "@/lib/store/event-reducer";
-import { CancelRunDialog } from "./CancelRunDialog";
 import { FilesTab } from "./FilesTab";
 import { FindingsTab } from "./FindingsTab";
 import { LinksTab } from "./LinksTab";
+import { RunControls } from "./RunControls";
 import { RunOverview } from "./RunOverview";
 import { RunTabs } from "./RunTabs";
 import { RUN_STATE_META } from "./run-state";
@@ -147,7 +147,6 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
   const go = navigate ?? defaultNavigate;
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
-  const [cancelOpen, setCancelOpen] = useState(false);
 
   const activeTab: RunTab = (RUN_TABS as readonly string[]).includes(tab)
     ? tab
@@ -274,14 +273,17 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
             </Text>
           </Column>
           <Row gap="8" vertical="center">
-            <Button
-              variant="secondary"
-              tone="danger"
-              label="Cancel run"
-              aria-label="Cancel run"
-              disabled={!run || isTerminal}
-              onClick={() => setCancelOpen(true)}
-            />
+            {run && !isTerminal ? (
+              <RunControls run={run} showPauseReason={false} />
+            ) : (
+              <Button
+                variant="secondary"
+                tone="danger"
+                label="Cancel run"
+                aria-label="Cancel run"
+                disabled
+              />
+            )}
           </Row>
         </Row>
 
@@ -332,13 +334,6 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
         </Tabs>
       </Column>
 
-      {cancelOpen ? (
-        <CancelRunDialog
-          runId={runId}
-          open
-          onClose={() => setCancelOpen(false)}
-        />
-      ) : null}
     </ViewShell>
   );
 }

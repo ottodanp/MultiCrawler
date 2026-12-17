@@ -53,6 +53,7 @@ export const fixtureSiteIds = {
 export const fixtureRunIds = {
   primary: "0193f0c0-0000-7000-8000-000000000201",
   completed: "0193f0c0-0000-7000-8000-000000000202",
+  interrupted: "0193f0c0-0000-7000-8000-000000000203",
 } as const;
 
 export const fixtureBatchIds = {
@@ -197,6 +198,25 @@ export const fixtureRunSummary = {
   finished_at: null,
   progress: fixtureRunProgress,
   pending_verification: null,
+} satisfies RunSummary;
+
+export const fixtureInterruptedRun = {
+  ...fixtureRunSummary,
+  run_id: fixtureRunIds.interrupted,
+  batch_id: "0193f0c0-0000-7000-8000-000000000303",
+  state: "interrupted",
+  progress: {
+    queued: 2,
+    in_flight: 0,
+    done: 5,
+    failed: 0,
+    skipped: 1,
+    excluded: 0,
+    pages_per_second: null,
+    active_hosts: 1,
+  },
+  output_dir:
+    "C:\\Users\\demo\\Documents\\MultiCrawler\\example-test_20260115-120000_interrupted",
 } satisfies RunSummary;
 
 export const fixtureRunConfigSnapshot = {
