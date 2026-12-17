@@ -32,14 +32,21 @@ static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Builds and runs the MultiCrawler application.
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Debug/test handle: lets an isolated automated instance run alongside a
+    // user's open app. Release builds always enforce single-instance.
+    let allow_test_instance =
+        cfg!(debug_assertions) && std::env::var_os("MULTICRAWLER_TEST_INSTANCE").is_some();
+    if !allow_test_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {

@@ -80,6 +80,12 @@ The debug build uses the production frontend export and the production CSP;
 it is the binary used for the Stage 1-4 desktop smoke. The release build adds
 the NSIS installer.
 
+Debug-only automation handle: setting `MULTICRAWLER_TEST_INSTANCE=1` skips the
+single-instance plugin so an isolated automated test instance can run alongside
+a user's open app. Release builds ignore this environment variable and always
+enforce single-instance. See `scripts/usage-smoke.ps1` and the root README for
+the Windows UI Automation usage smoke test.
+
 ## Architecture
 
 - `src-tauri/src/lib.rs`: Tauri builder, plugin registration, managed

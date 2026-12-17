@@ -22,14 +22,21 @@ function SummaryTile({
   value,
   title,
   valueId,
+  tileId,
+  groupLabel,
 }: {
   label: string;
   value: string | number;
   title?: string;
   valueId?: string;
+  tileId?: string;
+  groupLabel?: string;
 }) {
   return (
     <Column
+      id={tileId}
+      role={tileId ? "group" : undefined}
+      aria-label={tileId ? (groupLabel ?? `${label}: ${value}`) : undefined}
       flex={1}
       minWidth="10rem"
       background="page"
@@ -65,6 +72,7 @@ export function Dashboard({ navigate }: DashboardProps) {
       ),
     [state.sessionDownloadedBytes],
   );
+  const sessionDownloadedFormatted = formatBytes(sessionDownloadedTotal);
   const downloadedTitle =
     "Decoded HTTP response bodies fetched by the crawler this app session; browser-rendered document and asset traffic is excluded.";
 
@@ -91,9 +99,11 @@ export function Dashboard({ navigate }: DashboardProps) {
         <SummaryTile label="Runs" value={state.runs.length} />
         <SummaryTile
           label="Downloaded this session"
-          value={formatBytes(sessionDownloadedTotal)}
+          value={sessionDownloadedFormatted}
           title={downloadedTitle}
           valueId="mc-dashboard-downloaded-value"
+          tileId="mc-dashboard-downloaded-tile"
+          groupLabel={`Downloaded this session: ${sessionDownloadedFormatted}`}
         />
         <SummaryTile
           label="Contract"

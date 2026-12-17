@@ -47,7 +47,7 @@ Run `check:export` after `build`; it inspects the existing export and does not b
 Stable HTML `id` attributes are provided for Windows UI Automation smoke scripts (UIA maps HTML `id` to `AutomationId`). Existing `site-*`, `settings-global-concurrency`, `history-state-filter`, `history-host-filter`, `chart-run-chooser`, and `batch-global-concurrency` ids remain. Added handles:
 
 - Shell: `mc-nav-dashboard`, `mc-nav-active`, `mc-nav-sites`, `mc-nav-patterns`, `mc-nav-history`, `mc-nav-settings`, `mc-verification-alert`, `mc-active-runs-status`.
-- Dashboard/batch: `mc-dashboard-downloaded-value` (span around formatted bytes), `mc-batch-site-<site_id>`, `mc-batch-start`.
+- Dashboard/batch: `mc-dashboard-downloaded-tile` (UIA-visible group whose accessible name is `Downloaded this session: <value>`), `mc-dashboard-downloaded-value` (span around formatted bytes), `mc-batch-site-<site_id>`, `mc-batch-start`.
 - Sites/patterns/settings: `mc-site-new`, `mc-site-edit-<site_id>`, `mc-site-delete-<site_id>`, `mc-site-save`, `mc-site-start-run`, `mc-site-back`, `mc-pattern-select-<pattern_set_id>`, `mc-pattern-new`, `mc-pattern-name`, `mc-pattern-add`, `mc-pattern-save`, `mc-pattern-cancel`, per-row `mc-pattern-text-<index>`, `mc-pattern-kind-<index>` (group containing `mc-pattern-kind-<index>-literal`/`-regex`), `mc-pattern-case-<index>`, `mc-pattern-remove-<index>`, `mc-settings-save`, `mc-settings-output-root`.
 - History/active runs: `mc-history-chart-<run_id>`, `mc-active-run-<run_id>`, `mc-active-run-open-<run_id>`.
 - Run Details/chart: `mc-chart-fullscreen-open`, `mc-chart-include-external`, `mc-chart-canvas`, `mc-chart-pages-table`, `mc-chart-links-table`, `mc-chart-fullscreen-header`, `mc-chart-fullscreen-exit`, `mc-chart-fullscreen-retry`.

@@ -46,6 +46,11 @@ describe("automation handles (stable DOM ids)", () => {
     expect(
       document.getElementById("mc-dashboard-downloaded-value")?.textContent,
     ).toBe("0 B");
+    expect(
+      document
+        .getElementById("mc-dashboard-downloaded-tile")
+        ?.getAttribute("aria-label"),
+    ).toBe("Downloaded this session: 0 B");
     expect(document.getElementById("mc-batch-start")).toBeTruthy();
     expect(
       document.getElementById(`mc-batch-site-${fixtureSiteDocs.site_id}`),

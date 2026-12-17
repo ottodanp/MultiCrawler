@@ -498,10 +498,7 @@ async fn begin_complete_attempt_two_and_resumed_flow_with_no_secret_leak() {
         .expect("begin verification");
     let launches = gateway.launch_calls();
     assert_eq!(launches.len(), 1);
-    assert_eq!(
-        launches[0].origin.as_str(),
-        format!("http://{host}:{port}/")
-    );
+    assert_eq!(launches[0].url.as_str(), format!("http://{host}:{port}/"));
     assert!(launches[0].headful);
     assert_eq!(
         launches[0]
