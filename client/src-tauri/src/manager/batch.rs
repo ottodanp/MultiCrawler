@@ -269,31 +269,46 @@ impl RunManager {
     ) -> Result<StartBatchResult, CmdError> {
         // A saved domain with any non-terminal app-DB row blocks launch unless
         // its still-live handle reports a terminal snapshot that has not yet
-        // been mirrored.
+        // been mirrored. A monitor commits the terminal app-DB snapshot before
+        // removing its active entry, so when no active handle remains we must
+        // re-read the stored row: it only blocks if the persisted state is
+        // still non-terminal (for example a paused/interrupted run with no
+        // live supervisor). Re-query if a listed row vanished between the
+        // scan and re-read so a terminal transition racing the scan cannot
+        // produce a false `domain_in_use`.
         for resolved in &resolved_sites {
-            let blocking_run_ids = self
-                .inner
-                .db
-                .non_terminal_run_ids_for_domain(&resolved.site.registrable_domain)
-                .await?;
-            for blocking_id in blocking_run_ids {
-                let handle = self.active_handle(&blocking_id);
-                match handle {
-                    Some(handle) => {
-                        let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
-                        if !snapshot.state.is_terminal() {
-                            return Err(domain_in_use_error(
-                                &resolved.site.registrable_domain,
-                                domain_error_field,
-                            ));
+            loop {
+                let blocking_run_ids = self
+                    .inner
+                    .db
+                    .non_terminal_run_ids_for_domain(&resolved.site.registrable_domain)
+                    .await?;
+                let mut requery = false;
+                for blocking_id in blocking_run_ids {
+                    match self.active_handle(&blocking_id) {
+                        Some(handle) => {
+                            let snapshot = handle.snapshot().await.map_err(CmdError::from)?;
+                            if !snapshot.state.is_terminal() {
+                                return Err(domain_in_use_error(
+                                    &resolved.site.registrable_domain,
+                                    domain_error_field,
+                                ));
+                            }
                         }
+                        None => match self.inner.db.get_run(&blocking_id).await? {
+                            Some(stored) if stored.state.is_terminal() => {}
+                            Some(_) => {
+                                return Err(domain_in_use_error(
+                                    &resolved.site.registrable_domain,
+                                    domain_error_field,
+                                ));
+                            }
+                            None => requery = true,
+                        },
                     }
-                    None => {
-                        return Err(domain_in_use_error(
-                            &resolved.site.registrable_domain,
-                            domain_error_field,
-                        ));
-                    }
+                }
+                if !requery {
+                    break;
                 }
             }
         }

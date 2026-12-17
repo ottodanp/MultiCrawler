@@ -629,6 +629,307 @@ async fn batch_output_root_override_requires_approval_and_does_not_change_settin
 }
 
 #[tokio::test]
+async fn immediate_restart_after_terminal_overlay_does_not_report_domain_in_use() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "one.terminalrace.test";
+    override_hosts(&server, &[host]);
+    server.set_page(host, "/", "<html>terminal race</html>");
+    let temp = TempDir::new("batch-terminal-race");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+    let site = manager
+        .db()
+        .save_site(http_site("Terminal Race", host, port, "/"))
+        .await
+        .expect("save site");
+    for iteration in 0..40 {
+        let started = manager
+            .start_batch(StartBatchRequest {
+                site_ids: vec![site.site_id.clone()],
+                global_concurrency: None,
+                output_root: None,
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("iteration {iteration}: immediate restart rejected: {error:?}")
+            });
+        assert_eq!(started.runs.len(), 1);
+        let final_run = wait_for_terminal(manager, &started.runs[0].run_id).await;
+        assert_eq!(
+            final_run.state,
+            RunState::Completed,
+            "iteration {iteration} run must complete"
+        );
+    }
+}
+
+#[tokio::test]
+async fn domain_conflict_rules_stay_strict_across_terminal_untracked_and_duplicate_states() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let terminal_hosts = [
+        "one.completedterminal.test",
+        "one.errorterminal.test",
+        "one.cancelledterminal.test",
+        "one.failedterminal.test",
+    ];
+    let active_host = "one.activeconflict.test";
+    let sibling_host = "two.activeconflict.test";
+    let duplicate_hosts = ["one.dupbatch.test", "two.dupbatch.test"];
+    let all_hosts = [
+        terminal_hosts[0],
+        terminal_hosts[1],
+        terminal_hosts[2],
+        terminal_hosts[3],
+        active_host,
+        sibling_host,
+        duplicate_hosts[0],
+        duplicate_hosts[1],
+    ];
+    override_hosts(&server, &all_hosts);
+    for host in &all_hosts {
+        server.set_page(host, "/", "<html>ok</html>");
+    }
+    server.set_page_with_delay(
+        active_host,
+        "/",
+        "<html>slow active</html>",
+        Duration::from_millis(600),
+    );
+    let temp = TempDir::new("batch-conflict-rules");
+    let fixture = setup_manager(&temp).await;
+    let manager = &fixture.manager;
+
+    // Completed, completed-with-errors, cancelled, and failed persisted rows
+    // for each domain are terminal and must not block a new batch.
+    let terminal_states = [
+        RunState::Completed,
+        RunState::CompletedWithErrors,
+        RunState::Cancelled,
+        RunState::Failed,
+    ];
+    let mut terminal_sites = Vec::new();
+    let mut terminal_records = Vec::new();
+    let mut terminal_run_ids = Vec::new();
+    let terminal_batch_id = Uuid::now_v7().to_string();
+    for (index, host) in terminal_hosts.iter().enumerate() {
+        let site = manager
+            .db()
+            .save_site(http_site(&format!("Terminal {index}"), host, port, "/"))
+            .await
+            .expect("save terminal site");
+        let run_id = Uuid::now_v7().to_string();
+        let dir = temp.join(&format!("seed-terminal-{index}"));
+        terminal_records.push(seeded_record(
+            &run_id,
+            &terminal_batch_id,
+            &site.site_id,
+            host,
+            &dir,
+            "2026-12-17T00:00:00.000Z",
+        ));
+        terminal_run_ids.push(run_id);
+        terminal_sites.push(site);
+    }
+    manager
+        .db()
+        .insert_batch(NewBatchRecord {
+            batch_id: terminal_batch_id,
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            global_concurrency: 8,
+            update_global_concurrency: None,
+            runs: terminal_records,
+        })
+        .await
+        .expect("insert terminal rows");
+    for (index, state) in terminal_states.iter().enumerate() {
+        manager
+            .db()
+            .sync_run_snapshot(
+                &terminal_run_ids[index],
+                RunSnapshot {
+                    state: *state,
+                    pause_reason: None,
+                    error_summary: None,
+                    progress: RunProgress::default(),
+                    pending_verification: None,
+                },
+                "2026-12-17T00:00:01.000Z",
+            )
+            .await
+            .expect("seed terminal state");
+    }
+    let started = manager
+        .start_batch(StartBatchRequest {
+            site_ids: terminal_sites
+                .iter()
+                .map(|site| site.site_id.clone())
+                .collect(),
+            global_concurrency: None,
+            output_root: None,
+        })
+        .await
+        .expect("terminal states for every domain must not block launch");
+    assert_eq!(started.runs.len(), terminal_states.len());
+    for run in &started.runs {
+        let final_run = wait_for_terminal(manager, &run.run_id).await;
+        assert_eq!(final_run.state, RunState::Completed);
+    }
+
+    // Non-terminal rows with no active handle (untracked queued/running/
+    // awaiting/paused/interrupted) remain strictly blocking.
+    let untracked_states = [
+        ("one.queueduntracked.test", RunState::Queued, None),
+        ("one.runninguntracked.test", RunState::Running, None),
+        (
+            "one.awaitinguntracked.test",
+            RunState::AwaitingVerification,
+            None,
+        ),
+        (
+            "one.pauseduntracked.test",
+            RunState::Paused,
+            Some(PauseReason::User),
+        ),
+        ("one.interrupteduntracked.test", RunState::Interrupted, None),
+    ];
+    for (index, (host, state, reason)) in untracked_states.iter().enumerate() {
+        let site = manager
+            .db()
+            .save_site(http_site(&format!("Untracked {index}"), host, port, "/"))
+            .await
+            .expect("save untracked site");
+        let batch_id = Uuid::now_v7().to_string();
+        let run_id = Uuid::now_v7().to_string();
+        let dir = temp.join(&format!("seed-untracked-{index}"));
+        manager
+            .db()
+            .insert_run_with_batch(seeded_record(
+                &run_id,
+                &batch_id,
+                &site.site_id,
+                host,
+                &dir,
+                "2026-12-17T00:00:00.000Z",
+            ))
+            .await
+            .expect("insert untracked row");
+        manager
+            .db()
+            .sync_run_snapshot(
+                &run_id,
+                RunSnapshot {
+                    state: *state,
+                    pause_reason: *reason,
+                    error_summary: None,
+                    progress: RunProgress::default(),
+                    pending_verification: None,
+                },
+                "2026-12-17T00:00:01.000Z",
+            )
+            .await
+            .expect("seed untracked non-terminal state");
+        let batches_before = query_count(&fixture.db_path, "batches");
+        let runs_before = query_count(&fixture.db_path, "runs");
+        let error = manager
+            .start_run(StartRunRequest {
+                site_id: site.site_id.clone(),
+                ..StartRunRequest::default()
+            })
+            .await
+            .expect_err("untracked non-terminal state must block launch");
+        assert_eq!(error.code, "domain_in_use", "state {state:?}: {error:?}");
+        assert_eq!(error.field.as_deref(), Some("site_id"));
+        assert_eq!(query_count(&fixture.db_path, "batches"), batches_before);
+        assert_eq!(query_count(&fixture.db_path, "runs"), runs_before);
+    }
+
+    // Duplicate registrable domains inside one batch remain rejected.
+    let duplicate_a = manager
+        .db()
+        .save_site(http_site("Dup A", duplicate_hosts[0], port, "/"))
+        .await
+        .expect("save duplicate site A");
+    let duplicate_b = manager
+        .db()
+        .save_site(http_site("Dup B", duplicate_hosts[1], port, "/"))
+        .await
+        .expect("save duplicate site B");
+    let batches_before = query_count(&fixture.db_path, "batches");
+    let runs_before = query_count(&fixture.db_path, "runs");
+    let duplicate = manager
+        .start_batch(StartBatchRequest {
+            site_ids: vec![duplicate_a.site_id.clone(), duplicate_b.site_id.clone()],
+            global_concurrency: None,
+            output_root: None,
+        })
+        .await
+        .expect_err("duplicate registrable domain in same batch rejected");
+    assert_eq!(duplicate.code, "domain_in_use");
+    assert_eq!(duplicate.field.as_deref(), Some("site_ids"));
+    assert_eq!(query_count(&fixture.db_path, "batches"), batches_before);
+    assert_eq!(query_count(&fixture.db_path, "runs"), runs_before);
+
+    // Concurrent start_run/start_batch calls while a domain is active both
+    // reject; once that run reaches terminal, the same domain is allowed.
+    let active_site = manager
+        .db()
+        .save_site(http_site("Active Conflict", active_host, port, "/"))
+        .await
+        .expect("save active site");
+    let sibling_site = manager
+        .db()
+        .save_site(http_site("Sibling Conflict", sibling_host, port, "/"))
+        .await
+        .expect("save sibling site");
+    let active_started = manager
+        .start_run(StartRunRequest {
+            site_id: active_site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start active run");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.requests_for_host(active_host).is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active run request not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (concurrent_run, concurrent_batch) = tokio::join!(
+        manager.start_run(StartRunRequest {
+            site_id: sibling_site.site_id.clone(),
+            ..StartRunRequest::default()
+        }),
+        manager.start_batch(StartBatchRequest {
+            site_ids: vec![sibling_site.site_id.clone()],
+            global_concurrency: None,
+            output_root: None,
+        }),
+    );
+    let run_error = concurrent_run.expect_err("concurrent start_run rejected");
+    assert_eq!(run_error.code, "domain_in_use");
+    assert_eq!(run_error.field.as_deref(), Some("site_id"));
+    let batch_error = concurrent_batch.expect_err("concurrent start_batch rejected");
+    assert_eq!(batch_error.code, "domain_in_use");
+    assert_eq!(batch_error.field.as_deref(), Some("site_ids"));
+    let active_final = wait_for_terminal(manager, &active_started.run.run_id).await;
+    assert_eq!(active_final.state, RunState::Completed);
+    let sibling_started = manager
+        .start_batch(StartBatchRequest {
+            site_ids: vec![sibling_site.site_id.clone()],
+            global_concurrency: None,
+            output_root: None,
+        })
+        .await
+        .expect("same domain allowed after active run reaches terminal");
+    let sibling_final = wait_for_terminal(manager, &sibling_started.runs[0].run_id).await;
+    assert_eq!(sibling_final.state, RunState::Completed);
+}
+
+#[tokio::test]
 async fn batch_launch_rolls_back_rows_directories_gate_and_setting_on_supervisor_failure() {
     let server = TestServer::start().await;
     let port = server.addr().port();
