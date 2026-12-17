@@ -10,7 +10,7 @@ import {
   Text,
   useToast,
 } from "@once-ui-system/core";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ViewShell } from "@/components/view-shell";
 import { LogPanel } from "@/features/logs/LogPanel";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
@@ -19,7 +19,8 @@ import type {
   RunConfigSnapshot,
 } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
-import { describeError, selectRunLogs, useAppStore } from "@/lib/store/app-store";
+import { describeError, useAppStore } from "@/lib/store/app-store";
+import { combineLogEntries } from "@/lib/store/event-reducer";
 import { OverviewWarnings } from "./OverviewWarnings";
 import { pauseReasonLabel, RUN_STATE_META, scopeLabel } from "./run-state";
 
@@ -242,7 +243,12 @@ export function RunOverview({
 
   const run = state.runs.find((candidate) => candidate.run_id === runId) ?? null;
   const config = state.runConfigs[runId] ?? null;
-  const logs = selectRunLogs(state, runId);
+  const fetchedLogs = state.runFetchedLogs[runId];
+  const liveLogs = state.runLogs[runId];
+  const logs = useMemo(
+    () => combineLogEntries(fetchedLogs ?? [], liveLogs ?? []),
+    [fetchedLogs, liveLogs],
+  );
   const nextLogCursor = state.runLogCursors[runId] ?? null;
   const hasOlderLogs = nextLogCursor !== null;
 
@@ -267,6 +273,7 @@ export function RunOverview({
         runId,
         items: page.items,
         nextCursor: page.next_cursor,
+        older: true,
       });
     } catch (error: unknown) {
       setLogError(describeError(error));

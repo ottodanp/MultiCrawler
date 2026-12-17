@@ -10,8 +10,8 @@ export interface EventReducerState {
 }
 
 /**
- * Merges log entries by ascending seq, keeping the newest `capacity` entries.
- * Used for both live `run_log` batches and older pages prepended by LogPanel.
+ * Merges live `run_log` batches by ascending seq, keeping the newest
+ * `capacity` entries in the bounded live event ring.
  */
 export function mergeLogEntries(
   existing: readonly LogEntry[],

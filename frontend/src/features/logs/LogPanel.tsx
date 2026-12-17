@@ -68,6 +68,7 @@ export function LogPanel({
   const previousMaxSeqRef = useRef<number | null>(null);
   const previousScrollHeightRef = useRef(0);
   const initializedRef = useRef(false);
+  const pendingScrollRef = useRef<"top" | "bottom" | null>(null);
 
   const totalEntries = entries.length;
   const maxWindow = Math.max(0, totalEntries - maxEntries);
@@ -122,14 +123,18 @@ export function LogPanel({
         : added.filter((entry) => entry.seq > previousMax);
 
     if (addedOlder.length > 0 && totalEntries > maxEntries) {
-      // Keep the newly loaded older page visible instead of letting the
-      // newest-500 window silently discard it.
+      // Jump to the newly loaded older window instead of letting the
+      // newest-500 window silently discard it, and stop auto-following the
+      // hidden tail while that older window is displayed.
       setWindowStart(
         Math.min(
           Math.max(0, totalEntries - maxEntries),
           Math.max(0, addedOlder.length - maxEntries),
         ),
       );
+      followTailRef.current = false;
+      setAtBottom(false);
+      pendingScrollRef.current = "top";
     } else if (addedOlder.length > 0) {
       const heightDelta = element.scrollHeight - previousScrollHeightRef.current;
       if (heightDelta > 0) {
@@ -153,6 +158,17 @@ export function LogPanel({
     previousMaxSeqRef.current = entries.at(-1)?.seq ?? null;
     previousScrollHeightRef.current = element.scrollHeight;
   }, [entries, maxEntries, totalEntries]);
+
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    const element = scrollRef.current;
+    if (pending === null || !element) {
+      return;
+    }
+    pendingScrollRef.current = null;
+    element.scrollTop = pending === "top" ? 0 : bottomScrollTop(element);
+    previousScrollHeightRef.current = element.scrollHeight;
+  }, [visibleStart]);
 
   const handleScroll = () => {
     const element = scrollRef.current;
@@ -193,9 +209,12 @@ export function LogPanel({
     if (nextStart >= maxWindow) {
       setWindowStart(null);
       followTailRef.current = true;
+      setAtBottom(true);
+      setPendingNewLines(0);
       const element = scrollRef.current;
       if (element) {
         element.scrollTop = bottomScrollTop(element);
+        previousScrollHeightRef.current = element.scrollHeight;
       }
     } else {
       followTailRef.current = false;

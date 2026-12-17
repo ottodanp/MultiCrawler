@@ -439,6 +439,36 @@ describe("TauriApi", () => {
     expect(firstEvents).toEqual([fixtureEvents[0]]);
   });
 
+  it("keeps an earlier in-flight subscribe active when a newer subscribe fails", async () => {
+    const api = new TauriApi();
+    const firstEvents: AppEvent[] = [];
+    const failedEvents: AppEvent[] = [];
+    let resolveFirst!: (value: null) => void;
+    tauri.invoke.mockImplementationOnce(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const pendingFirst = api.subscribeEvents((event) => {
+      firstEvents.push(event);
+    });
+    tauri.invoke.mockRejectedValueOnce("Command subscribe_events not found");
+    await expect(
+      api.subscribeEvents((event) => {
+        failedEvents.push(event);
+      }),
+    ).rejects.toBe("Command subscribe_events not found");
+
+    resolveFirst(null);
+    const stopFirst = await pendingFirst;
+    tauri.channels[0].onmessage(fixtureEvents[0]);
+    tauri.channels[1].onmessage(fixtureEvents[0]);
+    expect(firstEvents).toEqual([fixtureEvents[0]]);
+    expect(failedEvents).toEqual([]);
+    stopFirst();
+  });
+
   it("stops forwarding after the active subscription unsubscribes", async () => {
     const api = new TauriApi();
     const events: AppEvent[] = [];

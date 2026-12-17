@@ -304,8 +304,16 @@ export function AppShell() {
               <Column gap="8" fillWidth>
                 <Feedback
                   tone="warning"
-                  title="Live updates are unavailable"
-                  description={`${state.subscriptionError}. Commands still work; resubscribe to restore live updates.`}
+                  title={
+                    state.subscriptionRetained
+                      ? "Live updates could not be refreshed"
+                      : "Live updates are unavailable"
+                  }
+                  description={
+                    state.subscriptionRetained
+                      ? `${state.subscriptionError}. The existing subscription remains active.`
+                      : `${state.subscriptionError}. Commands still work; resubscribe to restore live updates.`
+                  }
                 />
                 <Row>
                   <Button

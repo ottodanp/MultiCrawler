@@ -39,6 +39,7 @@ export interface AppStoreState extends EventReducerState {
   loading: boolean;
   error: string | null;
   subscriptionError: string | null;
+  subscriptionRetained: boolean;
   lastEvent: AppEvent | null;
   runSeq: Record<string, number>;
   /** Bounded live ring of `run_log` event entries (newest 500). */
@@ -60,6 +61,7 @@ export const initialAppStoreState: AppStoreState = {
   loading: true,
   error: null,
   subscriptionError: null,
+  subscriptionRetained: false,
   lastEvent: null,
   runSeq: {},
   runLogs: {},
@@ -81,7 +83,7 @@ export type AppStoreAction =
       runs: RunSummary[];
     }
   | { type: "load_failed"; message: string }
-  | { type: "subscription_failed"; message: string }
+  | { type: "subscription_failed"; message: string; retained: boolean }
   | { type: "subscription_succeeded" }
   | { type: "event_received"; event: AppEvent }
   | { type: "site_saved"; site: SiteSummary }
@@ -93,6 +95,8 @@ export type AppStoreAction =
       runId: string;
       items: LogEntry[];
       nextCursor: string | null;
+      /** True when this page was fetched via a cursor (older than the newest page). */
+      older?: boolean;
     }
   | { type: "host_excluded"; runId: string; host: string };
 
@@ -137,11 +141,15 @@ export function appStoreReducer(
     case "load_failed":
       return { ...state, loading: false, error: action.message };
     case "subscription_failed":
-      return { ...state, subscriptionError: action.message };
+      return {
+        ...state,
+        subscriptionError: action.message,
+        subscriptionRetained: action.retained,
+      };
     case "subscription_succeeded":
-      return state.subscriptionError === null
+      return state.subscriptionError === null && !state.subscriptionRetained
         ? state
-        : { ...state, subscriptionError: null };
+        : { ...state, subscriptionError: null, subscriptionRetained: false };
     case "event_received": {
       const applied = applyAppEvent(state, action.event);
       if (applied === state) {
@@ -184,13 +192,19 @@ export function appStoreReducer(
     case "run_log_page_loaded": {
       const existing = state.runFetchedLogs[action.runId] ?? [];
       const merged = mergeRetainedLogEntries(existing, action.items);
+      const alreadyLoaded = state.runLogsLoaded[action.runId] === true;
+      // Refreshing the newest page when older pages were already loaded must
+      // not rewind the older-page cursor.
+      const advanceCursor = action.older === true || !alreadyLoaded;
       return {
         ...state,
         runFetchedLogs: { ...state.runFetchedLogs, [action.runId]: merged },
-        runLogCursors: {
-          ...state.runLogCursors,
-          [action.runId]: action.nextCursor,
-        },
+        runLogCursors: advanceCursor
+          ? {
+              ...state.runLogCursors,
+              [action.runId]: action.nextCursor,
+            }
+          : state.runLogCursors,
         runLogsLoaded: { ...state.runLogsLoaded, [action.runId]: true },
       };
     }
@@ -237,18 +251,30 @@ function replayBufferedEvents(
   events: readonly AppEvent[],
   dispatch: React.Dispatch<AppStoreAction>,
 ) {
-  const indexed = events.map((event, index) => ({ event, index }));
-  indexed.sort((left, right) => {
-    if (
-      left.event.type === "batch_progress" ||
-      right.event.type === "batch_progress"
-    ) {
-      return left.index - right.index;
+  // Sort run-scoped events by seq while leaving batch_progress events in the
+  // slots they originally occupied; a total order avoids non-transitive
+  // comparators dropping earlier-seq events.
+  const slots: Array<AppEvent | undefined> = new Array(events.length);
+  const runEvents: Array<{ event: AppEvent; index: number; seq: number }> = [];
+  events.forEach((event, index) => {
+    if (event.type === "batch_progress") {
+      slots[index] = event;
+    } else {
+      runEvents.push({ event, index, seq: event.seq });
     }
-    return left.event.seq - right.event.seq || left.index - right.index;
   });
-  for (const { event } of indexed) {
-    dispatch({ type: "event_received", event });
+  runEvents.sort((left, right) => left.seq - right.seq || left.index - right.index);
+  let runIndex = 0;
+  for (let index = 0; index < slots.length; index += 1) {
+    if (slots[index] === undefined) {
+      slots[index] = runEvents[runIndex]?.event;
+      runIndex += 1;
+    }
+  }
+  for (const event of slots) {
+    if (event !== undefined) {
+      dispatch({ type: "event_received", event });
+    }
   }
 }
 
@@ -265,11 +291,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(appStoreReducer, initialAppStoreState);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const pendingEventsRef = useRef<AppEvent[] | null>(null);
-  const generationRef = useRef(0);
+  const nextGenerationRef = useRef(0);
+  const acceptedGenerationRef = useRef(0);
   const mountedRef = useRef(true);
 
   const subscribe = useCallback(async () => {
-    const generation = ++generationRef.current;
+    const generation = ++nextGenerationRef.current;
     try {
       const unsubscribe = await api.subscribeEvents((event) => {
         if (pendingEventsRef.current !== null) {
@@ -278,10 +305,16 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         }
         dispatch({ type: "event_received", event });
       });
-      if (!mountedRef.current || generation !== generationRef.current) {
+      if (!mountedRef.current) {
         unsubscribe();
         return;
       }
+      if (generation <= acceptedGenerationRef.current) {
+        // A newer handshake was already accepted; retire this older one.
+        unsubscribe();
+        return;
+      }
+      acceptedGenerationRef.current = generation;
       const previous = unsubscribeRef.current;
       unsubscribeRef.current = unsubscribe;
       // The backend (or TauriApi) kept the old channel active until the new
@@ -291,10 +324,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       }
       dispatch({ type: "subscription_succeeded" });
     } catch (error: unknown) {
-      if (!mountedRef.current || generation !== generationRef.current) {
+      if (!mountedRef.current || generation <= acceptedGenerationRef.current) {
         return;
       }
-      dispatch({ type: "subscription_failed", message: describeError(error) });
+      dispatch({
+        type: "subscription_failed",
+        message: describeError(error),
+        retained: unsubscribeRef.current !== null,
+      });
     }
   }, [api]);
 
@@ -338,7 +375,8 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
       mountedRef.current = false;
-      generationRef.current += 1;
+      nextGenerationRef.current += 1;
+      acceptedGenerationRef.current = nextGenerationRef.current;
       pendingEventsRef.current = null;
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;

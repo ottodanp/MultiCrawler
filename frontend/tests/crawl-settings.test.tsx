@@ -145,6 +145,27 @@ describe("Crawl settings", () => {
     expect(screen.getByText("1 failed request(s)")).toBeTruthy();
   });
 
+  it("renders host_exact scope with exact-host wording", async () => {
+    const api = new MockApi();
+    vi.spyOn(api, "getRunConfig").mockResolvedValueOnce({
+      ...fixtureRunConfigSnapshot,
+      root_url: "http://localhost:8123/",
+      registrable_domain: "localhost",
+      scope: "host_exact",
+    });
+    render(
+      <Providers api={api}>
+        <RunOverview runId={fixtureRunIds.primary} navigate={vi.fn()} />
+      </Providers>,
+    );
+
+    expect(await screen.findByText("Exact host only")).toBeTruthy();
+    expect(
+      screen.getByText("localhost: Exact host only."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/root host cannot be excluded/)).toBeNull();
+  });
+
   it("saves robots on for a new site and shows it in the started run's snapshot summary", async () => {
     const api = new MockApi();
     window.history.replaceState(null, "", "#/sites/new");

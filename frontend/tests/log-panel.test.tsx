@@ -189,16 +189,32 @@ describe("LogPanel", () => {
       screen.getByRole("button", { name: "Newer loaded" }),
     ).toBeTruthy();
 
+    // Follow-tail is suspended while an older window is shown; a live line
+    // arrives in the hidden tail and is counted instead of silently reset.
+    rerender(
+      panel(api, <LogPanel entries={[entry(1), ...newer, entry(6)]} maxEntries={3} />),
+    );
+    expect(
+      screen.getByRole("button", { name: "Jump to latest (1 new line)" }),
+    ).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: "Newer loaded" }));
+    expect(screen.getByText("line 4")).toBeTruthy();
+    expect(screen.getByText("line 6")).toBeTruthy();
     expect(screen.queryByText("line 1")).toBeNull();
-    expect(screen.getByText("line 3")).toBeTruthy();
-    expect(screen.getByText("line 5")).toBeTruthy();
     expect(
       screen.queryByRole("button", { name: "Newer loaded" }),
     ).toBeNull();
     expect(
       screen.getByRole("button", { name: "Older loaded" }),
     ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Older loaded" }));
+    expect(screen.getByText("line 1")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
+    expect(screen.getByText("line 6")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
   });
 
   it("loads older pages through the Load older control", () => {

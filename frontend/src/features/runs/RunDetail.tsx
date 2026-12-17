@@ -11,7 +11,7 @@ import {
   Tag,
   Text,
 } from "@once-ui-system/core";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ViewShell } from "@/components/view-shell";
 import { LogPanel } from "@/features/logs/LogPanel";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
@@ -21,8 +21,8 @@ import {
   type Route,
   type RunTab,
 } from "@/lib/routing/hash-route";
-import { describeError, selectRunLogs, useAppStore } from "@/lib/store/app-store";
-import { isTerminalRunState } from "@/lib/store/event-reducer";
+import { describeError, useAppStore } from "@/lib/store/app-store";
+import { combineLogEntries, isTerminalRunState } from "@/lib/store/event-reducer";
 import { CancelRunDialog } from "./CancelRunDialog";
 import { LinksTab } from "./LinksTab";
 import { RunOverview } from "./RunOverview";
@@ -60,7 +60,12 @@ function RunLogTab({ runId }: { runId: string }) {
   const [loading, setLoading] = useState(!loaded);
   const [error, setError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const logs = selectRunLogs(state, runId);
+  const fetchedLogs = state.runFetchedLogs[runId];
+  const liveLogs = state.runLogs[runId];
+  const logs = useMemo(
+    () => combineLogEntries(fetchedLogs ?? [], liveLogs ?? []),
+    [fetchedLogs, liveLogs],
+  );
   const nextCursor = state.runLogCursors[runId] ?? null;
 
   useEffect(() => {
@@ -107,6 +112,7 @@ function RunLogTab({ runId }: { runId: string }) {
         runId,
         items: page.items,
         nextCursor: page.next_cursor,
+        older: true,
       });
     } catch (caught: unknown) {
       setError(describeError(caught));

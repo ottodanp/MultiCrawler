@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import {
+  fixtureAppInfo,
   fixtureRunIds,
   fixtureRunProgress,
   fixtureRunSummary,
@@ -182,6 +183,140 @@ describe("AppStore bootstrap", () => {
     });
   });
 
+  it("keeps events flowing and labels a resubscribe failure as retained while a previous subscription is active", async () => {
+    const api = new MockApi();
+    const originalSubscribe = api.subscribeEvents.bind(api);
+    let callCount = 0;
+    const subscribeSpy = vi
+      .spyOn(api, "subscribeEvents")
+      .mockImplementation((handler) => {
+        callCount += 1;
+        if (callCount === 2) {
+          return Promise.reject("Command subscribe_events not found");
+        }
+        return originalSubscribe(handler);
+      });
+    function Probe() {
+      const { state, resubscribeEvents } = useAppStore();
+      const run = state.runs.find(
+        (candidate) => candidate.run_id === fixtureRunIds.primary,
+      );
+      return (
+        <div>
+          <span data-testid="error">{state.subscriptionError ?? ""}</span>
+          <span data-testid="retained">{String(state.subscriptionRetained)}</span>
+          <span data-testid="state">{run?.state ?? "missing"}</span>
+          <button
+            type="button"
+            onClick={() => {
+              void resubscribeEvents();
+            }}
+          >
+            Resubscribe
+          </button>
+        </div>
+      );
+    }
+    render(
+      <Providers api={api}>
+        <Probe />
+      </Providers>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("state").textContent).toBe("running");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Resubscribe" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("error").textContent).toBe(
+        "Command subscribe_events not found",
+      );
+    });
+    expect(screen.getByTestId("retained").textContent).toBe("true");
+
+    act(() => {
+      api.emit({
+        type: "run_state_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 20,
+        state: "paused",
+        at: "2026-01-15T12:20:00.000Z",
+        pause_reason: "user",
+        error_summary: null,
+      });
+    });
+    expect(screen.getByTestId("state").textContent).toBe("paused");
+
+    subscribeSpy.mockRestore();
+    fireEvent.click(screen.getByRole("button", { name: "Resubscribe" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("error").textContent).toBe("");
+    });
+    expect(screen.getByTestId("retained").textContent).toBe("false");
+  });
+
+  it("replays buffered run events in seq order around interleaved batch_progress", async () => {
+    const api = new MockApi();
+    let resolveSites!: (sites: SiteSummary[]) => void;
+    vi.spyOn(api, "listSites").mockImplementationOnce(
+      () =>
+        new Promise<SiteSummary[]>((resolve) => {
+          resolveSites = resolve;
+        }),
+    );
+    function Probe() {
+      const { state } = useAppStore();
+      return (
+        <div data-testid="log-seqs">
+          {(state.runLogs[fixtureRunIds.primary] ?? [])
+            .map((entry) => entry.seq)
+            .join(",")}
+        </div>
+      );
+    }
+    render(
+      <Providers api={api}>
+        <Probe />
+      </Providers>,
+    );
+    act(() => {
+      api.emit({
+        type: "run_log",
+        run_id: fixtureRunIds.primary,
+        seq: 5,
+        entries: [logEntry(5)],
+      });
+      api.emit({
+        type: "batch_progress",
+        batch_id: fixtureRunIds.primary,
+        total_runs: 1,
+        active_runs: 1,
+        queued_runs: 0,
+        completed_runs: 0,
+        failed_runs: 0,
+      });
+      api.emit({
+        type: "run_log",
+        run_id: fixtureRunIds.primary,
+        seq: 3,
+        entries: [logEntry(3)],
+      });
+    });
+    await act(async () => {
+      resolveSites([fixtureSiteDocs]);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("log-seqs").textContent).toBe("3,5");
+    });
+  });
+
+  it("keeps app info versions numeric in fixtures", () => {
+    expect(typeof fixtureAppInfo.contract_version).toBe("number");
+    expect(fixtureAppInfo.contract_version).toBe(1);
+    expect(typeof fixtureAppInfo.schema_version).toBe("number");
+    expect(fixtureAppInfo.schema_version).toBe(1);
+  });
+
   it("exposes subscription failures and clears them after an awaited retry", async () => {
     const api = new MockApi();
     const subscribeSpy = vi
@@ -255,6 +390,34 @@ describe("AppStore log retention", () => {
     const afterLive = selectRunLogs(state, runId);
     expect(afterLive.some((entry) => entry.seq === 1)).toBe(true);
     expect(afterLive.at(-1)?.seq).toBe(2009);
+  });
+
+  it("does not rewind the older log cursor when a newest page is refreshed after older pages were loaded", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "run_log_page_loaded",
+      runId,
+      items: [logEntry(3), logEntry(4), logEntry(5)],
+      nextCursor: "logs:2",
+    });
+    state = appStoreReducer(state, {
+      type: "run_log_page_loaded",
+      runId,
+      items: [logEntry(1), logEntry(2)],
+      nextCursor: null,
+      older: true,
+    });
+    expect(state.runLogCursors[runId]).toBeNull();
+    state = appStoreReducer(state, {
+      type: "run_log_page_loaded",
+      runId,
+      items: [logEntry(5), logEntry(6)],
+      nextCursor: "logs:2",
+    });
+    expect(state.runLogCursors[runId]).toBeNull();
+    expect(
+      (state.runFetchedLogs[runId] ?? []).map((entry) => entry.seq),
+    ).toEqual([1, 2, 3, 4, 5, 6]);
   });
 });
 
