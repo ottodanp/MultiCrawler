@@ -139,20 +139,22 @@ git -C '<worktree>' merge main --no-edit
 # Reviewer diff (example)
 git -C 'C:\Users\ottod\AppData\Local\Temp\opencode\mc-worktrees\frontend' diff 2934205..452ff1e -- frontend/
 
-# Checks on main
-cargo test --manifest-path crawler/Cargo.toml
-cargo fmt --manifest-path crawler/Cargo.toml -- --check
-cargo clippy --manifest-path crawler/Cargo.toml --all-targets --all-features -- -D warnings
-cargo test --manifest-path client/src-tauri/Cargo.toml
-cargo fmt --manifest-path client/src-tauri/Cargo.toml -- --check
-cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+# Checks on main — build frontend/out BEFORE client cargo checks (generate_context! embeds it)
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run typecheck
 npm.cmd --prefix frontend run lint
 npm.cmd --prefix frontend run test
 npm.cmd --prefix frontend run build
 npm.cmd --prefix frontend run check:export
+
+cargo fmt --manifest-path crawler/Cargo.toml -- --check
+cargo clippy --manifest-path crawler/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path crawler/Cargo.toml
+
 npm.cmd --prefix client ci
+cargo fmt --manifest-path client/src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path client/src-tauri/Cargo.toml
 npm.cmd --prefix client run tauri -- build --debug --no-bundle
 
 # Merge a reviewed branch into main (from main worktree)

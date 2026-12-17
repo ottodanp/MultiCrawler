@@ -35,9 +35,10 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-- **Crawler Stage 2 agent:** U4–U6 — canonicalization edge rules, RFC 9309 robots parser/cache, recursive frontier and link extraction/CSV exports, subdomain stats and exclusion, tests.
-- **Frontend Stage 2 fixes:** commit `452ff1e` passed independent review with no critical/high defects; the frontend agent is applying five focused review fixes (duplicate embedded `subscribe_events`, 250 ms refetch-starvation debounce, stale pre-exclusion refetch race, Excluded search empty-state precedence, link-tab ARIA completeness) and adding regression tests before merge.
-- **Stage 0–1 integration and code-quality reviewer:** read-only audit of merged Stage 0–1 code and cross-branch contracts; findings to be resolved before Stage 2 acceptance.
+- **Crawler Stage 2 agent:** U4–U6 implementation plus Stage 0–1 review fixes routed to it (`CrawlHandle::wait` lost-completion race, retry parking/`next_attempt_at`, lease-fenced attempts/links, multi-hop redirect source URL/canonicalization, first non-empty anchor merge, seed/redirect pacing & filters, terminal-before-export consistency). Includes tests and per-finding disposition.
+- **Frontend hotfix agent:** fixing Stage 0–1 review defects that survived Stage 2 — critical real-Tauri bootstrap calling unregistered Stage 3/4 commands in `Promise.all`, numeric `contract_version`, pre-snapshot event ordering race, awaitable/failure-visible resubscription, >500 log older-page loss, MockApi scope enum/run-dir suffix divergences, and plain-string Tauri errors; tests required.
+- **Stage 0–1 integration review:** completed; critical/high/medium findings routed to crawler/frontend hotfixes or recorded in `known-issues.md` (KI-1, KI-6..KI-10). Re-verify after fixes land.
+- **Stage 2 progress:** frontend Stage 2 fixes (`74b0cb1`, 13 files/82 tests) merged at `e7ea24d`; main checks passed (typecheck, lint, 82 tests, build, check:export). `known-issues`/test-results updated (`b618079`). Contract DTO types clarified (`db7c5bc`).
 
 ## Blocked Work
 

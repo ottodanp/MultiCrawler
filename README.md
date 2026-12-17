@@ -37,17 +37,28 @@ Each branch ships one PR per stage to `main`. A stage is done when all three bra
 Run from the repository root on Windows (use `npm.cmd` if PowerShell blocks `npm.ps1`):
 
 ```powershell
-cargo test --manifest-path crawler/Cargo.toml
-cargo test --manifest-path client/src-tauri/Cargo.toml
+# Frontend first: the Tauri client compiles against frontend/out via generate_context!
+npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run typecheck
 npm.cmd --prefix frontend run lint
 npm.cmd --prefix frontend run test
 npm.cmd --prefix frontend run build
 npm.cmd --prefix frontend run check:export
+
+# Crawler
+cargo fmt --manifest-path crawler/Cargo.toml -- --check
+cargo clippy --manifest-path crawler/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path crawler/Cargo.toml
+
+# Client (requires frontend/out from the build above)
+npm.cmd --prefix client ci
+cargo fmt --manifest-path client/src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path client/src-tauri/Cargo.toml
 npm.cmd --prefix client run tauri -- build --debug --no-bundle
 ```
 
-The client build runs the frontend build first and embeds `frontend/out`; the debug binary is written to `client/src-tauri/target/debug/multicrawler-client.exe`. Rust fmt and clippy are part of the branch plans' verification contracts.
+The Tauri client embeds `frontend/out` at compile time, so build the frontend export before running client `cargo test`/`cargo clippy`/Tauri builds; the debug binary is written to `client/src-tauri/target/debug/multicrawler-client.exe`. Rust fmt and clippy are part of the branch plans' verification contracts.
 
 ## Core Behavior
 
