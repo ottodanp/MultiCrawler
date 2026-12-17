@@ -2716,10 +2716,18 @@ impl<'a> RunContext<'a> {
                     .to_owned(),
             );
         };
-        let origin = Url::parse(&pending.origin)
+        let fallback_origin = Url::parse(&pending.origin)
             .map_err(|error| format!("invalid pending verification origin: {error}"))?;
+        let target_url = self
+            .verification_session_snapshot()
+            .map(|(_, _, _, trigger_url, _)| trigger_url)
+            .and_then(|trigger_url| Url::parse(&trigger_url).ok())
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https") && origin_key(url) == pending.origin
+            })
+            .unwrap_or(fallback_origin);
         let request = VerificationBrowserRequest {
-            origin,
+            url: target_url,
             profile_dir: profile_directory(&self.scope_info.registrable_domain),
             headful: true,
         };

@@ -296,7 +296,7 @@ impl ChromiumGateway {
         &self,
         profile_guard: OwnedMutexGuard<()>,
         visible: bool,
-        origin: Option<&Url>,
+        url: Option<&Url>,
     ) -> Result<BrowserSession, BrowserRenderError> {
         std::fs::create_dir_all(&self.profile_dir).map_err(|error| {
             BrowserRenderError::LaunchFailed(format!(
@@ -387,26 +387,24 @@ impl ChromiumGateway {
             .await;
         }
         let verification_page = if visible {
-            let Some(origin) = origin else {
+            let Some(url) = url else {
                 return Err(BrowserRenderError::LaunchFailed(
-                    "verification browser requires an origin URL".to_owned(),
+                    "verification browser requires a URL".to_owned(),
                 ));
             };
-            let page = tokio::time::timeout(
-                Duration::from_secs(15),
-                browser.new_page(origin.to_string()),
-            )
-            .await
-            .map_err(|_| {
-                BrowserRenderError::LaunchFailed(
-                    "timed out opening verification browser page".to_owned(),
-                )
-            })?
-            .map_err(|error| {
-                BrowserRenderError::LaunchFailed(format!(
-                    "failed to open verification browser page: {error}"
-                ))
-            })?;
+            let page =
+                tokio::time::timeout(Duration::from_secs(15), browser.new_page(url.to_string()))
+                    .await
+                    .map_err(|_| {
+                        BrowserRenderError::LaunchFailed(
+                            "timed out opening verification browser page".to_owned(),
+                        )
+                    })?
+                    .map_err(|error| {
+                        BrowserRenderError::LaunchFailed(format!(
+                            "failed to open verification browser page: {error}"
+                        ))
+                    })?;
             Some(page)
         } else {
             None
@@ -809,7 +807,7 @@ impl BrowserGateway for ChromiumGateway {
             }
             let profile_guard = self.lock_profile_cancellable().await?;
             let session = self
-                .launch_session(profile_guard, true, Some(&request.origin))
+                .launch_session(profile_guard, true, Some(&request.url))
                 .await?;
             *guard = Some(session);
             Ok(())

@@ -294,7 +294,8 @@ pub trait BrowserGateway: Send + Sync {
         let _ = flag;
     }
 
-    /// Open the one visible browser window for a pending verification origin.
+    /// Open the one visible browser window at the pending verification's
+    /// triggering URL.
     ///
     /// Only invoked from the explicit `begin_verification` command, never
     /// automatically at challenge detection.

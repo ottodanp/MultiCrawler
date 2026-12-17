@@ -172,10 +172,12 @@ Internal tables and notable columns (schema v6):
   persisting `PendingVerification{host,origin,attempt,reason}`. With fallback
   disabled, challenged URLs are skipped with reason `blocked_challenge`.
   `begin_verification` opens one visible browser with the site's dedicated
-  profile only on explicit command. `complete_verification` harvests cookies
-  and UA over CDP from the still-open browser, closes it, applies domain/path
-  cookies + UA to the HTTP session, retries the triggering URL, and resets the
-  origin's consecutive attempts on success. Launch/harvest/close failures emit
+  profile at the pending host's triggering URL (falling back to the origin root
+  when no valid trigger URL is stored), only on explicit command.
+  `complete_verification` harvests cookies and UA over CDP from the
+  still-open browser, closes it, applies domain/path cookies + UA to the HTTP
+  session, retries the triggering URL, and resets the origin's consecutive
+  attempts on success. Launch/harvest/close failures emit
   `verification_resolved(failed)` and keep the pending record actionable.
   After two failed consecutive HTTP retries the origin continues in
   `browser_only` mode; a challenged browser-only fetch or `skip_verification`

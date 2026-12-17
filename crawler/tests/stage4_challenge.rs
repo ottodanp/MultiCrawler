@@ -590,8 +590,9 @@ async fn begin_verification_opens_headful_browser_only_on_command_with_profile_p
     let launches = gateway.launch_calls();
     assert_eq!(launches.len(), 1);
     assert_eq!(
-        launches[0].origin.as_str(),
-        format!("{}/", origin_of(&root_url))
+        launches[0].url.as_str(),
+        root_url.as_str(),
+        "begin verification must open the triggering URL, not the origin root"
     );
     assert_eq!(
         launches[0].profile_dir,
@@ -609,6 +610,152 @@ async fn begin_verification_opens_headful_browser_only_on_command_with_profile_p
     handle.skip_verification().await.expect("skip");
     wait_run(&handle, Duration::from_secs(5)).await;
     assert_eq!(gateway.close_verification_calls(), 1);
+}
+
+#[tokio::test]
+async fn begin_verification_opens_discovered_trigger_url_and_complete_retries_it() {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4-begin-trigger.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_page(
+        host,
+        "/start",
+        r#"<html><body><a href="/protected?step=2">protected</a></body></html>"#,
+    );
+    fixture.set_sequence(
+        host,
+        "/protected",
+        vec![
+            challenge_route(),
+            RouteSpec::html(
+                "<html><body><p>protected content after verification</p></body></html>",
+            ),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-begin-trigger");
+    let (handle, mut rx) = start_run(
+        &temp.run_dir("run"),
+        spec_for(&root_url),
+        RunSecrets::default(),
+    )
+    .await;
+    let mut events = Vec::new();
+    wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    assert_eq!(fixture.request_count("/"), 0);
+    let expected_trigger = base_url(&fixture, host, "/protected?step=2");
+
+    handle.begin_verification().await.expect("begin");
+    let launches = gateway.launch_calls();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(
+        launches[0].url.as_str(),
+        expected_trigger.as_str(),
+        "visible verification browser must open the challenged path/query"
+    );
+    assert_ne!(
+        launches[0].url.as_str(),
+        format!("{}/", origin_of(&root_url)),
+        "trigger URL must not collapse to the origin root"
+    );
+
+    handle.complete_verification().await.expect("complete");
+    wait_for_resolution(
+        &mut rx,
+        &mut events,
+        VerificationOutcome::Resumed,
+        Duration::from_secs(5),
+    )
+    .await;
+    let snapshot = wait_run(&handle, Duration::from_secs(8)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    assert_eq!(snapshot.pending_verification, None);
+    assert_eq!(fixture.request_count("/start"), 1);
+    assert_eq!(fixture.request_count("/"), 0);
+    let protected_requests: Vec<_> = fixture
+        .requests_for_host(host)
+        .into_iter()
+        .filter(|request| request.path == "/protected")
+        .collect();
+    assert_eq!(protected_requests.len(), 2);
+    assert!(
+        protected_requests
+            .iter()
+            .all(|request| request.query.as_deref() == Some("step=2")),
+        "initial challenge and verification retry must both use the triggering URL query: {protected_requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn begin_verification_falls_back_to_origin_root_for_missing_invalid_or_mismatched_trigger_url()
+ {
+    let fixture = FixtureServer::start().await;
+    let host = "stage4-begin-fallback.test";
+    let root_url = base_url(&fixture, host, "/start");
+    fixture.set_route(host, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host, &gateway);
+    let temp = TempDir::new("stage4-begin-fallback");
+    let spec = spec_for(&root_url);
+    let expected_root = format!("{}/", origin_of(&root_url));
+    let cases: [Option<&str>; 3] = [
+        None,
+        Some("not a valid url"),
+        Some("https://other-origin.example.test/wrong"),
+    ];
+
+    for (index, stored_trigger) in cases.into_iter().enumerate() {
+        let run_dir = temp.run_dir(&format!("run-{index}"));
+        let (handle, mut rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+        let mut events = Vec::new();
+        let pending = wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+        assert_eq!(pending.origin, origin_of(&root_url));
+        let paused = handle.pause().await.expect("pause awaiting verification");
+        assert_eq!(paused.state, RunState::Paused);
+        drop(handle);
+        drop(rx);
+
+        {
+            let connection =
+                rusqlite::Connection::open(run_dir.join("run.db")).expect("open raw database");
+            connection
+                .execute(
+                    "UPDATE run SET pending_trigger_url = ?1 WHERE id = 1",
+                    rusqlite::params![stored_trigger],
+                )
+                .expect("seed defective trigger url");
+        }
+
+        let (events_tx, mut resume_rx) = mpsc::channel(4096);
+        let resumed = CrawlRun::resume(
+            &run_dir,
+            spec.clone(),
+            RunSecrets::default(),
+            RequestGate::new(4),
+            events_tx,
+        )
+        .await
+        .expect("resume pending verification");
+        let mut resume_events = Vec::new();
+        wait_for_required(&mut resume_rx, &mut resume_events, Duration::from_secs(5)).await;
+        resumed
+            .begin_verification()
+            .await
+            .expect("begin verification with fallback");
+        let launches = gateway.launch_calls();
+        assert_eq!(launches.len(), index + 1);
+        assert_eq!(
+            launches.last().expect("launch").url.as_str(),
+            expected_root.as_str(),
+            "case {stored_trigger:?} must fall back to the origin root"
+        );
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), resumed.cancel())
+            .await
+            .expect("cancel timeout")
+            .expect("cancel result");
+        assert_eq!(cancelled.state, RunState::Cancelled);
+    }
 }
 
 #[tokio::test]
@@ -2893,7 +3040,7 @@ async fn fake_gateway_validates_open_closed_and_profile_state() {
         "harvest on closed gateway fails"
     );
     let request = VerificationBrowserRequest {
-        origin: url::Url::parse("https://fake-session.example.test/").unwrap(),
+        url: url::Url::parse("https://fake-session.example.test/").unwrap(),
         profile_dir: PathBuf::from("C:/profiles/fake-session"),
         headful: true,
     };

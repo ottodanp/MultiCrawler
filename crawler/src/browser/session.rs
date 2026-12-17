@@ -73,8 +73,8 @@ impl fmt::Debug for SessionSnapshot {
 /// Request to open the one visible browser window for user verification.
 #[derive(Debug, Clone)]
 pub struct VerificationBrowserRequest {
-    /// Pending origin to open.
-    pub origin: Url,
+    /// Triggering URL to open, falling back to the origin root.
+    pub url: Url,
     /// Dedicated persistent profile directory.
     pub profile_dir: PathBuf,
     /// Whether the browser is visible/headful (always true for verification).
