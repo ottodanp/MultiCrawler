@@ -667,7 +667,7 @@ async fn excluding_host_withholds_matches_from_queries_jsonl_and_coverage() {
     fixture.set_route(
         domain,
         "/slow",
-        RouteSpec::html("<html><body>slowflag</body></html>").delay_ms(1000),
+        RouteSpec::html("<html><body>slowflag</body></html>").delay_ms(2000),
     );
     let sets = vec![pattern_set(
         "Flags",
@@ -679,7 +679,21 @@ async fn excluding_host_withholds_matches_from_queries_jsonl_and_coverage() {
     )];
     let temp = TempDir::new("stage3-flags-excl");
     let run_dir = temp.run_dir("run");
-    let (handle, _events) = start_run_with(&run_dir, &root, sets).await;
+    // One worker pins claim order: `/b` (first root link) commits before the
+    // slow `/slow` starts, so blog matches exist and slow stays in flight for
+    // the exclusion snapshot.
+    let mut spec = spec_for(&root, sets);
+    spec.per_site_concurrency = 1;
+    let (events_tx, _events_rx) = mpsc::channel(512);
+    let handle = CrawlRun::start(
+        &run_dir,
+        spec,
+        RunSecrets::default(),
+        RequestGate::new(4),
+        events_tx,
+    )
+    .await
+    .expect("start run");
     wait_for_request(&fixture, "/slow", Duration::from_secs(5)).await;
     // Ensure blog page is done before exclusion so its matches were stored.
     let connection = rusqlite::Connection::open_with_flags(
