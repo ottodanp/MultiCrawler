@@ -134,7 +134,11 @@ export function PatternSetList() {
     (async () => {
       try {
         const sets = await api.listPatternSets();
-        if (cancelled || generation !== listGenerationRef.current) {
+        if (cancelled) {
+          return;
+        }
+        if (generation !== listGenerationRef.current) {
+          setLoading(false);
           return;
         }
         if (revisionRef.current !== baseRevision) {
@@ -149,7 +153,11 @@ export function PatternSetList() {
         setLoadError(null);
         setLoading(false);
       } catch (caught: unknown) {
-        if (cancelled || generation !== listGenerationRef.current) {
+        if (cancelled) {
+          return;
+        }
+        if (generation !== listGenerationRef.current) {
+          setLoading(false);
           return;
         }
         if (revisionRef.current !== baseRevision) {
@@ -167,6 +175,8 @@ export function PatternSetList() {
 
   function handleSaved(saved: PatternSet) {
     listGenerationRef.current += 1;
+    setLoading(false);
+    setLoadError(null);
     dispatch({ type: "pattern_set_saved", patternSet: saved });
     setEditorMode(null);
     setStatusMessage(`Pattern set "${saved.name}" saved.`);
@@ -174,6 +184,8 @@ export function PatternSetList() {
 
   function handleDeleted() {
     listGenerationRef.current += 1;
+    setLoading(false);
+    setLoadError(null);
   }
 
   function retry() {
