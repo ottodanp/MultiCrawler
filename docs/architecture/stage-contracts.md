@@ -247,7 +247,7 @@ Every run-scoped event carries a per-run monotonic `seq` assigned by the client/
 | Stage | Event | Required payload fields |
 |---|---|---|
 | 1 | `run_state_changed` | `run_id`, `seq`, `state`, `at`, `pause_reason` (string or `null`), `error_summary` (string or `null`). |
-| 1 | `run_progress` | `run_id`, `seq`, `state`, `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (optional/nullable), `active_hosts`. |
+| 1 | `run_progress` | `run_id`, `seq`, `state`, `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (optional/nullable), `active_hosts`, `in_flight_requests`, `downloaded_bytes`, `uploaded_bytes` (additive telemetry fields; optional for older producers). |
 | 1 | `run_log` | `run_id`, `seq`, `entries: LogEntry[]`; messages are secret-redacted. |
 | 1 | `run_finished` | `run_id`, `seq`, terminal `state`, `output_dir`, `progress: RunProgress`. |
 | 2 | `run_data_changed` | `run_id`, `seq`, `kinds` subset of `subdomains`, `links`, `matches`, `files`. |
