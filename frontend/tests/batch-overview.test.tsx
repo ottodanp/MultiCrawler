@@ -4,7 +4,7 @@ import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import { fixtureRunProgress, fixtureSiteInput } from "@/lib/ipc/fixtures";
 import { MockApi } from "@/lib/ipc/mock-api";
-import type { RunSummary } from "@/lib/ipc/types";
+import type { BatchSummary, RunSummary } from "@/lib/ipc/types";
 
 function tileValue(label: string): string {
   const labelNode = screen.getByText(label);
@@ -240,6 +240,126 @@ describe("Batch overview", () => {
       screen.queryByRole("group", { name: "Batch run Gamma Site" }),
     ).toBeNull();
     expect(getBatchSpy.mock.calls.length).toBe(callsBefore);
+  });
+
+  it("fences a stale initial getBatch response against a verification event that arrives in flight", async () => {
+    const api = new MockApi();
+    const { batchA } = await setupBatch(api);
+    const originalGetBatch = api.getBatch.bind(api);
+    const staleBatch = await originalGetBatch(batchA.batch_id);
+    const runA = batchA.runs[0] as RunSummary;
+    let resolveBatch!: (batch: BatchSummary) => void;
+    vi.spyOn(api, "getBatch")
+      .mockImplementationOnce(
+        () =>
+          new Promise<BatchSummary>((resolve) => {
+            resolveBatch = resolve;
+          }),
+      )
+      .mockImplementation((batchId) => originalGetBatch(batchId));
+    renderAt(api, `#/batches/${batchA.batch_id}`);
+    await screen.findByRole("heading", { level: 1, name: "Batch overview" });
+    await waitFor(() => {
+      expect(api.getBatch).toHaveBeenCalled();
+    });
+    act(() => {
+      api.emit({
+        type: "verification_required",
+        run_id: runA.run_id,
+        seq: 1,
+        host: "login.example.test",
+        origin: "https://login.example.test",
+        attempt: 1,
+        reason: "challenge",
+      });
+    });
+    expect(
+      await screen.findByRole("button", { name: "Verification: 1 pending" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveBatch(staleBatch);
+    });
+    expect(await screen.findByText("Global concurrency: 10")).toBeTruthy();
+    const row = screen.getByRole("group", {
+      name: "Batch run Alpha Site",
+    });
+    expect(await within(row).findByText("Verification pending")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Verification: 1 pending" }),
+    ).toBeTruthy();
+  });
+
+  it("finishes the run_finished getBatch refresh despite concurrent sibling progress events", async () => {
+    const api = new MockApi();
+    const { batchA } = await setupBatch(api);
+    const originalGetBatch = api.getBatch.bind(api);
+    let calls = 0;
+    let resolveRefresh!: (batch: BatchSummary) => void;
+    vi.spyOn(api, "getBatch").mockImplementation((batchId) => {
+      calls += 1;
+      if (calls === 1) {
+        return originalGetBatch(batchId);
+      }
+      return new Promise<BatchSummary>((resolve) => {
+        resolveRefresh = resolve;
+      });
+    });
+    renderAt(api, `#/batches/${batchA.batch_id}`);
+    await screen.findByRole("heading", { level: 1, name: "Batch overview" });
+    expect(await screen.findByText("Global concurrency: 10")).toBeTruthy();
+    await waitFor(() => {
+      expect(tileValue("Active runs")).toContain("2");
+      expect(tileValue("Queued runs")).toContain("2");
+    });
+    const runA = batchA.runs[0] as RunSummary;
+    const runB = batchA.runs[1] as RunSummary;
+
+    act(() => {
+      api.emit({
+        type: "run_finished",
+        run_id: runA.run_id,
+        seq: 1,
+        state: "completed",
+        output_dir: runA.output_dir,
+        progress: { ...fixtureRunProgress, queued: 0, in_flight: 0, done: 9 },
+      });
+    });
+    await waitFor(() => {
+      expect(calls).toBe(2);
+    });
+    act(() => {
+      api.emit({
+        type: "run_progress",
+        run_id: runB.run_id,
+        seq: 1,
+        state: "running",
+        queued: 1,
+        in_flight: 1,
+        done: 3,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: null,
+        active_hosts: 1,
+      });
+    });
+
+    const fresh = await originalGetBatch(batchA.batch_id);
+    fresh.global_concurrency = 77;
+    const freshRunA = fresh.runs.find((run) => run.run_id === runA.run_id);
+    if (freshRunA) {
+      freshRunA.progress = { ...freshRunA.progress, done: 99 };
+    }
+    await act(async () => {
+      resolveRefresh(fresh);
+    });
+    expect(await screen.findByText("Global concurrency: 77")).toBeTruthy();
+    const row = screen.getByRole("group", {
+      name: "Batch run Alpha Site",
+    });
+    expect(await within(row).findByText("Completed")).toBeTruthy();
+    expect(within(row).getByText(/Done 99/)).toBeTruthy();
   });
 
   it("shows paused copy and Resume in paused member rows and handles missing batches", async () => {

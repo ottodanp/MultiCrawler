@@ -13,7 +13,11 @@ import { ViewShell } from "@/components/view-shell";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { RunSummary } from "@/lib/ipc/types";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
-import { describeError, useAppStore } from "@/lib/store/app-store";
+import {
+  describeError,
+  nextBatchRequestId,
+  useAppStore,
+} from "@/lib/store/app-store";
 import { PauseReasonNotice, RunControls } from "@/features/runs/RunControls";
 import { RUN_STATE_META } from "@/features/runs/run-state";
 import { BatchHeader } from "./BatchHeader";
@@ -98,24 +102,53 @@ export function BatchOverview({ batchId, navigate }: BatchOverviewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
-  const lastHandledFinishRef = useRef<string | null>(null);
+  const lastHandledRevisionRef = useRef(state.runFinishedRevision);
+  const latestRunsRef = useRef(state.runs);
+  const lastEventRef = useRef(state.lastEvent);
+  const latestBatchRunIdsRef = useRef<string[]>(
+    (state.batches[batchId]?.runs ?? []).map((run) => run.run_id),
+  );
+
+  useEffect(() => {
+    latestRunsRef.current = state.runs;
+  }, [state.runs]);
+  useEffect(() => {
+    lastEventRef.current = state.lastEvent;
+  }, [state.lastEvent]);
+  useEffect(() => {
+    latestBatchRunIdsRef.current = (
+      state.batches[batchId]?.runs ?? []
+    ).map((run) => run.run_id);
+  }, [batchId, state.batches]);
 
   useEffect(() => {
     let cancelled = false;
+    let activeRequestId: number | null = null;
     (async () => {
       try {
         await resubscribeEvents();
         if (cancelled) {
           return;
         }
+        const requestId = nextBatchRequestId();
+        activeRequestId = requestId;
+        dispatch({ type: "batch_query_started", requestId, batchId });
         const loaded = await api.getBatch(batchId);
         if (cancelled) {
           return;
         }
-        dispatch({ type: "batch_loaded", batch: loaded });
+        activeRequestId = null;
+        dispatch({ type: "batch_loaded", batch: loaded, requestId });
         setError(null);
         setLoading(false);
       } catch (caught: unknown) {
+        if (activeRequestId !== null) {
+          dispatch({
+            type: "batch_query_failed",
+            requestId: activeRequestId,
+          });
+          activeRequestId = null;
+        }
         if (cancelled) {
           return;
         }
@@ -125,42 +158,62 @@ export function BatchOverview({ batchId, navigate }: BatchOverviewProps) {
     })();
     return () => {
       cancelled = true;
+      if (activeRequestId !== null) {
+        dispatch({
+          type: "batch_query_failed",
+          requestId: activeRequestId,
+        });
+        activeRequestId = null;
+      }
     };
   }, [api, batchId, dispatch, reloadToken, resubscribeEvents]);
 
-  const lastEvent = state.lastEvent;
+  const runFinishedRevision = state.runFinishedRevision;
   useEffect(() => {
-    if (!lastEvent || lastEvent.type !== "run_finished") {
+    if (runFinishedRevision === lastHandledRevisionRef.current) {
       return;
     }
-    const eventKey = `${lastEvent.run_id}:${lastEvent.seq}`;
-    if (lastHandledFinishRef.current === eventKey) {
+    const event = lastEventRef.current;
+    if (!event || event.type !== "run_finished") {
+      lastHandledRevisionRef.current = runFinishedRevision;
       return;
     }
-    const eventRun = state.runs.find(
-      (candidate) => candidate.run_id === lastEvent.run_id,
+    const eventRun = latestRunsRef.current.find(
+      (candidate) => candidate.run_id === event.run_id,
     );
-    if (!eventRun || eventRun.batch_id !== batchId) {
+    const belongs = eventRun
+      ? eventRun.batch_id === batchId
+      : latestBatchRunIdsRef.current.includes(event.run_id);
+    if (!belongs) {
+      lastHandledRevisionRef.current = runFinishedRevision;
       return;
     }
-    lastHandledFinishRef.current = eventKey;
-    let cancelled = false;
+
+    const requestId = nextBatchRequestId();
+    let active = true;
+    dispatch({ type: "batch_query_started", requestId, batchId });
     (async () => {
       try {
         const loaded = await api.getBatch(batchId);
-        if (cancelled) {
+        if (!active) {
           return;
         }
-        dispatch({ type: "batch_loaded", batch: loaded });
+        dispatch({ type: "batch_loaded", batch: loaded, requestId });
+        lastHandledRevisionRef.current = runFinishedRevision;
         setError(null);
       } catch {
-        // Keep the current batch view; live run events still update member rows.
+        if (!active) {
+          return;
+        }
+        dispatch({ type: "batch_query_failed", requestId });
+        // Leave the revision unhandled so the same finish can be retried.
       }
     })();
     return () => {
-      cancelled = true;
+      active = false;
+      dispatch({ type: "batch_query_failed", requestId });
     };
-  }, [api, batchId, dispatch, lastEvent, state.runs]);
+  }, [api, batchId, dispatch, runFinishedRevision]);
 
   const batch = state.batches[batchId] ?? null;
   const memberRuns: RunSummary[] =

@@ -1,10 +1,22 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import { GLOBAL_CONCURRENCY_COPY } from "@/features/batches/GlobalConcurrencyField";
 import { fixtureAppSettings, fixtureSiteInput } from "@/lib/ipc/fixtures";
 import { MockApi } from "@/lib/ipc/mock-api";
+import { useAppStore } from "@/lib/store/app-store";
+
+function BatchStoreProbe() {
+  const { state } = useAppStore();
+  return (
+    <span data-testid="batch-store-probe">
+      {`${state.settings?.global_concurrency ?? "none"}|${
+        state.activeBatchId ?? "none"
+      }|${Object.keys(state.batches).length}`}
+    </span>
+  );
+}
 
 function renderDashboard(api: MockApi) {
   window.history.replaceState(null, "", "#/");
@@ -180,6 +192,75 @@ describe("Batch composer", () => {
         }) as HTMLButtonElement).disabled,
       ).toBe(false);
     });
+  });
+
+  it("defaults global concurrency to the loaded app settings value", async () => {
+    const api = new MockApi();
+    await api.saveAppSettings({
+      ...fixtureAppSettings,
+      global_concurrency: 17,
+    });
+    renderDashboard(api);
+    const input = (await screen.findByLabelText(
+      "Global concurrency",
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(input.value).toBe("17");
+    });
+  });
+
+  it("attaches backend errors using domain boundaries and keeps generic preflight errors on the form without changing settings or active batch", async () => {
+    const api = new MockApi();
+    await api.saveAppSettings({
+      ...fixtureAppSettings,
+      global_concurrency: 9,
+    });
+    await saveSite(api, "A Site", "https://a.test/");
+    await saveSite(api, "Beta Site", "https://beta.test/");
+    const startSpy = vi.spyOn(api, "startBatch").mockRejectedValueOnce({
+      code: "domain_in_use",
+      message: "A non-terminal run already exists for beta.test",
+      field: "site_ids",
+    });
+    render(
+      <Providers api={api}>
+        <AppShell />
+        <BatchStoreProbe />
+      </Providers>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("batch-store-probe").textContent).toMatch(
+        /^9\|/,
+      );
+    });
+    await selectSite("A Site");
+    await selectSite("Beta Site");
+    fireEvent.click(screen.getByRole("button", { name: "Start batch" }));
+    const message = "A non-terminal run already exists for beta.test";
+    const betaRow = screen.getByRole("group", { name: "Site Beta Site" });
+    const aRow = screen.getByRole("group", { name: "Site A Site" });
+    expect(await within(betaRow).findByText(message)).toBeTruthy();
+    expect(within(aRow).queryByText(message)).toBeNull();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+
+    const probeBefore = screen.getByTestId("batch-store-probe").textContent;
+    // Reset the failed attempt with a generic site_ids preflight error.
+    startSpy.mockRejectedValueOnce({
+      code: "validation_error",
+      message: "Batch preflight failed without a domain",
+      field: "site_ids",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start batch" }));
+    const genericMessage = "Batch preflight failed without a domain";
+    expect(await screen.findByText(genericMessage)).toBeTruthy();
+    expect(within(betaRow).queryByText(genericMessage)).toBeNull();
+    expect(within(aRow).queryByText(genericMessage)).toBeNull();
+    expect(screen.getByTestId("batch-store-probe").textContent).toBe(
+      probeBefore,
+    );
+    expect(screen.getByTestId("batch-store-probe").textContent).toMatch(
+      /^9\|/,
+    );
   });
 
   it("starts a valid batch with selected site_ids and global concurrency and navigates to the batch route", async () => {

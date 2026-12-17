@@ -1595,6 +1595,503 @@ describe("AppStore Stage 4 batch state", () => {
     });
     expect(state.activeBatchId).toBe(fixtureRunSummary.batch_id);
   });
+
+  it("clears or redirects an uncached snapshot-derived active batch when its run finishes", () => {
+    const runA = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "uncached-run-a",
+      batch_id: "uncached-batch-a",
+      state: "running" as const,
+    };
+    const runB = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "uncached-run-b",
+      batch_id: "uncached-batch-b",
+      state: "paused" as const,
+      pause_reason: "user" as const,
+    };
+    const loadSnapshot = appStoreReducer(initialAppStoreState, {
+      type: "snapshot_loaded",
+      appInfo: fixtureAppInfo,
+      settings: { output_root: "C:\\Runs", global_concurrency: 8 },
+      sites: [fixtureSiteDocs],
+      patternSets: [fixturePatternSet],
+      patternSetsError: null,
+      patternSetsBaseRevision: 0,
+      runs: [runA, runB],
+    });
+    expect(loadSnapshot.activeBatchId).toBe("uncached-batch-a");
+
+    const afterFinished = appStoreReducer(loadSnapshot, {
+      type: "event_received",
+      event: {
+        type: "run_finished",
+        run_id: runA.run_id,
+        seq: 1,
+        state: "completed",
+        output_dir: runA.output_dir,
+        progress: structuredClone(fixtureRunProgress),
+      },
+    });
+    expect(afterFinished.activeBatchId).toBe("uncached-batch-b");
+
+    const afterOtherFinished = appStoreReducer(afterFinished, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...runB,
+        state: "cancelled",
+        pause_reason: null,
+        finished_at: "2026-01-15T12:30:00.000Z",
+      },
+    });
+    expect(afterOtherFinished.activeBatchId).toBeNull();
+
+    const single = appStoreReducer(initialAppStoreState, {
+      type: "snapshot_loaded",
+      appInfo: fixtureAppInfo,
+      settings: { output_root: "C:\\Runs", global_concurrency: 8 },
+      sites: [fixtureSiteDocs],
+      patternSets: [fixturePatternSet],
+      patternSetsError: null,
+      patternSetsBaseRevision: 0,
+      runs: [runA],
+    });
+    expect(single.activeBatchId).toBe("uncached-batch-a");
+    const refreshed = appStoreReducer(single, {
+      type: "runs_refreshed",
+      runs: [{ ...runA, state: "completed" }],
+    });
+    expect(refreshed.activeBatchId).toBeNull();
+  });
+
+  it("clears verification waiting when a command snapshot leaves awaiting_verification with the same host", () => {
+    const runId = fixtureRunSummary.run_id;
+    const pending = {
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 1 as const,
+      reason: "challenge" as const,
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "snapshot_loaded",
+      appInfo: fixtureAppInfo,
+      settings: { output_root: "C:\\Runs", global_concurrency: 8 },
+      sites: [fixtureSiteDocs],
+      patternSets: [fixturePatternSet],
+      patternSetsError: null,
+      patternSetsBaseRevision: 0,
+      runs: [structuredClone(fixtureRunSummary)],
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: runId,
+        seq: 1,
+        ...pending,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "verification_waiting_started",
+      runId,
+      host: pending.host,
+    });
+    // An awaiting snapshot keeps waiting.
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "awaiting_verification",
+        pending_verification: pending,
+      },
+    });
+    expect(state.verificationWaiting[runId]).toBe(pending.host);
+
+    // Pause command snapshot keeps the same pending host but leaves awaiting.
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "paused",
+        pause_reason: "user",
+        pending_verification: pending,
+      },
+    });
+    expect(state.verificationWaiting[runId]).toBeUndefined();
+
+    state = appStoreReducer(state, {
+      type: "verification_waiting_started",
+      runId,
+      host: pending.host,
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "running",
+        pending_verification: pending,
+      },
+    });
+    expect(state.verificationWaiting[runId]).toBeUndefined();
+  });
+
+  it("fences stale batch snapshots against newer verification and run events and bumps accepted member epochs", () => {
+    const runA = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "batch-fence-a",
+      batch_id: "batch-fence",
+      state: "running" as const,
+    };
+    const runB = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "batch-fence-b",
+      batch_id: "batch-fence",
+      state: "running" as const,
+    };
+    const pending = {
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 1 as const,
+      reason: "challenge" as const,
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-fence",
+      runs: [runA, runB],
+      globalConcurrency: 8,
+    });
+    state = appStoreReducer(state, {
+      type: "batch_query_started",
+      requestId: 1,
+      batchId: "batch-fence",
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: runA.run_id,
+        seq: 1,
+        ...pending,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_resolved",
+        run_id: runA.run_id,
+        seq: 2,
+        host: pending.host,
+        outcome: "failed",
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_progress",
+        run_id: runB.run_id,
+        seq: 1,
+        state: "running",
+        queued: 0,
+        in_flight: 1,
+        done: 10,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: null,
+        active_hosts: 1,
+      },
+    });
+    const epochA = state.runEpochs[runA.run_id];
+    const epochB = state.runEpochs[runB.run_id];
+    state = appStoreReducer(state, {
+      type: "batch_loaded",
+      requestId: 1,
+      batch: {
+        ...state.batches["batch-fence"]!,
+        total_runs: 2,
+        active_runs: 2,
+        queued_runs: 2,
+        completed_runs: 0,
+        failed_runs: 0,
+        runs: [
+          { ...runA, progress: { ...runA.progress, done: 0 } },
+          { ...runB, progress: { ...runB.progress, done: 0 } },
+        ],
+      },
+    });
+    const updatedA = state.runs.find((run) => run.run_id === runA.run_id);
+    const updatedB = state.runs.find((run) => run.run_id === runB.run_id);
+    expect(updatedA?.pending_verification?.host).toBe(pending.host);
+    expect(
+      state.verificationOutcomes[runA.run_id]?.[pending.host]?.outcome,
+    ).toBe("failed");
+    expect(updatedB?.progress.done).toBe(10);
+    const cached = state.batches["batch-fence"];
+    expect(
+      cached?.runs.find((run) => run.run_id === runA.run_id)
+        ?.pending_verification?.host,
+    ).toBe(pending.host);
+    expect(
+      cached?.runs.find((run) => run.run_id === runB.run_id)?.progress.done,
+    ).toBe(10);
+    expect(state.runEpochs[runA.run_id]).toBe(epochA);
+    expect(state.runEpochs[runB.run_id]).toBe(epochB);
+    expect(state.batchQueryBases[1]).toBeUndefined();
+
+    // An accepted batch snapshot merges changes and bumps member epochs so an
+    // older get_run query baseline can no longer overwrite the batch state.
+    let accepted = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-accept",
+      runs: [
+        { ...runA, run_id: "accept-a", batch_id: "batch-accept", state: "queued" },
+      ],
+      globalConcurrency: 4,
+    });
+    accepted = appStoreReducer(accepted, {
+      type: "run_snapshot_query_started",
+      requestId: 10,
+      runId: "accept-a",
+    });
+    accepted = appStoreReducer(accepted, {
+      type: "batch_query_started",
+      requestId: 2,
+      batchId: "batch-accept",
+    });
+    accepted = appStoreReducer(accepted, {
+      type: "batch_loaded",
+      requestId: 2,
+      batch: {
+        ...accepted.batches["batch-accept"]!,
+        active_runs: 1,
+        queued_runs: 0,
+        runs: [
+          {
+            ...runA,
+            run_id: "accept-a",
+            batch_id: "batch-accept",
+            state: "running",
+            progress: { ...runA.progress, done: 44, queued: 0 },
+            pending_verification: pending,
+          },
+        ],
+      },
+    });
+    expect(accepted.runEpochs["accept-a"]).toBe(1);
+    expect(
+      accepted.runs.find((run) => run.run_id === "accept-a")?.progress.done,
+    ).toBe(44);
+    accepted = appStoreReducer(accepted, {
+      type: "run_snapshot_loaded",
+      requestId: 10,
+      run: {
+        ...runA,
+        run_id: "accept-a",
+        batch_id: "batch-accept",
+        state: "queued",
+        progress: { ...runA.progress, done: 0 },
+        pending_verification: null,
+      },
+    });
+    const stillRunning = accepted.runs.find(
+      (run) => run.run_id === "accept-a",
+    );
+    expect(stillRunning?.state).toBe("running");
+    expect(stillRunning?.progress.done).toBe(44);
+    expect(stillRunning?.pending_verification?.host).toBe(pending.host);
+  });
+
+  it("fences stale batch_loaded against pause and resume command snapshots", () => {
+    const run = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "cmd-batch-run",
+      batch_id: "cmd-batch",
+      state: "running" as const,
+    };
+    const pending = {
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 1 as const,
+      reason: "challenge" as const,
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "cmd-batch",
+      runs: [run],
+      globalConcurrency: 8,
+    });
+    state = appStoreReducer(state, {
+      type: "batch_query_started",
+      requestId: 3,
+      batchId: "cmd-batch",
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...run,
+        state: "paused",
+        pause_reason: "user",
+        pending_verification: pending,
+      },
+    });
+    const pausedEpoch = state.runEpochs[run.run_id];
+    state = appStoreReducer(state, {
+      type: "batch_loaded",
+      requestId: 3,
+      batch: {
+        ...state.batches["cmd-batch"]!,
+        runs: [{ ...run, pending_verification: null }],
+      },
+    });
+    expect(
+      state.runs.find((candidate) => candidate.run_id === run.run_id)?.state,
+    ).toBe("paused");
+    expect(
+      state.batches["cmd-batch"]?.runs.find(
+        (candidate) => candidate.run_id === run.run_id,
+      )?.state,
+    ).toBe("paused");
+    expect(state.runEpochs[run.run_id]).toBe(pausedEpoch);
+
+    state = appStoreReducer(state, {
+      type: "batch_query_started",
+      requestId: 4,
+      batchId: "cmd-batch",
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...run,
+        state: "running",
+        pause_reason: null,
+        pending_verification: pending,
+      },
+    });
+    const resumedEpoch = state.runEpochs[run.run_id];
+    state = appStoreReducer(state, {
+      type: "batch_loaded",
+      requestId: 4,
+      batch: {
+        ...state.batches["cmd-batch"]!,
+        runs: [
+          {
+            ...run,
+            state: "paused",
+            pause_reason: "user",
+            pending_verification: pending,
+          },
+        ],
+      },
+    });
+    expect(
+      state.runs.find((candidate) => candidate.run_id === run.run_id)?.state,
+    ).toBe("running");
+    expect(
+      state.batches["cmd-batch"]?.runs.find(
+        (candidate) => candidate.run_id === run.run_id,
+      )?.state,
+    ).toBe("running");
+    expect(state.runEpochs[run.run_id]).toBe(resumedEpoch);
+  });
+
+  it("ignores stale batch snapshots after batch_progress and applies overlapping get_batch in generation order", () => {
+    const run = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "batch-order-run",
+      batch_id: "batch-order",
+      state: "running" as const,
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-order",
+      runs: [run],
+      globalConcurrency: 8,
+    });
+    state = appStoreReducer(state, {
+      type: "batch_query_started",
+      requestId: 1,
+      batchId: "batch-order",
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "batch_progress",
+        batch_id: "batch-order",
+        total_runs: 1,
+        active_runs: 0,
+        queued_runs: 0,
+        completed_runs: 1,
+        failed_runs: 0,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "batch_loaded",
+      requestId: 1,
+      batch: {
+        ...state.batches["batch-order"]!,
+        active_runs: 1,
+        queued_runs: 1,
+        completed_runs: 0,
+        runs: [{ ...run, state: "queued" }],
+      },
+    });
+    expect(state.batches["batch-order"]).toMatchObject({
+      active_runs: 0,
+      completed_runs: 1,
+    });
+    expect(state.batchQueryBases[1]).toBeUndefined();
+
+    let overlapping = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-order",
+      runs: [run],
+      globalConcurrency: 8,
+    });
+    overlapping = appStoreReducer(overlapping, {
+      type: "batch_query_started",
+      requestId: 4,
+      batchId: "batch-order",
+    });
+    overlapping = appStoreReducer(overlapping, {
+      type: "batch_query_started",
+      requestId: 5,
+      batchId: "batch-order",
+    });
+    overlapping = appStoreReducer(overlapping, {
+      type: "batch_loaded",
+      requestId: 5,
+      batch: {
+        ...overlapping.batches["batch-order"]!,
+        runs: [{ ...run, progress: { ...run.progress, done: 20 } }],
+      },
+    });
+    overlapping = appStoreReducer(overlapping, {
+      type: "batch_loaded",
+      requestId: 4,
+      batch: {
+        ...overlapping.batches["batch-order"]!,
+        runs: [{ ...run, progress: { ...run.progress, done: 10 } }],
+      },
+    });
+    expect(
+      overlapping.runs.find((candidate) => candidate.run_id === run.run_id)
+        ?.progress.done,
+    ).toBe(20);
+    expect(overlapping.batchQueryBases[4]).toBeUndefined();
+    expect(overlapping.batchQueryBases[5]).toBeUndefined();
+    expect(overlapping.batchRefreshApplied["batch-order"]).toBe(5);
+
+    overlapping = appStoreReducer(overlapping, {
+      type: "batch_query_started",
+      requestId: 6,
+      batchId: "batch-order",
+    });
+    overlapping = appStoreReducer(overlapping, {
+      type: "batch_query_failed",
+      requestId: 6,
+    });
+    expect(overlapping.batchQueryBases[6]).toBeUndefined();
+  });
 });
 
 describe("describeError", () => {

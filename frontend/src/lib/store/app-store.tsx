@@ -51,6 +51,19 @@ export interface AppStoreState extends EventReducerState {
   batches: Record<string, BatchSummary>;
   /** Latest batch known to have active work, for the top-status shortcut. */
   activeBatchId: string | null;
+  /** Local batch-level revision bumped by batch_progress hints. */
+  batchEpochs: Record<string, number>;
+  /** Per-query run/batch epoch baselines captured when get_batch starts. */
+  batchQueryBases: Record<
+    number,
+    {
+      batchId: string;
+      baseEpochs: Record<string, number>;
+      batchEpoch: number;
+    }
+  >;
+  /** Highest applied get_batch request generation per batch_id. */
+  batchRefreshApplied: Record<string, number>;
   /** Incremented on every applied run_finished event to refresh paginated views. */
   runFinishedRevision: number;
   /** Browser-open waiting state keyed by run_id -> pending host. */
@@ -91,6 +104,14 @@ export function nextRunSnapshotRequestId(): number {
   return runSnapshotRequestSequence;
 }
 
+let batchRequestSequence = 0;
+
+/** Monotonic request id used to fence query-origin get_batch snapshots. */
+export function nextBatchRequestId(): number {
+  batchRequestSequence += 1;
+  return batchRequestSequence;
+}
+
 export const initialAppStoreState: AppStoreState = {
   appInfo: null,
   settings: null,
@@ -104,6 +125,9 @@ export const initialAppStoreState: AppStoreState = {
   batchProgress: {},
   batches: {},
   activeBatchId: null,
+  batchEpochs: {},
+  batchQueryBases: {},
+  batchRefreshApplied: {},
   runFinishedRevision: 0,
   verificationWaiting: {},
   excludedHosts: {},
@@ -165,7 +189,17 @@ export type AppStoreAction =
     }
   | { type: "run_snapshot_query_started"; requestId: number; runId: string }
   | { type: "run_snapshot_query_failed"; requestId: number }
-  | { type: "batch_loaded"; batch: BatchSummary; activate?: boolean }
+  | { type: "batch_query_started"; requestId: number; batchId: string }
+  | { type: "batch_query_failed"; requestId: number }
+  | {
+      type: "batch_loaded";
+      batch: BatchSummary;
+      activate?: boolean;
+      /** Query-origin fencing: omit for command-origin snapshots. */
+      requestId?: number;
+      baseEpochs?: Record<string, number>;
+      baseBatchEpoch?: number;
+    }
   | {
       type: "batch_started";
       batchId: string;
@@ -451,7 +485,16 @@ function deriveActiveBatchId(
 ): string | null {
   if (current) {
     const cached = batches[current];
-    if (!cached || cached.active_runs > 0) {
+    if (cached) {
+      if (cached.active_runs > 0) {
+        return current;
+      }
+    } else if (
+      runs.some(
+        (run) =>
+          run.batch_id === current && !isTerminalRunState(run.state),
+      )
+    ) {
       return current;
     }
   }
@@ -655,7 +698,11 @@ export function appStoreReducer(
         } else if (activeBatchId === batchId) {
           activeBatchId = null;
         }
-        return { ...next, batches, activeBatchId };
+        const batchEpochs = {
+          ...next.batchEpochs,
+          [batchId]: (next.batchEpochs[batchId] ?? 0) + 1,
+        };
+        return { ...next, batches, activeBatchId, batchEpochs };
       }
       const batches = syncBatchesWithRuns(next.batches, next.runs);
       const activeBatchId = deriveActiveBatchId(
@@ -802,7 +849,8 @@ export function appStoreReducer(
       const waitingHost = state.verificationWaiting[runId];
       const waitingStale =
         waitingHost !== undefined &&
-        (waitingHost !== nextPendingHost || isTerminalRunState(run.state));
+        (waitingHost !== nextPendingHost ||
+          run.state !== "awaiting_verification");
       const snapshotChanged =
         !existingRun || !sameRunSummary(existingRun, run);
       const nextRuns = snapshotChanged
@@ -829,79 +877,145 @@ export function appStoreReducer(
         activeBatchId,
       };
     }
+    case "batch_query_started": {
+      return {
+        ...state,
+        batchQueryBases: {
+          ...state.batchQueryBases,
+          [action.requestId]: {
+            batchId: action.batchId,
+            baseEpochs: state.runEpochs,
+            batchEpoch: state.batchEpochs[action.batchId] ?? 0,
+          },
+        },
+      };
+    }
+    case "batch_query_failed": {
+      if (!(action.requestId in state.batchQueryBases)) {
+        return state;
+      }
+      const nextQueryBases = { ...state.batchQueryBases };
+      delete nextQueryBases[action.requestId];
+      return { ...state, batchQueryBases: nextQueryBases };
+    }
     case "batch_loaded": {
       const batch = action.batch;
-      const nextBatch: BatchSummary = {
-        ...batch,
-        runs: batch.runs.map((run) => ({
-          ...run,
-          pending_verification: isTerminalRunState(run.state)
-            ? null
-            : run.pending_verification &&
-                (state.excludedHosts[run.run_id] ?? []).includes(
-                  run.pending_verification.host,
-                )
-              ? null
-              : run.pending_verification,
-        })),
-      };
+      const batchId = batch.batch_id;
+      const requestId = action.requestId;
+      let nextQueryBases = state.batchQueryBases;
+      const queryBase =
+        requestId !== undefined
+          ? state.batchQueryBases[requestId]
+          : undefined;
+      if (requestId !== undefined && requestId in nextQueryBases) {
+        nextQueryBases = { ...nextQueryBases };
+        delete nextQueryBases[requestId];
+      }
+      const appliedGeneration = state.batchRefreshApplied[batchId] ?? 0;
+      if (requestId !== undefined && requestId <= appliedGeneration) {
+        return nextQueryBases === state.batchQueryBases
+          ? state
+          : { ...state, batchQueryBases: nextQueryBases };
+      }
+      const baseEpochs =
+        action.baseEpochs ??
+        (queryBase && queryBase.batchId === batchId
+          ? queryBase.baseEpochs
+          : undefined) ??
+        state.runEpochs;
+      const baseBatchEpoch =
+        action.baseBatchEpoch ??
+        (queryBase && queryBase.batchId === batchId
+          ? queryBase.batchEpoch
+          : undefined);
+      if (
+        baseBatchEpoch !== undefined &&
+        (state.batchEpochs[batchId] ?? 0) > baseBatchEpoch
+      ) {
+        // A newer batch_progress hint arrived after this get_batch query
+        // started; ignore the stale batch snapshot.
+        return nextQueryBases === state.batchQueryBases
+          ? state
+          : { ...state, batchQueryBases: nextQueryBases };
+      }
       let runs = state.runs;
-      for (const incoming of nextBatch.runs) {
+      let runEpochs = state.runEpochs;
+      const memberRuns: RunSummary[] = [];
+      const existingBatch = state.batches[batchId];
+      for (const incomingRaw of batch.runs) {
+        const runId = incomingRaw.run_id;
+        const localEpoch = state.runEpochs[runId] ?? 0;
+        const baseEpoch = baseEpochs[runId] ?? 0;
+        if (localEpoch > baseEpoch) {
+          const existingRun =
+            runs.find((candidate) => candidate.run_id === runId) ??
+            existingBatch?.runs.find((candidate) => candidate.run_id === runId);
+          if (existingRun) {
+            memberRuns.push(existingRun);
+          }
+          continue;
+        }
+        const incoming = sanitizeIncomingRun(
+          incomingRaw,
+          state.excludedHosts[runId] ?? [],
+        );
         const existing = runs.find(
-          (candidate) => candidate.run_id === incoming.run_id,
+          (candidate) => candidate.run_id === runId,
         );
         if (existing) {
-          const merged = mergeAuthoritativeRun(
-            existing,
-            sanitizeIncomingRun(
-              incoming,
-              state.excludedHosts[incoming.run_id] ?? [],
-            ),
-          );
+          const merged = mergeAuthoritativeRun(existing, incoming);
           if (!sameRunSummary(existing, merged)) {
             runs = upsertById(runs, "run_id", merged);
+            runEpochs = bumpRunEpoch(runEpochs, runId);
+            memberRuns.push(merged);
+          } else {
+            memberRuns.push(existing);
           }
         } else {
-          runs = upsertById(
-            runs,
-            "run_id",
-            sanitizeIncomingRun(
-              incoming,
-              state.excludedHosts[incoming.run_id] ?? [],
-            ),
-          );
+          runs = upsertById(runs, "run_id", incoming);
+          runEpochs = bumpRunEpoch(runEpochs, runId);
+          memberRuns.push(incoming);
         }
       }
-      const batchesWithIncoming = {
-        ...state.batches,
-        [batch.batch_id]: nextBatch,
+      const nextBatch: BatchSummary = {
+        ...batch,
+        ...batchCounts(memberRuns),
+        total_runs: memberRuns.length,
+        runs: memberRuns,
       };
-      const batches = syncBatchesWithRuns(batchesWithIncoming, runs);
-      const currentBatch = batches[batch.batch_id] ?? nextBatch;
+      const batches = {
+        ...state.batches,
+        [batchId]: nextBatch,
+      };
       let activeBatchId = state.activeBatchId;
-      if (
-        action.activate === true ||
-        currentBatch.active_runs > 0
-      ) {
-        activeBatchId = batch.batch_id;
+      if (action.activate === true || nextBatch.active_runs > 0) {
+        activeBatchId = batchId;
       } else if (
-        activeBatchId === batch.batch_id &&
-        currentBatch.active_runs === 0
+        activeBatchId === batchId &&
+        nextBatch.active_runs === 0
       ) {
         activeBatchId = null;
       }
       if (activeBatchId === null) {
         activeBatchId = deriveActiveBatchId(batches, runs, null);
       }
+      const nextApplied =
+        requestId !== undefined && requestId > appliedGeneration
+          ? requestId
+          : appliedGeneration;
+      const batchRefreshApplied =
+        requestId !== undefined
+          ? { ...state.batchRefreshApplied, [batchId]: nextApplied }
+          : state.batchRefreshApplied;
       return {
         ...state,
         runs,
+        runEpochs,
         batches,
         activeBatchId,
-        batchProgress: withoutBatchProgress(
-          state.batchProgress,
-          batch.batch_id,
-        ),
+        batchProgress: withoutBatchProgress(state.batchProgress, batchId),
+        batchQueryBases: nextQueryBases,
+        batchRefreshApplied,
       };
     }
     case "batch_started": {

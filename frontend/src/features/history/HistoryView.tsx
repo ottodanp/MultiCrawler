@@ -145,7 +145,6 @@ export function HistoryView() {
   }
 
   function handleHostFilterChange(value: string) {
-    resetForFilterChange();
     setHostInput(value);
   }
 
@@ -155,6 +154,7 @@ export function HistoryView() {
       return;
     }
     const timer = setTimeout(() => {
+      resetForFilterChange();
       setHostFilter(trimmed);
     }, 200);
     return () => {
@@ -351,11 +351,19 @@ export function HistoryView() {
                           run={run}
                           showPauseReason={false}
                           onUpdated={(updated) => {
-                            setItems((current) =>
-                              current.map((item) =>
+                            setItems((current) => {
+                              if (
+                                stateFilter &&
+                                updated.state !== stateFilter
+                              ) {
+                                return current.filter(
+                                  (item) => item.run_id !== updated.run_id,
+                                );
+                              }
+                              return current.map((item) =>
                                 item.run_id === updated.run_id ? updated : item,
-                              ),
-                            );
+                              );
+                            });
                           }}
                         />
                         <Button

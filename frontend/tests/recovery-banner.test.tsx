@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import { MockApi } from "@/lib/ipc/mock-api";
+import type { RunSummary } from "@/lib/ipc/types";
 
 function renderAt(api: MockApi, hash: string) {
   window.history.replaceState(null, "", hash);
@@ -165,6 +166,79 @@ describe("Recovery banner", () => {
         screen.queryByRole("region", { name: "Interrupted run recovery" }),
       ).toBeNull();
     });
+  });
+
+  it("disables confirm while resume is pending and guards against double submission", async () => {
+    const api = new MockApi();
+    const interrupted = api.seedInterruptedRun();
+    let resolveResume!: (run: RunSummary) => void;
+    const resumeSpy = vi
+      .spyOn(api, "resumeRun")
+      .mockImplementationOnce(
+        () =>
+          new Promise<RunSummary>((resolve) => {
+            resolveResume = resolve;
+          }),
+      );
+    renderAt(api, "#/");
+    const region = await screen.findByRole("region", {
+      name: "Interrupted run recovery",
+    });
+    fireEvent.click(within(region).getByRole("button", { name: "Resume" }));
+    const dialog = await screen.findByRole("dialog");
+    const confirm = within(dialog).getByRole("button", {
+      name: "Confirm resume",
+    }) as HTMLButtonElement;
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(confirm.disabled).toBe(true);
+    });
+    fireEvent.click(confirm);
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(resumeSpy).toHaveBeenCalledWith(interrupted.run_id);
+    await act(async () => {
+      resolveResume({
+        ...interrupted,
+        state: "running",
+        pause_reason: null,
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("region", { name: "Interrupted run recovery" }),
+      ).toBeNull();
+    });
+  });
+
+  it("shows a cancel failure inline and keeps the interrupted run in the banner", async () => {
+    const api = new MockApi();
+    api.seedInterruptedRun();
+    vi.spyOn(api, "cancelRun").mockRejectedValueOnce({
+      code: "storage_error",
+      message: "cancel could not finalize results",
+      field: "run_id",
+    });
+    renderAt(api, "#/");
+    const region = await screen.findByRole("region", {
+      name: "Interrupted run recovery",
+    });
+    fireEvent.click(within(region).getByRole("button", { name: "Cancel" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm cancel" }),
+    );
+    expect(
+      await screen.findByText("Recovery action failed"),
+    ).toBeTruthy();
+    expect(
+      await screen.findByText("cancel could not finalize results"),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(
+      screen.getByRole("region", { name: "Interrupted run recovery" }),
+    ).toBeTruthy();
   });
 
   it("keeps the resume dialog open with the backend error when resume fails", async () => {

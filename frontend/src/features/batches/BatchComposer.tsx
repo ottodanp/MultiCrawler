@@ -30,6 +30,22 @@ function defaultNavigate(route: Route) {
   }
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function messageMentionsDomain(message: string, domain: string): boolean {
+  const normalized = domain.trim().toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  const pattern = new RegExp(
+    `(^|[^a-z0-9.-])${escapeRegExp(normalized)}($|[^a-z0-9.-])`,
+    "i",
+  );
+  return pattern.test(message);
+}
+
 export interface BatchComposerProps {
   navigate?: (route: Route) => void;
 }
@@ -140,9 +156,7 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
         nextRowErrors[field] = message;
       } else {
         for (const site of selectedSites) {
-          if (
-            message.toLowerCase().includes(site.registrable_domain.toLowerCase())
-          ) {
+          if (messageMentionsDomain(message, site.registrable_domain)) {
             nextRowErrors[site.site_id] = message;
           }
         }
@@ -221,6 +235,9 @@ export function BatchComposer({ navigate }: BatchComposerProps) {
                 gap="4"
                 paddingY="8"
                 borderTop={index > 0}
+                role="group"
+                aria-label={`Site ${site.name}`}
+                data-site-id={site.site_id}
               >
                 <label
                   style={{

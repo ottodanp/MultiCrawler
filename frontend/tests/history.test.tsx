@@ -357,6 +357,120 @@ describe("History view", () => {
     expect(stateSelect.value).toBe("completed_with_errors");
   });
 
+  it("does not get stuck loading when the host input is typed and reverted within the debounce window", async () => {
+    const api = new MockApi();
+    api.seedRun(
+      runFixture({
+        run_id: "run-revert-filter",
+        site_name: "Revert Filter Site",
+        root_url: "https://revert.test/",
+        registrable_domain: "revert.test",
+        state: "completed",
+      }),
+    );
+    renderHistory(api);
+    expect(await screen.findByText("Revert Filter Site")).toBeTruthy();
+    const listSpy = vi.spyOn(api, "listRuns");
+    const callsBefore = listSpy.mock.calls.length;
+    const hostInput = screen.getByLabelText("Host filter") as HTMLInputElement;
+    fireEvent.change(hostInput, { target: { value: "temporary" } });
+    fireEvent.change(hostInput, { target: { value: "" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    expect(hostInput.value).toBe("");
+    expect(screen.queryByText("Loading run history…")).toBeNull();
+    expect(screen.getByText("Revert Filter Site")).toBeTruthy();
+    expect(listSpy.mock.calls.length).toBe(callsBefore);
+  });
+
+  it("removes rows from History when row controls move them outside the active state filter", async () => {
+    const api = new MockApi();
+    api.seedRun(
+      runFixture({
+        run_id: "filter-paused-1",
+        site_name: "Paused One",
+        root_url: "https://paused-one.test/",
+        registrable_domain: "paused-one.test",
+        state: "paused",
+        pause_reason: "user",
+      }),
+    );
+    api.seedRun(
+      runFixture({
+        run_id: "filter-paused-2",
+        site_name: "Paused Two",
+        root_url: "https://paused-two.test/",
+        registrable_domain: "paused-two.test",
+        state: "paused",
+        pause_reason: "user",
+      }),
+    );
+    api.seedRun(
+      runFixture({
+        run_id: "filter-awaiting-1",
+        site_name: "Awaiting One",
+        root_url: "https://awaiting-one.test/",
+        registrable_domain: "awaiting-one.test",
+        state: "awaiting_verification",
+      }),
+    );
+    const listSpy = vi.spyOn(api, "listRuns");
+    renderHistory(api);
+    expect(await screen.findByText("Paused One")).toBeTruthy();
+    const stateSelect = screen.getByLabelText(
+      "State filter",
+    ) as HTMLSelectElement;
+    fireEvent.change(stateSelect, { target: { value: "paused" } });
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith({ state: "paused" });
+    });
+    expect(await screen.findByText("Paused One")).toBeTruthy();
+    expect(screen.getByText("Paused Two")).toBeTruthy();
+    expect(screen.queryByText("Awaiting One")).toBeNull();
+
+    fireEvent.click(
+      within(rowFor("Paused One")).getByRole("button", { name: "Resume" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText("Paused One")).toBeNull();
+    });
+    expect(screen.getByText("Paused Two")).toBeTruthy();
+
+    fireEvent.click(
+      within(rowFor("Paused Two")).getByRole("button", { name: "Cancel run" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm cancel" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText("Paused Two")).toBeNull();
+    });
+    expect(
+      await screen.findByText("No runs match these filters."),
+    ).toBeTruthy();
+
+    fireEvent.change(stateSelect, {
+      target: { value: "awaiting_verification" },
+    });
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith({
+        state: "awaiting_verification",
+      });
+    });
+    expect(await screen.findByText("Awaiting One")).toBeTruthy();
+    fireEvent.click(
+      within(rowFor("Awaiting One")).getByRole("button", { name: "Pause" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText("Awaiting One")).toBeNull();
+    });
+    expect(
+      await screen.findByText("No runs match these filters."),
+    ).toBeTruthy();
+  });
+
   it("keeps MockApi listRuns filters and cursor pagination deterministic", async () => {
     const api = new MockApi();
     api.seedRun(
