@@ -1,6 +1,6 @@
 # MultiCrawler Frontend
 
-Next.js 16 App Router + Once UI 3 static-export desktop UI for MultiCrawler. The single page is served by the Tauri shell from `frontend/out/` and routes views by URL hash.
+Next.js 16 App Router + Once UI 3 static-export desktop UI for MultiCrawler. The single exported page (`frontend/out/index.html`) is served by the Tauri 2 shell and routes every view by URL hash.
 
 ## Setup
 
@@ -8,32 +8,56 @@ Next.js 16 App Router + Once UI 3 static-export desktop UI for MultiCrawler. The
 npm.cmd install
 ```
 
+The build is self-contained: pinned Once UI `3.7.0`, Next `16.5.2`, React `19.3.1`, and bundled local `.woff2` fonts from `src/fonts/`. No remote fonts, scripts, styles, or HTTP requests are used by the frontend.
+
 ## Scripts
 
 | Script | Purpose |
 |---|---|
-| `npm.cmd run dev` | Next.js development server at `http://localhost:3000` |
+| `npm.cmd run dev` | Next.js development server at `http://localhost:3000` (browser development with `MockApi`) |
 | `npm.cmd run typecheck` | `tsc --noEmit` |
-| `npm.cmd run lint` | ESLint CLI |
-| `npm.cmd run test` | Vitest + React Testing Library with jsdom |
-| `npm.cmd run build` | Static export to `frontend/out/` |
-| `npm.cmd run check:export` | Verify `frontend/out/` has no remote `http(s)` references and no missing local assets |
+| `npm.cmd run lint` | ESLint CLI (`eslint .`; Next 16 has no `next lint`) |
+| `npm.cmd run test` | Vitest + React Testing Library in jsdom (all backend calls via `MockApi`) |
+| `npm.cmd run build` | Static export to `frontend/out/` with `output: "export"`, `trailingSlash: true`, `images.unoptimized: true` |
+| `npm.cmd run check:export` | Scans every exported HTML, CSS, and JS file in `frontend/out/` for remote `http(s)` references, CSS `url()`/`@import`, media/network targets, and missing or escaping local assets |
 
-## Architecture
+Run `check:export` after `build`; it inspects the existing export and does not build.
 
-- `src/app/layout.tsx` imports Once UI styles, loads bundled local fonts from `src/fonts/` with `next/font/local`, renders `ThemeInit`, and wraps the app in `Providers`.
-- `once-ui.config.ts` defines the `ops` theme preset with `solid: "color"`.
-- `src/components/app-shell.tsx` is the single hash-routed operations shell. `src/lib/routing/hash-route.ts` parses and builds `#/`, `#/sites`, `#/sites/new`, `#/sites/<id>`, `#/batches/<id>`, `#/runs/<id>/<tab>`, `#/history`, `#/patterns`, and `#/settings`; unknown hashes fall back to the Dashboard.
-- `src/features/sites/` contains the saved site list, site editor (crawl limits, URL patterns, robots.txt toggle, validation, save-before-start), delete confirmation dialog, and crawl field helpers.
-- `src/features/runs/` contains the single-run launcher, live run overview with effective-setting warnings, tabbed Run Details shell, subdomain exclusion dialog, cancel-run dialog, and the paginated Links explorer; `src/features/logs/LogPanel.tsx` renders the bounded, paged, follow-tail run log.
-- `src/lib/ipc/types.ts` mirrors the stage contract's DTO Reference (v1), command requests, and stream events with snake_case wire names.
-- `src/lib/ipc/api.ts` defines `MultiCrawlerApi`; `src/lib/ipc/tauri-api.ts` is the only module importing `@tauri-apps/api/core`; `src/lib/ipc/mock-api.ts` is the deterministic in-memory adapter used in browser development and tests.
-- `src/lib/ipc/fixtures.ts` holds typed fixtures and the deterministic stream event sequence used by the contract-parity tests.
-- `src/lib/ipc/validation.ts` validates site form values and maps `CmdError` fields to form fields.
-- `src/lib/store/event-reducer.ts` applies stream events with per-run `seq` stale-drop and a bounded log ring; `src/lib/store/app-store.tsx` subscribes to events and resyncs command snapshots.
-- Components never call Tauri directly and render backend data as plain React text.
+## Architecture Boundaries
 
-## Notes
+- **One static route, hash router.** `src/app/page.tsx` renders `AppShell`; `src/lib/routing/hash-route.ts` parses and builds `#/`, `#/sites`, `#/sites/new`, `#/sites/<id>`, `#/batches/<batch_id>`, `#/runs/<run_id>/<overview|subdomains|links|findings|files|log>`, `#/history`, `#/patterns`, and `#/settings`. Unknown or malformed hashes fall back to `#/`.
+- **Typed IPC adapter only.** `src/lib/ipc/types.ts` mirrors the stage contract's DTO Reference (v1), command requests, and stream events field-for-field in `snake_case`. `src/lib/ipc/api.ts` defines `MultiCrawlerApi` and the contract command order. `src/lib/ipc/tauri-api.ts` is the only module that imports `@tauri-apps/api/core` (`invoke` and `Channel`); components receive the API through `MultiCrawlerApiProvider` and never call Tauri directly. There are no Tauri fs, shell, or HTTP plugin imports.
+- **Mock adapter.** `src/lib/ipc/mock-api.ts` implements every command deterministically with cloned fixture data in `src/lib/ipc/fixtures.ts`, controllable event emission (`emit`, `emitSequence`, verification helpers), and test helpers for settings (`queueOutputRootChoice`, `queueOutputRootCancel`). Mock settings validation mirrors the contract: concurrency is an integer 1-128 and `output_root` must be absolute and either the saved root or a path previously returned by `pickOutputRoot` and retained. Mock registrable-domain derivation is a small fixture-only approximation (KI-4); production reads backend-computed `registrable_domain`.
+- **State and event resync.** `src/lib/store/event-reducer.ts` applies stream events with a per-run `seq` stale-drop fence, bounded log ring, verification outcomes/queue state, and run/batch races. `src/lib/store/app-store.tsx` subscribes once, buffers events during bootstrap, replays them in seq order, re-queries authoritative snapshots on resubscribe (`listRuns`, `getAppSettings`), and keeps app-wide settings in the store (`settings_loaded`). Views fetch their own snapshots on mount and react to `run_data_changed`/`run_finished` hints with debounced refetches. Commands remain authoritative; events are hints.
+- **Views by feature.** `src/features/sites`, `patterns`, `runs`, `batches`, `history`, `logs`, `sessions`, `verification`, `settings`, and `dashboard`. Shared route shell pieces live in `src/components/` (`app-shell.tsx`, `ErrorBoundary.tsx`, `RecoveryBanner.tsx`, `view-shell.tsx`). `features/runs/EmptyStates.tsx` holds semantic empty states with next actions. `ErrorBoundary` wraps routed views and offers a focused **Return to Dashboard** recovery button.
+- **Settings.** `#/settings` (`features/settings/SettingsView.tsx`, `OutputRootField.tsx`) loads `getAppSettings`, shows the output root read-only with a native **Change folder** action (`pickOutputRoot`), validates app-wide concurrency 1-128 inline, and saves only `{output_root, global_concurrency}` through `saveAppSettings`. Picked folders update the draft only; cancelling the picker (`path: null`) leaves the saved root unchanged and makes no save call. New outputs use the saved root only after Save; existing run outputs are untouched. Mounting never changes the gate.
 
-- Build `frontend/out/` before running `check:export`; the check inspects the existing export and does not build it.
-- Bundled fonts are Space Grotesk (heading), IBM Plex Sans (body/label), and IBM Plex Mono (code) under the SIL Open Font License.
+## Styling and Theme
+
+- `src/app/layout.tsx` imports Once UI `styles.css`/`tokens.css`, then local `globals.css`, loads bundled `next/font/local` fonts (Space Grotesk heading, IBM Plex Sans body, IBM Plex Mono code), renders `ThemeInit`, and wraps the app in `Providers` (`LayoutProvider`, `ThemeProvider`, `DataThemeProvider`, `ToastProvider`, `IconProvider`, API, store).
+- `once-ui.config.ts` uses `themePreset("ops", { style: { solid: "color" } })` with the `ops` dark/compact operations surface and a single brand accent.
+- `src/app/globals.css` contains local-only shell polish: `.mc-shell`/`.mc-view-content` narrow-window spacing below 1180 px, `.mc-table-scroll` horizontal table scrolling, capped/scrolling `[role="dialog"]` height, and `@media (prefers-reduced-motion: reduce)` overrides. Below 1180 px `NarrowRailSync` folds the Once UI sidebar to its compact icon rail with tooltips.
+- Status tags always pair color with a text label; long URLs/hostnames wrap or truncate with accessible full text.
+
+## Security and Rendering Rules
+
+- All crawled/backend content (site names, root URLs, anchor text, findings, log lines, file names, error messages, paths) is rendered as plain React text nodes. There is no `dangerouslySetInnerHTML`, `innerHTML`, `eval`, `new Function`, `window.open`, or crawled-HTML preview.
+- Crawl-derived URLs are non-clickable text. Only internal `#/...` hash routes are links/buttons.
+- Imported Cookie headers are entered in a password-type field that clears after save and is never prefilled; session status returns only presence/length/profile flags.
+- No remote scripts, styles, fonts, images, or network calls exist in the frontend. `TauriApi` is the sole Tauri import boundary so the production WebView capability set stays limited to stage-contract commands.
+- The Tauri production CSP and capabilities are owned by the `client` branch. `check:export` enforces the static export side: it scans every exported HTML/CSS/JS file for remote HTTP(S) references in attributes, inline styles, CSS `url()`/`@import`, scripts, `fetch`/XHR/WebSocket/EventSource/beacon, dynamic imports, and missing/escaping local assets. The allowlist in `scripts/check-export.mjs` is limited to documented inert framework/doc/test-origin strings; new entries require justification.
+
+## Tests and Checks
+
+- `tests/settings-view.test.tsx`: settings load/save/picker/cancel/error/validation and store resync plus MockApi settings/picker parity.
+- `tests/security-rendering.test.tsx`: adversarial `<img onerror>`, `<script>`, `javascript:` link, and canary-cookie fixtures rendered literally across site names, URLs, links, findings, logs, files, and errors; jsdom canary flags prove no script execution; source scans prove no injection sinks, network APIs, remote asset references, or Tauri imports outside `tauri-api.ts`.
+- `tests/accessibility.test.tsx`: nav/active state, form labels/`aria-invalid`/`aria-describedby`, tabs keyboard/ARIA, dialog/verification focus trap and restoration, live regions (alert/toast/progress/log/coverage), error boundary fallback keyboard action, semantic empty-state headings, and compact-rail/table-scroll/reduced-motion checks.
+- `tests/error-boundary.test.tsx`: routed view failure fallback and hash reset without blank screen, including hostile error text.
+- `tests/check-export.test.ts`: export scanner accepts local-only output and rejects remote HTML/CSS/JS references and missing local assets.
+- Existing suite covers contract parity, adapter mapping, store reducer/resync, site/pattern editors, runs, links, findings, files, logs, sessions, verification, batches, history, and recovery. All tests use `MockApi`/jsdom and never call the public internet or a real Tauri runtime.
+
+## Limitations and Manual Gate Checks
+
+- jsdom tests verify DOM structure, ARIA attributes, focus movement, and CSS rule presence; they cannot verify real browser layout, computed contrast, native WebView2 focus order, or reduced-motion animation behavior. The Stage 5 gate must record manual checks in the installed Tauri/WebView2 app for: real keyboard tab order, dialog focus traps/restoration, computed contrast for the `ops` theme, compact rail below 1180 px, reduced-motion behavior, production CSP with no console violations, adversarial fixtures staying inert with no canary-origin request, and capabilities exposing only stage-contract commands.
+- Tauri debug/release builds, CSP configuration, Windows installer, and live integration are owned by the `client`/stage gate; this package only emits the static export and verifies it offline.
+- Known issues and accepted limitations are tracked in `docs/project/known-issues.md` on `main`.

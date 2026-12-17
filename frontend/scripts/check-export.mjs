@@ -291,6 +291,11 @@ export function scanExport(targetDir = outDir) {
       /\burl\(\s*["']?(https?:\/\/[^"'`)\s]+)/g,
       /\bpublicPath\s*[:=]\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
       /\bassetPrefix\s*[:=]\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\bnew\s+Request\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\bnew\s+(?:Audio|Image)\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\bXMLHttpRequest\b[\s\S]{0,200}?\.open\s*\(\s*["'][A-Z]+["']\s*,\s*["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\b(?:import|export)\s+(?:[^"'`;]*?\s+from\s+)?["'`](https?:\/\/[^"'`]+)["'`]/g,
+      /\brequire\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]\s*\)/g,
     ];
 
     for (const pattern of networkPatterns) {
