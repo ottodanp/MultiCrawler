@@ -18,6 +18,7 @@ pub mod flags;
 pub mod frontier;
 pub mod gate;
 pub mod http;
+mod metrics;
 pub mod outputs;
 pub mod paths;
 pub mod robots;

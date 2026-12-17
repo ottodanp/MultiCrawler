@@ -13,6 +13,7 @@ use crate::config::CrawlRunSpec;
 use crate::error::CrawlError;
 use crate::gate::RequestGate;
 use crate::http::{AttemptOutcome, HttpSession, MAX_RETRY_AFTER, jittered_backoff};
+use crate::metrics::RunMetrics;
 use crate::run::OriginPacer;
 use crate::store::Store;
 use crate::store::queries::{CachedRobots, RobotsOutcome};
@@ -145,10 +146,18 @@ impl RobotsLoader {
     /// Construct a loader with default timeouts, no browser cookies, and the
     /// run's scope so robots redirects cannot leave the registrable domain.
     pub fn new(spec: &CrawlRunSpec) -> Result<Self, CrawlError> {
+        Self::new_with_metrics(spec, RunMetrics::new())
+    }
+
+    /// Construct a loader whose robots fetches contribute to `metrics`.
+    pub(crate) fn new_with_metrics(
+        spec: &CrawlRunSpec,
+        metrics: std::sync::Arc<RunMetrics>,
+    ) -> Result<Self, CrawlError> {
         let root = normalize_root_url(&spec.root_url)?;
         let scope_info = resolve_scope_for_url(&root)?;
         Ok(Self {
-            session: HttpSession::for_robots(spec)?,
+            session: HttpSession::for_robots_with_metrics(spec, metrics)?,
             scope_info: Some(scope_info),
         })
     }

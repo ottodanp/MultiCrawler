@@ -39,6 +39,7 @@ use crate::http::{
     AttemptOutcome, ChallengeSignal, FetchFailureKind, HttpSession, MAX_ATTEMPTS,
     MAX_REDIRECT_HOPS, MAX_RETRY_AFTER, detect_rendered_challenge, jittered_backoff,
 };
+use crate::metrics::RunMetrics;
 use crate::outputs::publish::{StageOutcome, StagedArtifact, cleanup_staged_artifact};
 use crate::robots::{RobotsLoader, RobotsRules, origin_key};
 use crate::run_dir;
@@ -307,13 +308,24 @@ pub(crate) struct EventEmitter {
     pending: std::sync::Mutex<PendingEvents>,
     last_progress_emit: std::sync::Mutex<Option<Instant>>,
     last_data_emit: std::sync::Mutex<Option<Instant>>,
+    metrics: Option<Arc<RunMetrics>>,
 }
 
 impl EventEmitter {
+    #[cfg(test)]
     pub(crate) fn new(
         run_id: RunId,
         sender: mpsc::Sender<RunEvent>,
         persisted_max_seq: u64,
+    ) -> Self {
+        Self::new_with_metrics(run_id, sender, persisted_max_seq, None)
+    }
+
+    pub(crate) fn new_with_metrics(
+        run_id: RunId,
+        sender: mpsc::Sender<RunEvent>,
+        persisted_max_seq: u64,
+        metrics: Option<Arc<RunMetrics>>,
     ) -> Self {
         Self {
             run_id,
@@ -324,6 +336,7 @@ impl EventEmitter {
             pending: std::sync::Mutex::new(PendingEvents::default()),
             last_progress_emit: std::sync::Mutex::new(None),
             last_data_emit: std::sync::Mutex::new(None),
+            metrics,
         }
     }
 
@@ -452,7 +465,10 @@ impl EventEmitter {
             })
             .await?;
         }
-        if let Some((state, progress)) = progress {
+        if let Some((state, mut progress)) = progress {
+            if let Some(metrics) = &self.metrics {
+                metrics.apply_to_progress(&mut progress);
+            }
             let now = Instant::now();
             let due = {
                 let mut last = self
@@ -592,6 +608,21 @@ pub(crate) async fn emit_progress(
     _at: &Timestamp,
 ) -> Result<(), CrawlError> {
     emitter.queue_progress(state, progress);
+    Ok(())
+}
+
+/// Queue a fresh persisted progress snapshot with live telemetry applied.
+/// Used by periodic flush ticks so long or streaming requests still produce
+/// live progress updates even when URL counters do not change.
+pub(crate) fn queue_current_progress(
+    store: &Store,
+    emitter: &EventEmitter,
+) -> Result<(), CrawlError> {
+    let mut snapshot = store.snapshot()?;
+    if let Some(metrics) = store.metrics() {
+        metrics.apply_to_progress(&mut snapshot.progress);
+    }
+    emitter.queue_progress(snapshot.state, snapshot.progress);
     Ok(())
 }
 
@@ -960,9 +991,16 @@ pub(crate) async fn start_run(
     if let Some(version) = provision.version.clone() {
         store.set_browser_version(Some(version)).await?;
     }
+    let metrics = crate::metrics::fresh_metrics_for_run_dir(run_dir);
+    store.attach_metrics(Arc::clone(&metrics));
 
     let persisted_max_seq = store.max_event_seq()?;
-    let emitter = Arc::new(EventEmitter::new(run_id.clone(), events, persisted_max_seq));
+    let emitter = Arc::new(EventEmitter::new_with_metrics(
+        run_id.clone(),
+        events,
+        persisted_max_seq,
+        Some(metrics),
+    ));
     let control = Arc::new(RunControl::new());
     let handle = spawn_run_task(
         store,
@@ -1023,10 +1061,17 @@ pub(crate) async fn resume_run(
 
     let lock = acquire_run_ownership(run_dir, stored.state)?;
     store.verify_writable().await?;
+    let metrics = crate::metrics::resume_metrics_for_run_dir(run_dir);
+    store.attach_metrics(Arc::clone(&metrics));
     let now = now_timestamp();
     store.requeue_in_flight(&now).await?;
     let max_seq = store.max_event_seq()?;
-    let emitter = Arc::new(EventEmitter::new(stored.run_id.clone(), events, max_seq));
+    let emitter = Arc::new(EventEmitter::new_with_metrics(
+        stored.run_id.clone(),
+        events,
+        max_seq,
+        Some(metrics),
+    ));
     if let Ok((progress_at, data_at)) = store.latest_rate_event_times() {
         let now = Utc::now();
         let recent_age = |timestamp: Option<String>| {
@@ -3942,7 +3987,9 @@ impl<'a> RunContext<'a> {
             url: url.clone(),
             policy: Arc::clone(&policy) as Arc<dyn BrowserRequestPolicy + '_>,
         };
+        let in_flight = self.fetcher.metrics().track_in_flight();
         let result = gateway.render(render_request).await;
+        drop(in_flight);
         drop(permit);
         drop(render_guard);
         let redirect_links = policy.take_redirect_links();
@@ -6860,9 +6907,10 @@ async fn run_supervisor(
         scope: config.scope,
     };
     let filters = FrontierPolicy::new(spec)?;
-    let fetcher = HttpSession::new(spec, secrets)?;
+    let metrics = store.metrics().unwrap_or_default();
+    let fetcher = HttpSession::new_with_metrics(spec, secrets, Arc::clone(&metrics))?;
     let robots = if spec.respect_robots_txt {
-        Some(RobotsLoader::new(spec)?)
+        Some(RobotsLoader::new_with_metrics(spec, Arc::clone(&metrics))?)
     } else {
         None
     };
@@ -7172,7 +7220,9 @@ async fn run_supervisor(
                         }
                     }
                     _ = flush_ticker.tick() => {
-                        if let Err(error) = emitter.flush_pending(store).await {
+                        if let Err(error) = queue_current_progress(store, emitter) {
+                            flush_error = Some(error);
+                        } else if let Err(error) = emitter.flush_pending(store).await {
                             flush_error = Some(error);
                         }
                     }
@@ -7212,7 +7262,9 @@ async fn run_supervisor(
                     }
                 }
                 _ = flush_ticker.tick() => {
-                    if let Err(error) = emitter.flush_pending(store).await {
+                    if let Err(error) = queue_current_progress(store, emitter) {
+                        flush_error = Some(error);
+                    } else if let Err(error) = emitter.flush_pending(store).await {
                         flush_error = Some(error);
                     }
                 }
@@ -7233,7 +7285,9 @@ async fn run_supervisor(
                 }
             }
             _ = flush_ticker.tick() => {
-                if let Err(error) = emitter.try_flush_pending(store).await {
+                if let Err(error) = queue_current_progress(store, emitter) {
+                    flush_error = Some(error);
+                } else if let Err(error) = emitter.try_flush_pending(store).await {
                     flush_error = Some(error);
                 }
             }

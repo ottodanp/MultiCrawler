@@ -590,6 +590,9 @@ pub fn run_progress(conn: &Connection) -> Result<RunProgress, CrawlError> {
         excluded: excluded.max(0) as u64,
         pages_per_second: None,
         active_hosts: active_hosts.max(0) as u64,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
     })
 }
 

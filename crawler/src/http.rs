@@ -14,6 +14,7 @@ use crate::config::{CrawlRunSpec, RunSecrets};
 use crate::cookies::{RunCookieJar, build_cookie_jar};
 use crate::error::CrawlError;
 use crate::events::VerificationReason;
+use crate::metrics::RunMetrics;
 use crate::url_scope::normalize_root_url;
 
 /// Fixed maximum decoded response body size (10 MiB).
@@ -258,11 +259,20 @@ pub struct HttpSession {
     timeouts: HttpTimeouts,
     max_body_bytes: usize,
     jar: Option<std::sync::Arc<RunCookieJar>>,
+    metrics: std::sync::Arc<RunMetrics>,
 }
 
 impl HttpSession {
     /// Build a session with the contract default timeouts and body cap.
     pub fn new(spec: &CrawlRunSpec, secrets: &RunSecrets) -> Result<Self, CrawlError> {
+        Self::new_with_metrics(spec, secrets, RunMetrics::new())
+    }
+
+    pub(crate) fn new_with_metrics(
+        spec: &CrawlRunSpec,
+        secrets: &RunSecrets,
+        metrics: std::sync::Arc<RunMetrics>,
+    ) -> Result<Self, CrawlError> {
         let start_url = normalize_root_url(&spec.root_url)?;
         Self::build(
             &start_url,
@@ -271,6 +281,7 @@ impl HttpSession {
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
             true,
+            metrics,
         )
     }
 
@@ -288,6 +299,7 @@ impl HttpSession {
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
             true,
+            RunMetrics::new(),
         )
     }
 
@@ -301,6 +313,21 @@ impl HttpSession {
         spec: &CrawlRunSpec,
         timeouts: HttpTimeouts,
     ) -> Result<Self, CrawlError> {
+        Self::for_robots_with_metrics_and_timeouts(spec, timeouts, RunMetrics::new())
+    }
+
+    pub(crate) fn for_robots_with_metrics(
+        spec: &CrawlRunSpec,
+        metrics: std::sync::Arc<RunMetrics>,
+    ) -> Result<Self, CrawlError> {
+        Self::for_robots_with_metrics_and_timeouts(spec, HttpTimeouts::default(), metrics)
+    }
+
+    fn for_robots_with_metrics_and_timeouts(
+        spec: &CrawlRunSpec,
+        timeouts: HttpTimeouts,
+        metrics: std::sync::Arc<RunMetrics>,
+    ) -> Result<Self, CrawlError> {
         let start_url = normalize_root_url(&spec.root_url)?;
         Self::build(
             &start_url,
@@ -309,9 +336,11 @@ impl HttpSession {
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
             false,
+            metrics,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         start_url: &Url,
         secrets: &RunSecrets,
@@ -319,6 +348,7 @@ impl HttpSession {
         max_body_bytes: usize,
         http1_max_headers: usize,
         use_cookies: bool,
+        metrics: std::sync::Arc<RunMetrics>,
     ) -> Result<Self, CrawlError> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
@@ -348,7 +378,13 @@ impl HttpSession {
             timeouts,
             max_body_bytes,
             jar,
+            metrics,
         })
+    }
+
+    /// Shared live telemetry for this session's run.
+    pub(crate) fn metrics(&self) -> std::sync::Arc<RunMetrics> {
+        std::sync::Arc::clone(&self.metrics)
     }
 
     /// Shared per-run cookie jar, when this session uses cookies.
@@ -399,14 +435,32 @@ impl HttpSession {
             .as_ref()
             .and_then(|jar| jar.replay_user_agent())
             .unwrap_or_else(|| USER_AGENT.to_owned());
-        request = request.header(USER_AGENT_HEADER, user_agent);
-        if let Some(jar) = &self.jar {
-            for (name, value) in jar.client_hints() {
-                if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-                    request = request.header(header_name, value);
-                }
+        let client_hints = self
+            .jar
+            .as_ref()
+            .map(|jar| jar.client_hints())
+            .unwrap_or_default();
+        request = request.header(USER_AGENT_HEADER, user_agent.clone());
+        for (name, value) in &client_hints {
+            if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+                request = request.header(header_name, value.as_str());
             }
         }
+        let cookie_header_len = self
+            .jar
+            .as_ref()
+            .and_then(|jar| reqwest::cookie::CookieStore::cookies(jar.as_ref(), url))
+            .and_then(|value| value.to_str().ok().map(|text| text.len() as u64))
+            .unwrap_or(0);
+        self.metrics.add_uploaded(approximate_request_bytes(
+            url,
+            "GET",
+            0,
+            &user_agent,
+            &client_hints,
+            cookie_header_len,
+        ));
+        let _in_flight_guard = self.metrics.track_in_flight();
         let response =
             match tokio::time::timeout(self.timeouts.response_headers, request.send()).await {
                 Err(_) => {
@@ -559,32 +613,35 @@ impl HttpSession {
                     return BodyRead::Outcome(classify_body_error(error, Some(status)));
                 }
                 Ok(Ok(None)) => break,
-                Ok(Ok(Some(chunk))) => match body_limit {
-                    BodyLimit::Cap => {
-                        if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
-                            return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
-                                kind: FetchFailureKind::BodyTooLarge,
-                                message: format!(
-                                    "response body exceeds {} bytes",
-                                    self.max_body_bytes
-                                ),
-                            }));
+                Ok(Ok(Some(chunk))) => {
+                    self.metrics.add_downloaded(chunk.len() as u64);
+                    match body_limit {
+                        BodyLimit::Cap => {
+                            if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
+                                return BodyRead::Outcome(AttemptOutcome::Failure(FetchFailure {
+                                    kind: FetchFailureKind::BodyTooLarge,
+                                    message: format!(
+                                        "response body exceeds {} bytes",
+                                        self.max_body_bytes
+                                    ),
+                                }));
+                            }
+                            body.extend_from_slice(&chunk);
                         }
-                        body.extend_from_slice(&chunk);
+                        BodyLimit::Truncate(limit) => {
+                            let limit = limit.min(self.max_body_bytes);
+                            let remaining = limit.saturating_sub(body.len());
+                            if remaining == 0 {
+                                break;
+                            }
+                            let take = chunk.len().min(remaining);
+                            body.extend_from_slice(&chunk[..take]);
+                            if take < chunk.len() || body.len() >= limit {
+                                break;
+                            }
+                        }
                     }
-                    BodyLimit::Truncate(limit) => {
-                        let limit = limit.min(self.max_body_bytes);
-                        let remaining = limit.saturating_sub(body.len());
-                        if remaining == 0 {
-                            break;
-                        }
-                        let take = chunk.len().min(remaining);
-                        body.extend_from_slice(&chunk[..take]);
-                        if take < chunk.len() || body.len() >= limit {
-                            break;
-                        }
-                    }
-                },
+                }
             }
         }
         BodyRead::Complete(body)
@@ -609,6 +666,7 @@ impl HttpSession {
                 }
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => {
+                    self.metrics.add_downloaded(chunk.len() as u64);
                     let remaining = CHALLENGE_PREFIX_LIMIT - prefix.len();
                     let take = chunk.len().min(remaining);
                     prefix.extend_from_slice(&chunk[..take]);
@@ -687,6 +745,43 @@ pub fn jittered_backoff(attempt: u32, seed: u64) -> Duration {
     let jitter_span = (base_ms / 2).max(1);
     let jitter = seed % jitter_span;
     Duration::from_millis(base_ms + jitter)
+}
+
+/// Approximate HTTP/1.1 request bytes for one outbound attempt: request line,
+/// explicit User-Agent/client-hint/cookie headers, common default headers
+/// (Host, Accept, Accept-Encoding, Connection), final CRLF, and body bytes.
+/// HTTP/1.1 header name formatting uses lowercase approximate lengths; no
+/// HTTP/2 header compression is modeled.
+fn approximate_request_bytes(
+    url: &Url,
+    method: &str,
+    body_len: usize,
+    user_agent: &str,
+    client_hints: &[(String, String)],
+    cookie_header_len: u64,
+) -> u64 {
+    let path = url.path();
+    let path = if path.is_empty() { "/" } else { path };
+    let mut bytes = method.len()
+        + 1
+        + path.len()
+        + url.query().map_or(0, |query| query.len() + 1)
+        + " HTTP/1.1\r\n".len();
+    bytes += "host: \r\n".len()
+        + url.host_str().map_or(0, str::len)
+        + url.port().map_or(0, |port| port.to_string().len() + 1);
+    bytes += "user-agent: \r\n".len() + user_agent.len();
+    for (name, value) in client_hints {
+        bytes += name.len() + ": \r\n".len() + value.len();
+    }
+    if cookie_header_len > 0 {
+        bytes += "cookie: \r\n".len() + cookie_header_len as usize;
+    }
+    bytes +=
+        "accept: */*\r\naccept-encoding: gzip, br, deflate, zstd\r\nconnection: keep-alive\r\n"
+            .len();
+    bytes += 2 + body_len;
+    bytes as u64
 }
 
 fn retry_timeout(kind: TimeoutKind, status: Option<u16>, timeout: Duration) -> AttemptOutcome {
@@ -991,5 +1086,106 @@ mod tests {
         assert!(is_retryable_status(503));
         assert!(!is_retryable_status(404));
         assert!(!is_retryable_status(200));
+    }
+
+    async fn spawn_stalled_server(response: Option<&'static str>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            if let Some(response) = response {
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn timeout_attempts_release_in_flight_and_keep_counted_bytes() {
+        let addr = spawn_stalled_server(None).await;
+        let root = format!("http://{addr}/");
+        let spec: CrawlRunSpec = serde_json::from_value(serde_json::json!({
+            "root_url": root,
+            "js_mode": "never"
+        }))
+        .expect("spec");
+        let metrics = RunMetrics::new();
+        let session = HttpSession::new_with_metrics(
+            &spec,
+            &RunSecrets::default(),
+            std::sync::Arc::clone(&metrics),
+        )
+        .expect("session");
+        let session = HttpSession {
+            timeouts: HttpTimeouts {
+                connect: Duration::from_millis(500),
+                response_headers: Duration::from_millis(100),
+                body_idle: Duration::from_millis(500),
+                total: Duration::from_secs(2),
+            },
+            ..session
+        };
+        let url = Url::parse(&root).expect("url");
+        let outcome = session.fetch_once(&url).await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Retryable(failure)
+                if matches!(failure.kind, RetryKind::Timeout(TimeoutKind::ResponseHeaders))
+        ));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.in_flight_requests, 0);
+        assert!(snapshot.uploaded_bytes > 0);
+        assert_eq!(snapshot.downloaded_bytes, 0);
+
+        let addr = spawn_stalled_server(Some(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        ))
+        .await;
+        let root = format!("http://{addr}/stream");
+        let spec: CrawlRunSpec = serde_json::from_value(serde_json::json!({
+            "root_url": root,
+            "js_mode": "never"
+        }))
+        .expect("stream spec");
+        let metrics = RunMetrics::new();
+        let session = HttpSession::new_with_metrics(
+            &spec,
+            &RunSecrets::default(),
+            std::sync::Arc::clone(&metrics),
+        )
+        .expect("stream session");
+        let session = HttpSession {
+            timeouts: HttpTimeouts {
+                connect: Duration::from_millis(500),
+                response_headers: Duration::from_millis(500),
+                body_idle: Duration::from_millis(500),
+                total: Duration::from_millis(120),
+            },
+            ..session
+        };
+        let url = Url::parse(&root).expect("stream url");
+        let outcome = session.fetch_once(&url).await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Retryable(failure)
+                if matches!(failure.kind, RetryKind::Timeout(TimeoutKind::Total))
+        ));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.in_flight_requests, 0);
+        assert!(snapshot.uploaded_bytes > 0);
+        assert!(
+            snapshot.downloaded_bytes <= 5,
+            "only chunks actually received before cancellation are counted, got {}",
+            snapshot.downloaded_bytes
+        );
     }
 }
