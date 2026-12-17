@@ -204,7 +204,7 @@ JSON field names are `snake_case`. IDs are strings, timestamps are ISO-8601 UTC 
 
 | DTO | Fields |
 |---|---|
-| `AppInfo` | `app_version`, `contract_version`, `schema_version` |
+| `AppInfo` | `app_version: string`, `contract_version: integer` (currently `1`), `schema_version: integer` (currently `1`) |
 | `AppSettings` | `output_root`, `global_concurrency` |
 | `SiteSummary` | `site_id`, `name`, `root_url`, `registrable_domain`, `slug`, `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_set_ids`, `created_at`, `updated_at` |
 | `SiteInput` | optional `site_id`, `name`, `root_url`, plus every per-run config field in `SiteSummary` except the IDs, `registrable_domain`, `slug`, and timestamps |
@@ -214,7 +214,7 @@ JSON field names are `snake_case`. IDs are strings, timestamps are ISO-8601 UTC 
 | `RunProgress` | `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (number or `null`), `active_hosts` |
 | `PendingVerification` | `host`, `origin`, `attempt` (1 or 2), `reason` (`challenge` or `login`) |
 | `RunSummary` | `run_id`, `batch_id`, `site_id`, `site_name`, `root_url`, `registrable_domain`, `output_dir`, `state`, `pause_reason` (`user`, `storage_error`, `app_close`, or `null`), `error_summary`, `created_at`, `started_at`, `finished_at`, `progress: RunProgress`, `pending_verification: PendingVerification|null` |
-| `RunConfigSnapshot` | `root_url`, `registrable_domain`, `scope`, `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_sets: PatternSet[]`, `psl_snapshot_date`, `snapshot_hash` |
+| `RunConfigSnapshot` | `root_url`, `registrable_domain`, `scope` (`registrable_domain` or `host_exact`), `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_sets: PatternSet[]`, `psl_snapshot_date`, `snapshot_hash` |
 | `StartRunResult` | `batch_id`, `run: RunSummary` |
 | `StartBatchResult` | `batch_id`, `runs: RunSummary[]` |
 | `BatchSummary` | `batch_id`, `created_at`, `global_concurrency`, `total_runs`, `active_runs`, `queued_runs`, `completed_runs`, `failed_runs`, `runs: RunSummary[]` |
