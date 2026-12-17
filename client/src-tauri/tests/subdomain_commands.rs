@@ -64,6 +64,28 @@ async fn wait_for_terminal(manager: &RunManager, run_id: &str) -> RunSummary {
     }
 }
 
+async fn collect_until<F>(
+    capture: &EventCapture,
+    predicate: F,
+    label: &str,
+) -> Vec<serde_json::Value>
+where
+    F: Fn(&[serde_json::Value]) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = capture.snapshot();
+        if predicate(&events) {
+            return events;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}: {events:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn wait_for_request(server: &TestServer, host: &str, path: &str, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -264,7 +286,24 @@ async fn subdomain_exclusion_and_link_queries_follow_contract() {
         fs::read_to_string(output_dir.join("links/external.csv")).expect("external csv");
     assert!(external_csv.contains(outside));
 
-    let events = capture.snapshot();
+    let events = collect_until(
+        &capture,
+        |events| {
+            events.iter().any(|event| {
+                event["type"] == "run_data_changed"
+                    && event["run_id"] == run_id
+                    && event["kinds"]
+                        .as_array()
+                        .is_some_and(|kinds| kinds.iter().any(|kind| kind == "subdomains"))
+            }) && events.iter().any(|event| {
+                event["type"] == "run_finished"
+                    && event["run_id"] == run_id
+                    && event["state"] == "completed"
+            })
+        },
+        "run_data_changed subdomains and completed run_finished events",
+    )
+    .await;
     assert!(
         events
             .iter()
