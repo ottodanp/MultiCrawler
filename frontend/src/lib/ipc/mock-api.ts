@@ -1,0 +1,930 @@
+import type { MultiCrawlerApi } from "./api";
+import {
+  FIXTURE_CREATED_AT,
+  FIXTURE_UPDATED_AT,
+  fixtureAppInfo,
+  fixtureAppSettings,
+  fixtureBatchSummary,
+  fixtureEvents,
+  fixtureFileListing,
+  fixtureLinkPage,
+  fixtureLogEntry,
+  fixtureMatchPage,
+  fixtureOutputRootChoice,
+  fixturePatternSet,
+  fixturePendingVerification,
+  fixtureRunConfigSnapshot,
+  fixtureRunIds,
+  fixtureRunSummary,
+  fixtureScanCoverage,
+  fixtureSessionStatus,
+  fixtureSiteDocs,
+  fixtureSiteXss,
+  fixtureSubdomainList,
+  fixtureSubdomainRoot,
+} from "./fixtures";
+import type {
+  AppEvent,
+  AppInfo,
+  AppSettings,
+  BatchSummary,
+  FileListing,
+  LinkPage,
+  LinkQuery,
+  LinkRow,
+  ListRunsQuery,
+  LogEntry,
+  LogPage,
+  LogQuery,
+  MatchPage,
+  MatchQuery,
+  OutputRootChoice,
+  PatternSet,
+  PatternSetInput,
+  RunConfigSnapshot,
+  RunPage,
+  RunState,
+  RunSummary,
+  SessionStatus,
+  SiteInput,
+  SiteSummary,
+  StartBatchRequest,
+  StartBatchResult,
+  StartRunRequest,
+  StartRunResult,
+  SubdomainList,
+  SubdomainRecord,
+} from "./types";
+
+const TERMINAL_STATES: ReadonlySet<RunState> = new Set([
+  "cancelled",
+  "completed",
+  "completed_with_errors",
+  "failed",
+]);
+
+const OPEN_RUN_FOLDER_SUBPATHS: ReadonlySet<string> = new Set([
+  "links",
+  "flags",
+  "saved",
+  "mirror",
+  "logs",
+]);
+
+function clone<T>(value: T): T {
+  return structuredClone(value);
+}
+
+function isTerminal(state: RunState): boolean {
+  return TERMINAL_STATES.has(state);
+}
+
+function paginate<T>(
+  items: T[],
+  cursor: string | undefined,
+  limit: number | undefined,
+  prefix: string,
+): { items: T[]; next_cursor: string | null } {
+  let offset = 0;
+  if (cursor?.startsWith(`${prefix}:`)) {
+    const parsed = Number.parseInt(cursor.slice(prefix.length + 1), 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      offset = parsed;
+    }
+  }
+  const pageLimit =
+    limit !== undefined && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+  const page = items.slice(offset, offset + pageLimit);
+  const nextOffset = offset + page.length;
+  return {
+    items: page,
+    next_cursor: nextOffset < items.length ? `${prefix}:${nextOffset}` : null,
+  };
+}
+
+function externalLinkFixture(): LinkRow {
+  return {
+    source_url: "https://docs.example.test/guide",
+    target_url: "https://external.example.test/docs",
+    anchor_text: "External docs",
+    kind: "link",
+    source_host: "docs.example.test",
+    target_host: "external.example.test",
+    source_depth: 1,
+    exclusion_reason: null,
+  };
+}
+
+function excludedLinkFixture(): LinkRow {
+  return {
+    source_url: "https://legacy.example.test/old",
+    target_url: "https://docs.example.test/guide",
+    anchor_text: "",
+    kind: "redirect",
+    source_host: "legacy.example.test",
+    target_host: "docs.example.test",
+    source_depth: 1,
+    exclusion_reason: "source_host_excluded",
+  };
+}
+
+function completedRunFixture(): RunSummary {
+  return {
+    ...clone(fixtureRunSummary),
+    run_id: fixtureRunIds.completed,
+    batch_id: "0193f0c0-0000-7000-8000-000000000302",
+    state: "completed",
+    finished_at: "2026-01-15T12:03:00.000Z",
+    progress: {
+      queued: 0,
+      in_flight: 0,
+      done: 19,
+      failed: 0,
+      skipped: 2,
+      excluded: 1,
+      pages_per_second: null,
+      active_hosts: 2,
+    },
+  };
+}
+
+/**
+ * Deterministic in-memory backend for browser development and tests.
+ * Events are emitted only when a test or dev harness calls emit/emitSequence;
+ * commands remain authoritative and return cloned fixture data.
+ */
+export class MockApi implements MultiCrawlerApi {
+  private appInfo: AppInfo = clone(fixtureAppInfo);
+  private settings: AppSettings = clone(fixtureAppSettings);
+  private sites: SiteSummary[] = clone([fixtureSiteDocs, fixtureSiteXss]);
+  private patternSets: PatternSet[] = clone([fixturePatternSet]);
+  private runs: RunSummary[] = clone([fixtureRunSummary, completedRunFixture()]);
+  private batches = new Map<string, BatchSummary>([
+    [fixtureBatchSummary.batch_id, clone(fixtureBatchSummary)],
+  ]);
+  private configs = new Map<string, RunConfigSnapshot>([
+    [fixtureRunSummary.run_id, clone(fixtureRunConfigSnapshot)],
+  ]);
+  private subdomains = new Map<string, SubdomainList>([
+    [fixtureRunSummary.run_id, clone(fixtureSubdomainList)],
+  ]);
+  private logs = new Map<string, LogEntry[]>();
+  private sessionStatuses = new Map<string, SessionStatus>();
+  private links: Record<LinkQuery["classification"], LinkPage> = {
+    internal: clone(fixtureLinkPage),
+    external: { items: [externalLinkFixture()], next_cursor: null },
+    excluded: { items: [excludedLinkFixture()], next_cursor: null },
+  };
+  private matches: MatchPage = clone(fixtureMatchPage);
+  private files: FileListing = clone(fixtureFileListing);
+  private nextSequence = 1000;
+  private subscriber: ((event: AppEvent) => void) | null = null;
+
+  private nextMockId(): string {
+    this.nextSequence += 1;
+    return `0193f0c0-0000-7000-8000-${String(this.nextSequence).padStart(12, "0")}`;
+  }
+
+  private failure(code: string, message: string, field: string | null = null): never {
+    throw { code, message, field };
+  }
+
+  private requireSite(siteId: string): SiteSummary {
+    const site = this.sites.find((candidate) => candidate.site_id === siteId);
+    if (!site) {
+      this.failure("not_found", `Site not found: ${siteId}`, "site_id");
+    }
+    return site;
+  }
+
+  private requireRun(runId: string): RunSummary {
+    const run = this.runs.find((candidate) => candidate.run_id === runId);
+    if (!run) {
+      this.failure("not_found", `Run not found: ${runId}`, "run_id");
+    }
+    return run;
+  }
+
+  private requirePatternSet(patternSetId: string): PatternSet {
+    const set = this.patternSets.find(
+      (candidate) => candidate.pattern_set_id === patternSetId,
+    );
+    if (!set) {
+      this.failure("not_found", `Pattern set not found: ${patternSetId}`, "pattern_set_id");
+    }
+    return set;
+  }
+
+  private validateGlobalConcurrency(value: number | undefined): void {
+    if (
+      value !== undefined &&
+      (!Number.isInteger(value) || value < 1 || value > 128)
+    ) {
+      this.failure(
+        "validation_error",
+        "global_concurrency must be an integer between 1 and 128",
+        "global_concurrency",
+      );
+    }
+  }
+
+  private snapshotFor(site: SiteSummary, perSiteConcurrency?: number): RunConfigSnapshot {
+    return {
+      root_url: site.root_url,
+      registrable_domain: site.registrable_domain,
+      scope: `${site.registrable_domain} and all subdomains`,
+      per_site_concurrency: perSiteConcurrency ?? site.per_site_concurrency,
+      request_delay_ms: site.request_delay_ms,
+      max_depth: site.max_depth,
+      max_pages: site.max_pages,
+      url_include_patterns: clone(site.url_include_patterns),
+      url_exclude_patterns: clone(site.url_exclude_patterns),
+      respect_robots_txt: site.respect_robots_txt,
+      js_mode: site.js_mode,
+      save_raw_responses: site.save_raw_responses,
+      mirror_site: site.mirror_site,
+      browser_fallback_enabled: site.browser_fallback_enabled,
+      pattern_sets: clone(
+        this.patternSets.filter((set) => site.pattern_set_ids.includes(set.pattern_set_id)),
+      ),
+      psl_snapshot_date: "2026-01-01",
+      snapshot_hash: "sha256:mock-config",
+    };
+  }
+
+  private createRun(
+    site: SiteSummary,
+    batchId: string,
+    options: { perSiteConcurrency?: number; outputRoot?: string },
+  ): RunSummary {
+    const runId = this.nextMockId();
+    const root = options.outputRoot ?? this.settings.output_root;
+    const run: RunSummary = {
+      run_id: runId,
+      batch_id: batchId,
+      site_id: site.site_id,
+      site_name: site.name,
+      root_url: site.root_url,
+      registrable_domain: site.registrable_domain,
+      output_dir: `${root}\\${site.slug}_20260115-120000_${runId.slice(-8)}`,
+      state: "queued",
+      pause_reason: null,
+      error_summary: null,
+      created_at: FIXTURE_UPDATED_AT,
+      started_at: null,
+      finished_at: null,
+      progress: {
+        queued: 1,
+        in_flight: 0,
+        done: 0,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: null,
+        active_hosts: 1,
+      },
+      pending_verification: null,
+    };
+    this.runs.unshift(run);
+    this.configs.set(runId, this.snapshotFor(site, options.perSiteConcurrency));
+    const host = new URL(site.root_url).hostname;
+    this.subdomains.set(runId, {
+      active: [
+        {
+          host,
+          is_root: true,
+          discovered_urls: 1,
+          crawled_urls: 0,
+          excluded_at: null,
+        },
+      ],
+      excluded: [],
+    });
+    return run;
+  }
+
+  private storeBatch(batchId: string, runs: RunSummary[], globalConcurrency: number): void {
+    this.batches.set(batchId, {
+      batch_id: batchId,
+      created_at: FIXTURE_UPDATED_AT,
+      global_concurrency: globalConcurrency,
+      total_runs: runs.length,
+      active_runs: runs.filter((run) => !isTerminal(run.state)).length,
+      queued_runs: runs.filter((run) => run.state === "queued").length,
+      completed_runs: 0,
+      failed_runs: 0,
+      runs: clone(runs),
+    });
+  }
+
+  // App info, settings, and events
+
+  async getAppInfo(): Promise<AppInfo> {
+    return clone(this.appInfo);
+  }
+
+  subscribeEvents(handler: (event: AppEvent) => void): () => void {
+    this.subscriber = handler;
+    return () => {
+      if (this.subscriber === handler) {
+        this.subscriber = null;
+      }
+    };
+  }
+
+  emit(event: AppEvent): void {
+    this.subscriber?.(event);
+  }
+
+  emitSequence(events: readonly AppEvent[]): void {
+    for (const event of events) {
+      this.emit(event);
+    }
+  }
+
+  replayFixtureEvents(): void {
+    this.emitSequence(fixtureEvents);
+  }
+
+  async getAppSettings(): Promise<AppSettings> {
+    return clone(this.settings);
+  }
+
+  async saveAppSettings(settings: AppSettings): Promise<AppSettings> {
+    this.validateGlobalConcurrency(settings.global_concurrency);
+    if (!settings.output_root.trim()) {
+      this.failure("validation_error", "output_root is required", "output_root");
+    }
+    this.settings = clone(settings);
+    return clone(this.settings);
+  }
+
+  async pickOutputRoot(): Promise<OutputRootChoice> {
+    return clone(fixtureOutputRootChoice);
+  }
+
+  // Sites
+
+  async listSites(): Promise<SiteSummary[]> {
+    return clone(this.sites);
+  }
+
+  async saveSite(input: SiteInput): Promise<SiteSummary> {
+    if (!input.name.trim()) {
+      this.failure("validation_error", "Site name is required", "name");
+    }
+    if (!/^https?:\/\//i.test(input.root_url)) {
+      this.failure("validation_error", "root_url must use http or https", "root_url");
+    }
+    let host: string;
+    try {
+      host = new URL(input.root_url).hostname.toLowerCase();
+    } catch {
+      this.failure("validation_error", "root_url is not a valid URL", "root_url");
+    }
+    if (
+      !Number.isInteger(input.per_site_concurrency) ||
+      input.per_site_concurrency < 1 ||
+      input.per_site_concurrency > 32
+    ) {
+      this.failure(
+        "validation_error",
+        "per_site_concurrency must be an integer between 1 and 32",
+        "per_site_concurrency",
+      );
+    }
+    const existing = input.site_id
+      ? this.sites.find((site) => site.site_id === input.site_id)
+      : undefined;
+    if (input.site_id && !existing) {
+      this.failure("not_found", `Site not found: ${input.site_id}`, "site_id");
+    }
+    const siteId = existing ? existing.site_id : this.nextMockId();
+    const domain = host.replace(/^www\./, "");
+    const summary: SiteSummary = {
+      site_id: siteId,
+      name: input.name,
+      root_url: input.root_url,
+      registrable_domain: domain,
+      slug: domain.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase(),
+      per_site_concurrency: input.per_site_concurrency,
+      request_delay_ms: input.request_delay_ms,
+      max_depth: input.max_depth,
+      max_pages: input.max_pages,
+      url_include_patterns: clone(input.url_include_patterns),
+      url_exclude_patterns: clone(input.url_exclude_patterns),
+      respect_robots_txt: input.respect_robots_txt,
+      js_mode: input.js_mode,
+      save_raw_responses: input.save_raw_responses,
+      mirror_site: input.mirror_site,
+      browser_fallback_enabled: input.browser_fallback_enabled,
+      pattern_set_ids: clone(input.pattern_set_ids),
+      created_at: existing?.created_at ?? FIXTURE_UPDATED_AT,
+      updated_at: FIXTURE_UPDATED_AT,
+    };
+    if (existing) {
+      const index = this.sites.findIndex((site) => site.site_id === siteId);
+      this.sites[index] = summary;
+    } else {
+      this.sites.unshift(summary);
+    }
+    return clone(summary);
+  }
+
+  async deleteSite(siteId: string): Promise<null> {
+    this.requireSite(siteId);
+    if (this.runs.some((run) => run.site_id === siteId && !isTerminal(run.state))) {
+      this.failure(
+        "site_in_use",
+        "Site cannot be deleted while a non-terminal run uses it",
+        "site_id",
+      );
+    }
+    this.sites = this.sites.filter((site) => site.site_id !== siteId);
+    this.sessionStatuses.delete(siteId);
+    return null;
+  }
+
+  // Runs and batches
+
+  async startRun(request: StartRunRequest): Promise<StartRunResult> {
+    const site = this.requireSite(request.site_id);
+    this.validateGlobalConcurrency(request.global_concurrency);
+    if (
+      request.per_site_concurrency !== undefined &&
+      (!Number.isInteger(request.per_site_concurrency) ||
+        request.per_site_concurrency < 1 ||
+        request.per_site_concurrency > 32)
+    ) {
+      this.failure(
+        "validation_error",
+        "per_site_concurrency must be an integer between 1 and 32",
+        "per_site_concurrency",
+      );
+    }
+    if (
+      this.runs.some(
+        (run) => run.registrable_domain === site.registrable_domain && !isTerminal(run.state),
+      )
+    ) {
+      this.failure(
+        "domain_in_use",
+        `A non-terminal run already exists for ${site.registrable_domain}`,
+        "site_id",
+      );
+    }
+    if (request.global_concurrency !== undefined) {
+      this.settings.global_concurrency = request.global_concurrency;
+    }
+    const batchId = this.nextMockId();
+    const run = this.createRun(site, batchId, {
+      perSiteConcurrency: request.per_site_concurrency,
+      outputRoot: request.output_root,
+    });
+    this.storeBatch(batchId, [run], this.settings.global_concurrency);
+    return { batch_id: batchId, run: clone(run) };
+  }
+
+  async getRun(runId: string): Promise<RunSummary> {
+    return clone(this.requireRun(runId));
+  }
+
+  async getRunConfig(runId: string): Promise<RunConfigSnapshot> {
+    const run = this.requireRun(runId);
+    const existing = this.configs.get(runId);
+    if (existing) {
+      return clone(existing);
+    }
+    const site = this.sites.find((candidate) => candidate.site_id === run.site_id);
+    if (!site) {
+      this.failure("not_found", `Site not found for run: ${runId}`, "run_id");
+    }
+    const snapshot = this.snapshotFor(site);
+    this.configs.set(runId, snapshot);
+    return clone(snapshot);
+  }
+
+  async openRunFolder(runId: string, subpath?: string): Promise<null> {
+    this.requireRun(runId);
+    if (subpath !== undefined && !OPEN_RUN_FOLDER_SUBPATHS.has(subpath)) {
+      this.failure(
+        "validation_error",
+        "subpath must be one of links, flags, saved, mirror, logs",
+        "subpath",
+      );
+    }
+    return null;
+  }
+
+  async cancelRun(runId: string): Promise<RunSummary> {
+    const run = this.requireRun(runId);
+    if (isTerminal(run.state)) {
+      this.failure("invalid_state", "Run is already terminal", "run_id");
+    }
+    run.state = "cancelled";
+    run.pause_reason = null;
+    run.finished_at = FIXTURE_UPDATED_AT;
+    run.pending_verification = null;
+    return clone(run);
+  }
+
+  async pauseRun(runId: string): Promise<RunSummary> {
+    const run = this.requireRun(runId);
+    if (isTerminal(run.state)) {
+      this.failure("invalid_state", "Run is already terminal", "run_id");
+    }
+    run.state = "paused";
+    run.pause_reason = "user";
+    return clone(run);
+  }
+
+  async resumeRun(runId: string): Promise<RunSummary> {
+    const run = this.requireRun(runId);
+    if (run.state !== "paused" && run.state !== "interrupted") {
+      this.failure(
+        "invalid_state",
+        "Only paused or interrupted runs can be resumed",
+        "run_id",
+      );
+    }
+    run.state = "running";
+    run.pause_reason = null;
+    run.error_summary = null;
+    return clone(run);
+  }
+
+  async startBatch(request: StartBatchRequest): Promise<StartBatchResult> {
+    if (request.site_ids.length === 0) {
+      this.failure("validation_error", "Select at least one site", "site_ids");
+    }
+    this.validateGlobalConcurrency(request.global_concurrency);
+    const sites = request.site_ids.map((siteId) => this.requireSite(siteId));
+    const domains = new Set<string>();
+    for (const site of sites) {
+      if (domains.has(site.registrable_domain)) {
+        this.failure(
+          "duplicate_domain",
+          `Duplicate registrable domain in batch: ${site.registrable_domain}`,
+          "site_ids",
+        );
+      }
+      domains.add(site.registrable_domain);
+      if (
+        this.runs.some(
+          (run) => run.registrable_domain === site.registrable_domain && !isTerminal(run.state),
+        )
+      ) {
+        this.failure(
+          "domain_in_use",
+          `A non-terminal run already exists for ${site.registrable_domain}`,
+          "site_ids",
+        );
+      }
+    }
+    if (request.global_concurrency !== undefined) {
+      this.settings.global_concurrency = request.global_concurrency;
+    }
+    const batchId = this.nextMockId();
+    const runs = sites.map((site) =>
+      this.createRun(site, batchId, { outputRoot: request.output_root }),
+    );
+    this.storeBatch(batchId, runs, this.settings.global_concurrency);
+    return { batch_id: batchId, runs: clone(runs) };
+  }
+
+  async getBatch(batchId: string): Promise<BatchSummary> {
+    const stored = this.batches.get(batchId);
+    if (!stored) {
+      const runs = this.runs.filter((run) => run.batch_id === batchId);
+      if (runs.length === 0) {
+        this.failure("not_found", `Batch not found: ${batchId}`, "batch_id");
+      }
+      return {
+        batch_id: batchId,
+        created_at: FIXTURE_CREATED_AT,
+        global_concurrency: this.settings.global_concurrency,
+        total_runs: runs.length,
+        active_runs: runs.filter((run) => !isTerminal(run.state)).length,
+        queued_runs: runs.filter((run) => run.state === "queued").length,
+        completed_runs: runs.filter(
+          (run) => run.state === "completed" || run.state === "completed_with_errors",
+        ).length,
+        failed_runs: runs.filter((run) => run.state === "failed").length,
+        runs: clone(runs),
+      };
+    }
+    const batch = clone(stored);
+    const runs = this.runs.filter((run) => run.batch_id === batchId);
+    if (runs.length > 0) {
+      batch.runs = clone(runs);
+      batch.active_runs = runs.filter((run) => !isTerminal(run.state)).length;
+      batch.queued_runs = runs.filter((run) => run.state === "queued").length;
+      batch.completed_runs = runs.filter(
+        (run) => run.state === "completed" || run.state === "completed_with_errors",
+      ).length;
+      batch.failed_runs = runs.filter((run) => run.state === "failed").length;
+    }
+    return batch;
+  }
+
+  async listRuns(query?: ListRunsQuery): Promise<RunPage> {
+    let runs = clone(this.runs);
+    if (query?.state) {
+      runs = runs.filter((run) => run.state === query.state);
+    }
+    if (query?.host) {
+      const needle = query.host.toLowerCase();
+      runs = runs.filter(
+        (run) =>
+          run.registrable_domain.toLowerCase().includes(needle) ||
+          run.root_url.toLowerCase().includes(needle),
+      );
+    }
+    const page = paginate(runs, query?.cursor, query?.limit, "runs");
+    return { items: page.items, next_cursor: page.next_cursor };
+  }
+
+  // Logs, subdomains, links, matches, files
+
+  async listRunLogs(runId: string, query?: LogQuery): Promise<LogPage> {
+    this.requireRun(runId);
+    const entries = clone(this.logs.get(runId) ?? [fixtureLogEntry]);
+    const page = paginate(entries, query?.cursor, query?.limit, "logs");
+    return { items: page.items, next_cursor: page.next_cursor };
+  }
+
+  async listRunSubdomains(runId: string): Promise<SubdomainList> {
+    const run = this.requireRun(runId);
+    const existing = this.subdomains.get(runId);
+    if (existing) {
+      return clone(existing);
+    }
+    const host = new URL(run.root_url).hostname;
+    const list: SubdomainList = {
+      active: [{ ...fixtureSubdomainRoot, host }],
+      excluded: [],
+    };
+    this.subdomains.set(runId, list);
+    return clone(list);
+  }
+
+  async excludeSubdomain(runId: string, host: string): Promise<SubdomainRecord> {
+    this.requireRun(runId);
+    const list = await this.listRunSubdomains(runId);
+    const record = list.active.find((candidate) => candidate.host === host);
+    if (!record) {
+      this.failure("not_found", `Active subdomain not found: ${host}`, "host");
+    }
+    if (record.is_root) {
+      this.failure("root_host", "The root host cannot be excluded", "host");
+    }
+    list.active = list.active.filter((candidate) => candidate.host !== host);
+    const excluded: SubdomainRecord = {
+      ...record,
+      excluded_at: FIXTURE_UPDATED_AT,
+    };
+    list.excluded.push(excluded);
+    this.subdomains.set(runId, list);
+    return clone(excluded);
+  }
+
+  async listRunLinks(runId: string, query: LinkQuery): Promise<LinkPage> {
+    this.requireRun(runId);
+    const classification = query.classification;
+    if (!(classification in this.links)) {
+      this.failure(
+        "validation_error",
+        "classification must be internal, external, or excluded",
+        "classification",
+      );
+    }
+    let items = clone(this.links[classification].items);
+    if (query.search) {
+      const needle = query.search.toLowerCase();
+      items = items.filter(
+        (row) =>
+          row.source_url.toLowerCase().includes(needle) ||
+          row.target_url.toLowerCase().includes(needle) ||
+          row.anchor_text.toLowerCase().includes(needle),
+      );
+    }
+    const page = paginate(items, query.cursor, query.limit, "links");
+    return { items: page.items, next_cursor: page.next_cursor };
+  }
+
+  async listRunMatches(runId: string, query?: MatchQuery): Promise<MatchPage> {
+    this.requireRun(runId);
+    let items = clone(this.matches.items);
+    if (query?.pattern_set) {
+      items = items.filter((row) => row.pattern_set === query.pattern_set);
+    }
+    if (query?.search) {
+      const needle = query.search.toLowerCase();
+      items = items.filter(
+        (row) =>
+          row.url.toLowerCase().includes(needle) ||
+          row.match.toLowerCase().includes(needle) ||
+          row.context.toLowerCase().includes(needle),
+      );
+    }
+    const page = paginate(items, query?.cursor, query?.limit, "matches");
+    return {
+      items: page.items,
+      next_cursor: page.next_cursor,
+      coverage: clone(fixtureScanCoverage),
+    };
+  }
+
+  async listRunFiles(runId: string, directory?: string): Promise<FileListing> {
+    this.requireRun(runId);
+    if (directory === undefined) {
+      return {
+        directory: "",
+        entries: [
+          { name: "saved", kind: "directory", size_bytes: null, excluded: false },
+          { name: "mirror", kind: "directory", size_bytes: null, excluded: false },
+        ],
+        total_files: 1,
+        total_bytes: this.files.total_bytes,
+        missing: false,
+      };
+    }
+    if (directory === "saved") {
+      return clone(this.files);
+    }
+    if (directory === "mirror") {
+      return {
+        directory: "mirror",
+        entries: [
+          {
+            name: "index.html",
+            kind: "file",
+            size_bytes: 4096,
+            excluded: false,
+          },
+        ],
+        total_files: 1,
+        total_bytes: 4096,
+        missing: false,
+      };
+    }
+    if (directory === "saved/index.html" || directory === "mirror/index.html") {
+      return {
+        directory,
+        entries: [],
+        total_files: 0,
+        total_bytes: 0,
+        missing: true,
+      };
+    }
+    return {
+      directory,
+      entries: [],
+      total_files: 0,
+      total_bytes: 0,
+      missing: true,
+    };
+  }
+
+  // Pattern sets
+
+  async listPatternSets(): Promise<PatternSet[]> {
+    return clone(this.patternSets);
+  }
+
+  async savePatternSet(input: PatternSetInput): Promise<PatternSet> {
+    if (!input.name.trim()) {
+      this.failure("validation_error", "Pattern set name is required", "name");
+    }
+    if (input.patterns.length === 0) {
+      this.failure("validation_error", "Add at least one pattern", "patterns");
+    }
+    for (const pattern of input.patterns) {
+      if (!pattern.pattern) {
+        this.failure("validation_error", "Pattern text is required", "patterns");
+      }
+      if (
+        pattern.kind === "regex" &&
+        (pattern.pattern.includes("(?=") ||
+          pattern.pattern.includes("(?!") ||
+          pattern.pattern.includes("(?<=") ||
+          pattern.pattern.includes("(?<!") ||
+          /\\[1-9]/.test(pattern.pattern))
+      ) {
+        this.failure(
+          "invalid_regex",
+          "Regex uses unsupported look-around or backreference syntax",
+          "patterns",
+        );
+      }
+    }
+    const existing = input.pattern_set_id
+      ? this.requirePatternSet(input.pattern_set_id)
+      : undefined;
+    const saved: PatternSet = {
+      pattern_set_id: existing ? existing.pattern_set_id : this.nextMockId(),
+      name: input.name,
+      patterns: clone(input.patterns),
+      created_at: existing?.created_at ?? FIXTURE_UPDATED_AT,
+      updated_at: FIXTURE_UPDATED_AT,
+    };
+    if (existing) {
+      const index = this.patternSets.findIndex(
+        (set) => set.pattern_set_id === saved.pattern_set_id,
+      );
+      this.patternSets[index] = saved;
+    } else {
+      this.patternSets.unshift(saved);
+    }
+    return clone(saved);
+  }
+
+  async deletePatternSet(patternSetId: string): Promise<null> {
+    this.requirePatternSet(patternSetId);
+    if (this.sites.some((site) => site.pattern_set_ids.includes(patternSetId))) {
+      this.failure(
+        "pattern_set_in_use",
+        "Pattern set is referenced by a saved site",
+        "pattern_set_id",
+      );
+    }
+    this.patternSets = this.patternSets.filter(
+      (set) => set.pattern_set_id !== patternSetId,
+    );
+    return null;
+  }
+
+  // Sessions and verification
+
+  async beginVerification(runId: string): Promise<null> {
+    const run = this.requireRun(runId);
+    if (isTerminal(run.state)) {
+      this.failure("invalid_state", "Run is already terminal", "run_id");
+    }
+    run.state = "awaiting_verification";
+    if (!run.pending_verification) {
+      run.pending_verification = clone(fixturePendingVerification);
+    }
+    return null;
+  }
+
+  async completeVerification(runId: string): Promise<null> {
+    const run = this.requireRun(runId);
+    if (run.state !== "awaiting_verification") {
+      this.failure("invalid_state", "Run is not awaiting verification", "run_id");
+    }
+    run.pending_verification = null;
+    run.state = "running";
+    return null;
+  }
+
+  async skipVerification(runId: string): Promise<null> {
+    const run = this.requireRun(runId);
+    if (run.state !== "awaiting_verification") {
+      this.failure("invalid_state", "Run is not awaiting verification", "run_id");
+    }
+    run.pending_verification = null;
+    run.state = "running";
+    return null;
+  }
+
+  async setCookieHeader(siteId: string, cookieHeader: string): Promise<SessionStatus> {
+    this.requireSite(siteId);
+    if (/[\u0000-\u001f\u007f]/.test(cookieHeader)) {
+      this.failure(
+        "validation_error",
+        "Cookie header contains control characters",
+        "cookie_header",
+      );
+    }
+    const value = cookieHeader.trim();
+    if (!value) {
+      this.failure("validation_error", "Cookie header is empty", "cookie_header");
+    }
+    const previous = this.sessionStatuses.get(siteId) ?? fixtureSessionStatus;
+    const status: SessionStatus = {
+      cookie_header_present: true,
+      cookie_header_length: value.length,
+      profile_exists: previous.profile_exists,
+    };
+    this.sessionStatuses.set(siteId, status);
+    return clone(status);
+  }
+
+  async clearCookieHeader(siteId: string): Promise<SessionStatus> {
+    this.requireSite(siteId);
+    const previous = this.sessionStatuses.get(siteId) ?? fixtureSessionStatus;
+    const status: SessionStatus = {
+      cookie_header_present: false,
+      cookie_header_length: 0,
+      profile_exists: previous.profile_exists,
+    };
+    this.sessionStatuses.set(siteId, status);
+    return clone(status);
+  }
+
+  async getSessionStatus(siteId: string): Promise<SessionStatus> {
+    this.requireSite(siteId);
+    return clone(this.sessionStatuses.get(siteId) ?? fixtureSessionStatus);
+  }
+}
