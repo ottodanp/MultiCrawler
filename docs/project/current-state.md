@@ -1,19 +1,24 @@
 # Current Project State — Read This First
 
-**Last updated:** 2026-12-17 (Stage 3 gate complete; all three Stage 3 branches merged and verified)
+**Last updated:** 2026-12-17 (Stage 4 implementation started; crawler U10, client U6, frontend U7 in progress)
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
 **Fresh manager:** read [handover-for-new-manager.md](handover-for-new-manager.md), [orchestration-handbook.md](orchestration-handbook.md), and the [constitution](ai-software-development-constitution.md), then verify live state with the commands at the bottom.
 
-## Right Now — No Active Subagents
+## Right Now — Stage 4 Implementation In Progress
 
-All Stage 3 implementation, review fixes, integration, and gate checks are complete. No subagents are running. Quota exhaustion from earlier in the session was resolved for the orchestrator and DeepSeek subagents; **do not spawn expensive models** (the old Gemini reviewer cost $2.24 and did not finish—never rerun it). Use DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash` with high/max reasoning, or the free equivalent `opencode/deepseek-v4.1-flash-free#max` if paid quota is exhausted).
+Three DeepSeek V4.1 Flash implementation agents are running in parallel on the branch worktrees (one writer per branch, all synced to `main` `c0bd4cd`):
+- **crawler agent** (`ses_d7d5b77a4ffeUdRgkIU2udTjz4`): Stage 4 U10 session bridge, challenge handoff, browser-only fallback, schema v5/session persistence, opt-in real-browser session test.
+- **client agent** (`ses_d7d5b7799ffehGhoLH2A3vcIfG`): Stage 4 U6 batch launch/app-wide gate, pause/resume/cancel, startup reconciliation, shutdown hook, history/list_runs, DPAPI secret store + session commands, tests. Crawler pause/resume/verification are still stubs on current main; client tests blocked only by those may need a post-merge sync/rerun.
+- **frontend agent** (`ses_d7d5b7785ffea1sHdIBpEHWx8f`): Stage 4 U7 session settings/cookie import, shell-level verification alert/queue/dialog, run banner, event reducer, Stage 4 API/mocks/tests.
 
-**Main code state:** Stages 0, 1, 2, and 3 are merged on `main` (latest code commit `940d5a5`; docs commit follows):
+Stage 3 implementation, review fixes, integration, and gate checks are complete (`main` docs commit `c0bd4cd`). Quota exhaustion from earlier in the session was resolved for the orchestrator and DeepSeek subagents; **do not spawn expensive models** (the old Gemini reviewer cost $2.24 and did not finish—never rerun it). Use DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash` with high/max reasoning, or the free equivalent `opencode/deepseek-v4.1-flash-free#max` if paid quota is exhausted).
+
+**Main code state:** Stages 0, 1, 2, and 3 are merged on `main` (latest code commit `940d5a5`; docs commit `c0bd4cd`):
 - **Stage 3 crawler:** `ae462c6`/`6bf7756`/`4abc62f`/`74197d6` + review fixes `a34068e`/`935d681` merged at `14f7e5c`.
 - **Stage 3 frontend:** `ac8ef4d` + review fix `d2454b9` + tweaks `36fe9f0` merged at `7a08a53`/`9070fc5`.
 - **Stage 3 client:** `8dc7b9b` + validation `cc3a821` + query test completion `0680897` + low fixes `940d5a5` merged at `940d5a5`.
 - Contract update on `main` `2adee39`: `AppInfo.schema_version` currently `2` (client app DB schema v2 adds `pattern_sets`).
-- Worktrees: crawler `...\mc-worktrees\crawler` clean at `935d681` (behind main docs/merge commits), frontend clean at `36fe9f0`, client clean at `940d5a5`. Sync each with `main` before Stage 4. Two `docs/plans/*.md` files may show CRLF/Obsidian stat false positives (content matches index; do not commit/discard blindly). `.obsidian/` is ignored and must not be deleted.
+- Worktrees: crawler `...\mc-worktrees\crawler`, frontend `...\mc-worktrees\frontend`, client `...\mc-worktrees\client`; each started Stage 4 synced at `c0bd4cd` and is being written by its branch agent. Two `docs/plans/*.md` files may show CRLF/Obsidian stat false positives (content matches index; do not commit/discard blindly). `.obsidian/` is ignored and must not be deleted.
 
 **Validated testable build exists:** fresh Tauri debug binary built on `main` (`client/src-tauri/target/debug/multicrawler-client.exe`) after all Stage 3 merges and launched with isolated `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` under `%TEMP%\opencode\mc-launch-smoke-stage3`. A window capture showed the real app shell rendering Dashboard with `Saved sites 0`, `Pattern sets 0`, `Runs 0`, `Contract v1`, `Offline`, `v0.1.0`, no error/loading banner; `app.db` created with schema v2. No real-WebView clicks were automated (clicked-UI E2E remains KI-2); a sidebar/main overlap seen in the capture could be a PrintWindow/WebView2 capture artifact and was not confirmed interactively.
 
