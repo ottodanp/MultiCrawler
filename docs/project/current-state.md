@@ -4,21 +4,22 @@
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
 **Fresh manager:** read [handover-for-new-manager.md](handover-for-new-manager.md), [orchestration-handbook.md](orchestration-handbook.md), and the [constitution](ai-software-development-constitution.md), then verify live state with the commands at the bottom.
 
-## Right Now — Post-Stage-5 Feature Work In Progress
+## Right Now — Post-Stage-5 Features Merged; Dead-Code Audit Complete
 
-Stages 0–5 remain complete; post-gate requested features are being integrated on `main`:
-- **Merged to `main` (`f5da11f`):** frontend chart view + chart review fixes + Links-tab in-place live refresh + “Local only” sidebar badge + Active runs page (`#/active` across all batches, complete snapshot reconciliation, bootstrap/resubscribe top count), contract telemetry fields + event table, and crawler live telemetry (`in_flight_requests`, `downloaded_bytes`, `uploaded_bytes`; RAII request/render guards, idle-emission suppression, identity-scoped bounded metrics registry). Frontend **357 tests / 34 files**, crawler **296 passed + 4 ignored real-browser passed** (twice), both reviewed with no critical/high/medium.
-- **Client telemetry agent (`ses_d7d5b7799ffehGhoLH2A3vcIfG`) running:** merges main+crawler in client worktree, updates `RunProgress`/`AppEvent::RunProgress` mappings, app-DB stored zeros per contract, tests.
-- **Next:** review/merge client, rebuild frontend + debug/release installer on `main` for a testable build **first**, then Rust dead-code audit (production + tests; ~64k lines excluding `target/`) and later Dashboard in-flight/bandwidth summary UI.
-- **Crawler/telemetry residual notes:** fresh-process resume starts byte counters at 0 (by contract); stored/history snapshots report 0 telemetry; metrics registry cap 1024 may evict idle paused entries' in-process overlay; URL-counter-only transitions during pre-request waits are eventual-consistency; manual Stage 5 WebView2 checks still deferred.
+Stages 0–5 remain complete, and the requested post-gate features and dead-code audit are merged on `main` (latest docs/README `26e517b`; final code `72102a7`):
+- **Chart + Active runs + links/badge:** frontend chart view (`#/runs/<id>/chart`, Canvas 2D force graph, tables/details, topology-key no-reheat refetch, stable host colors, retry/zoom/selection preservation), Links-tab in-place live refresh (no row clear/loading/scroll jump), “Local only” sidebar badge, and Active runs page (`#/active` across all batches with complete snapshot reconciliation, bootstrap/resubscribe top count, live progress/controls, empty/error states); **357 tests / 34 files** pass; reviewed with no critical/high/medium after fixes.
+- **Live telemetry:** additive contract fields `in_flight_requests`, `downloaded_bytes`, `uploaded_bytes`; crawler RAII HTTP/render counters, decoded/upload byte accounting, idle-emission suppression, identity-scoped bounded metrics registry (**296 passed + 4 ignored real-browser**, twice); client `AppEvent::RunProgress` serde-default mapping, live overlays, stored/history zeros, fixtures/tests (**114 passed**); both reviewed with no critical/high/medium (2 low test-window timing notes on client).
+- **Dead-code audit (2026-12-17):** the “200k+ lines” count includes ~152,707 generated dependency `.rs` files under `target/` (e.g. repeated `web_atoms` named_entities.rs); authored non-target Rust is **116 files / ~66,234 lines** (~29.8k production, ~36.4k tests). `cargo clippy --all-targets --all-features -- -D warnings` passes for both crates, no `TODO`/`FIXME`/unimplemented code, and a cross-reference scan found 14 unreferenced public items (236 lines) removed in `72102a7` (dead Store wrappers/queries, duplicate constants, unused test-hook cleanup fns, client settings/secrets helpers). Remaining `#[allow(dead_code)]` is only in shared integration-test support modules (each test binary compiles them separately) and one compile-time API signature check.
+- **Installer/testable build:** frontend typecheck/lint/test/build/`check:export` passed (clean export, no stale `/debug`); debug and release Tauri builds passed; final release installer rebuilt after cleanup.
+- **Crawler/telemetry residual notes:** fresh-process resume starts byte counters at 0 (by contract); stored/history snapshots report 0 telemetry; metrics registry cap 1024 may evict idle paused entries' in-process overlay; URL-counter-only transitions during pre-request waits are eventual-consistency; manual Stage 5 WebView2 checks still deferred. Dashboard in-flight/bandwidth summary UI is not yet built (types/events/overlays are ready).
 - Use DeepSeek V4.1 Flash for any future work; **do not spawn expensive models**. Delegation depth rule (user instruction 2026-12-17): subagents may create child subagents when necessary for efficiency (same approved model; one writer per worktree/branch); grandchildren may not spawn further subagents.
 
-**Final release artifact:** `client/src-tauri/target/release/bundle/nsis/MultiCrawler_0.1.0_x64-setup.exe` — 307,402,103 bytes (293.16 MiB), SHA-256 `405222CF4911F2523A4D0A880EC7BA7729E2AC800227D8A1A5BC516A56DE70F9`, built on final `main` `9329e4b` with NSIS `offlineInstaller`, `currentUser`, unsigned.
+**Final release artifact:** `client/src-tauri/target/release/bundle/nsis/MultiCrawler_0.1.0_x64-setup.exe` — **307,448,780 bytes (293.21 MiB)**, SHA-256 `E26E78642DC2CA527B69D46053535C220AD3399371BDE9839130CD047747BE39`, built on code commit `72102a7` with NSIS `offlineInstaller`, `currentUser`, unsigned.
 
-**Worktrees (clean, commits merged to `main`; sync with `main` before further work):**
-- crawler `...\mc-worktrees\crawler` at `88f8bf8` (U12 tests/README + resume-state race fix)
-- frontend `...\mc-worktrees\frontend` at `a3a78b2` (U9 Settings/ErrorBoundary/EmptyStates/a11y/XSS/check-export/README)
-- client `...\mc-worktrees\client` at `88f572c` (U8 settings/picker/CSP/NSIS/README + event-wait test hardening)
+**Worktrees (clean, all feature commits merged to `main`; sync with `main` before further work):**
+- crawler `...\mc-worktrees\crawler` at `20cd48a` (live telemetry + idle suppression)
+- frontend `...\mc-worktrees\frontend` at `b1bfd66` (chart/active-runs review fixes + telemetry types)
+- client `...\mc-worktrees\client` at `07e3406` (client telemetry propagation)
 - `.obsidian/` is ignored and must not be deleted. Two docs/plans files previously displayed CRLF stat noise but final `main` status is clean.
 
 ## Stage 5 Gate Status — Passed with recorded gaps

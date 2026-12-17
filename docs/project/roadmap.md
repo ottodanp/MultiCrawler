@@ -36,11 +36,11 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-**Post-Stage-5 feature work in progress (stage gates 0–5 remain complete):**
-- crawler challenge/retry fixes merged (`83a45dd`/`474859f`).
-- crawler live transfer telemetry agent running (`RunProgress` additive fields in contract `f5fd870`).
-- frontend chart/active-runs agent running (chart review fixes + Links-tab flicker fix + Local only badge + `#/active` Active runs page).
-- queued: client RunProgress telemetry mapping, frontend Dashboard in-flight/bandwidth summary, reviews/merges, rebuilt installer if needed.
+**Post-Stage-5 feature work completed (stage gates 0–5 remain complete):**
+- crawler challenge/retry fixes merged (`83a45dd`/`474859f`); live transfer telemetry contract + crawler/client implementation merged (`f5fd870`/`108cade`/`f5da11f`/`c145d6a`).
+- frontend chart view, chart review fixes, Links-tab live-refresh fix, Local only badge, and `#/active` Active runs page merged (`b7b7c4a`).
+- dead-code audit completed and unreferenced public API cleanup merged (`72102a7`); README build/installer tutorial added (`26e517b`); release installer rebuilt (307,448,780 bytes, SHA-256 `E26E78642DC2CA527B69D46053535C220AD3399371BDE9839130CD047747BE39`).
+- not yet built: Dashboard in-flight/bandwidth summary UI (telemetry types/events/overlays are ready).
 Remaining release residuals/gaps stay in `known-issues.md` (KI-2/3/5/9/15/16/17/19/20/21/22/23).
 
 ## Blocked Work
