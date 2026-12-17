@@ -221,7 +221,9 @@ export function LinksTab({ runId }: LinksTabProps) {
         setError(describeError(caught));
       }
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestIdRef.current) {
+        setLoadingMore(false);
+      }
     }
   }
 

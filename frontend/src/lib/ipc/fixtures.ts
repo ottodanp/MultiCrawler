@@ -66,7 +66,7 @@ export const fixturePatternSetIds = {
 export const fixtureAppInfo = {
   app_version: "0.1.0",
   contract_version: 1,
-  schema_version: 1,
+  schema_version: 2,
 } satisfies AppInfo;
 
 export const fixtureAppSettings = {
@@ -317,8 +317,18 @@ export const fixtureMatchRow = {
   context: "example context containing api_key",
 } satisfies MatchRow;
 
+export const fixtureMatchRowBlog = {
+  pattern_set: fixturePatternSet.name,
+  pattern: fixturePatternRegex.pattern,
+  kind: fixturePatternRegex.kind,
+  url: "https://blog.example.test/news",
+  host: "blog.example.test",
+  match: "token=abc123",
+  context: "blog context containing token=abc123",
+} satisfies MatchRow;
+
 export const fixtureMatchPage = {
-  items: [fixtureMatchRow],
+  items: [fixtureMatchRow, fixtureMatchRowBlog],
   next_cursor: null,
   coverage: fixtureScanCoverage,
 } satisfies MatchPage;
@@ -330,11 +340,29 @@ export const fixtureFileEntry = {
   excluded: false,
 } satisfies FileEntry;
 
+export const fixtureFileExcludedEntry = {
+  name: "legacy.html",
+  kind: "file",
+  size_bytes: 512,
+  excluded: true,
+} satisfies FileEntry;
+
+export const fixtureFileDirectoryEntry = {
+  name: "assets",
+  kind: "directory",
+  size_bytes: null,
+  excluded: false,
+} satisfies FileEntry;
+
 export const fixtureFileListing = {
   directory: "saved",
-  entries: [fixtureFileEntry],
-  total_files: 1,
-  total_bytes: 2048,
+  entries: [
+    fixtureFileEntry,
+    fixtureFileDirectoryEntry,
+    fixtureFileExcludedEntry,
+  ],
+  total_files: 2,
+  total_bytes: 2560,
   missing: false,
 } satisfies FileListing;
 

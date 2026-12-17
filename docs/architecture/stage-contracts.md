@@ -204,7 +204,7 @@ JSON field names are `snake_case`. IDs are strings, timestamps are ISO-8601 UTC 
 
 | DTO | Fields |
 |---|---|
-| `AppInfo` | `app_version: string`, `contract_version: integer` (currently `1`), `schema_version: integer` (currently `1`) |
+| `AppInfo` | `app_version: string`, `contract_version: integer` (currently `1`), `schema_version: integer` (currently `2`, the client app-DB schema version) |
 | `AppSettings` | `output_root`, `global_concurrency` |
 | `SiteSummary` | `site_id`, `name`, `root_url`, `registrable_domain`, `slug`, `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_set_ids`, `created_at`, `updated_at` |
 | `SiteInput` | optional `site_id`, `name`, `root_url`, plus every per-run config field in `SiteSummary` except the IDs, `registrable_domain`, `slug`, and timestamps |

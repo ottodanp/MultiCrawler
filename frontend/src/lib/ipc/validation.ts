@@ -1,6 +1,9 @@
 import { isCmdError } from "./api";
+import type { JsMode } from "./types";
 
-export type SiteFieldKey =
+export const JS_MODES = ["auto", "never", "always"] as const satisfies readonly JsMode[];
+
+export type SiteStringFieldKey =
   | "name"
   | "root_url"
   | "per_site_concurrency"
@@ -9,6 +12,15 @@ export type SiteFieldKey =
   | "max_pages"
   | "url_include_patterns"
   | "url_exclude_patterns";
+
+export type SiteOptionFieldKey =
+  | "js_mode"
+  | "save_raw_responses"
+  | "mirror_site"
+  | "pattern_set_ids"
+  | "respect_robots_txt";
+
+export type SiteFieldKey = SiteStringFieldKey | SiteOptionFieldKey;
 
 export const SITE_FIELD_KEYS: readonly SiteFieldKey[] = [
   "name",
@@ -19,6 +31,11 @@ export const SITE_FIELD_KEYS: readonly SiteFieldKey[] = [
   "max_pages",
   "url_include_patterns",
   "url_exclude_patterns",
+  "js_mode",
+  "save_raw_responses",
+  "mirror_site",
+  "pattern_set_ids",
+  "respect_robots_txt",
 ];
 
 export interface SiteFormValues {
@@ -31,6 +48,10 @@ export interface SiteFormValues {
   url_include_patterns: string;
   url_exclude_patterns: string;
   respect_robots_txt: boolean;
+  js_mode: JsMode;
+  save_raw_responses: boolean;
+  mirror_site: boolean;
+  pattern_set_ids: string[];
 }
 
 export type SiteFormErrors = Partial<Record<SiteFieldKey, string>>;
@@ -148,6 +169,10 @@ export function validateSiteForm(values: SiteFormValues): SiteValidationResult {
   );
   if (pages.error) {
     errors.max_pages = pages.error;
+  }
+
+  if (!(JS_MODES as readonly string[]).includes(values.js_mode)) {
+    errors.js_mode = "Choose auto, never, or always.";
   }
 
   return { ok: Object.keys(errors).length === 0, errors };

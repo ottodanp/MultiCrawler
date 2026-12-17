@@ -58,7 +58,7 @@ export function OverviewWarnings({ run, config }: OverviewWarningsProps) {
         key: "patterns",
         tone: "warning",
         title: `${config.pattern_sets.length} pattern set(s) active`,
-        description: `${rules} pattern(s) scan page content; matches are written to flags/matches.jsonl.`,
+        description: `${rules} pattern(s) scan successful in-scope textual pages; matches are written to flags/matches.jsonl and scan coverage appears in the Findings tab. Matches from excluded hosts are withheld.`,
       });
     }
   }
