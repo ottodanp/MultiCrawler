@@ -32,6 +32,8 @@ export interface GlobalConcurrencyFieldProps {
   onChange: (value: string) => void;
   disabled?: boolean;
   id?: string;
+  /** Backend field error; local range validation still applies while editing. */
+  error?: string | null;
 }
 
 export function GlobalConcurrencyField({
@@ -39,8 +41,10 @@ export function GlobalConcurrencyField({
   onChange,
   disabled = false,
   id = "batch-global-concurrency",
+  error: backendError = null,
 }: GlobalConcurrencyFieldProps) {
-  const error = validateGlobalConcurrency(value);
+  const localError = validateGlobalConcurrency(value);
+  const error = backendError ?? localError;
   return (
     <Input
       id={id}

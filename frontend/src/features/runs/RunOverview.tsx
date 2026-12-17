@@ -415,7 +415,11 @@ export function RunOverview({
             ) : null}
             <Tag size="s" label={run.registrable_domain} tone="brand" />
           </Row>
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
+          <Text
+            textVariant="body-default-s"
+            onBackground="neutral-weak"
+            style={{ overflowWrap: "anywhere" }}
+          >
             {run.root_url}
           </Text>
           <Text textVariant="label-default-xs" onBackground="neutral-weak">
@@ -455,23 +459,30 @@ export function RunOverview({
 
       <OverviewWarnings run={run} config={config} />
 
-      <Row gap="12" wrap fillWidth>
-        <CounterTile label="Queued" value={progress.queued} />
-        <CounterTile label="In flight" value={progress.in_flight} />
-        <CounterTile label="Done" value={progress.done} />
-        <CounterTile label="Failed" value={progress.failed} />
-        <CounterTile label="Skipped" value={progress.skipped} />
-        <CounterTile label="Excluded" value={progress.excluded} />
-        <CounterTile label="Active hosts" value={progress.active_hosts} />
-        <CounterTile
-          label="Pages/sec"
-          value={
-            progress.pages_per_second === null
-              ? "—"
-              : progress.pages_per_second.toFixed(1)
-          }
-        />
-      </Row>
+      <Column
+        role="status"
+        aria-live="polite"
+        aria-label="Run progress"
+        fillWidth
+      >
+        <Row gap="12" wrap fillWidth>
+          <CounterTile label="Queued" value={progress.queued} />
+          <CounterTile label="In flight" value={progress.in_flight} />
+          <CounterTile label="Done" value={progress.done} />
+          <CounterTile label="Failed" value={progress.failed} />
+          <CounterTile label="Skipped" value={progress.skipped} />
+          <CounterTile label="Excluded" value={progress.excluded} />
+          <CounterTile label="Active hosts" value={progress.active_hosts} />
+          <CounterTile
+            label="Pages/sec"
+            value={
+              progress.pages_per_second === null
+                ? "—"
+                : progress.pages_per_second.toFixed(1)
+            }
+          />
+        </Row>
+      </Column>
 
       <Column fillWidth border radius="l" padding="16" gap="12">
         <Text textVariant="label-strong-s">Output folder</Text>
@@ -518,6 +529,7 @@ export function RunOverview({
           hasOlder={hasOlderLogs}
           loadingOlder={loadingOlder}
           error={logError}
+          onRetry={retry}
         />
       </Column>
     </Column>

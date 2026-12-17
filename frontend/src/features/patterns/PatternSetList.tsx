@@ -11,6 +11,7 @@ import {
 } from "@once-ui-system/core";
 import { useEffect, useRef, useState } from "react";
 import { ViewShell } from "@/components/view-shell";
+import { NoPatternSetsEmptyState } from "@/features/runs/EmptyStates";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { PatternSet } from "@/lib/ipc/types";
 import { describeError, useAppStore } from "@/lib/store/app-store";
@@ -264,15 +265,7 @@ export function PatternSetList() {
           ) : null}
 
           {!loading && !loadError && state.patternSets.length === 0 ? (
-            <Column gap="8" fillWidth>
-              <Text textVariant="body-default-m">
-                No pattern sets saved yet.
-              </Text>
-              <Text textVariant="body-default-s" onBackground="neutral-weak">
-                Create a named set of literal and regex patterns, then select it
-                on a site to scan page content for matches.
-              </Text>
-            </Column>
+            <NoPatternSetsEmptyState />
           ) : null}
 
           {state.patternSets.length > 0 ? (

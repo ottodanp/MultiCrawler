@@ -1,0 +1,68 @@
+/* Local-only shell polish: no remote imports, fonts, or URLs. */
+
+.mc-shell {
+  min-width: 0;
+}
+
+.mc-view-content {
+  min-width: 0;
+}
+
+.mc-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mc-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.mc-wrap-anywhere {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Once UI overlays render role=dialog panels; cap height and scroll inside. */
+[role="dialog"] {
+  max-height: calc(100dvh - 2rem);
+}
+
+[role="dialog"] > section,
+[role="dialog"] > [class*="content"] {
+  overflow-y: auto;
+}
+
+@media (max-width: 1179px) {
+  /* Below 1180 px the rail collapses to an icon rail (see NarrowRailSync). */
+  .mc-shell {
+    padding: 4px;
+    gap: 4px;
+  }
+
+  .mc-view-content {
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    gap: 16px;
+  }
+
+  .mc-table-scroll table {
+    min-width: 44rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -4,6 +4,7 @@ import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import {
   fixtureAppInfo,
+  fixtureAppSettings,
   fixturePatternSet,
   fixtureRunIds,
   fixtureRunProgress,
@@ -51,10 +52,13 @@ describe("AppStore bootstrap", () => {
       </Providers>,
     );
 
+    const outputRoot = (await screen.findByLabelText(
+      "Output root",
+    )) as HTMLInputElement;
+    expect(outputRoot.value).toBe(fixtureAppSettings.output_root);
     expect(
-      await screen.findByText(/Output root: C:\\Users\\demo\\Documents\\MultiCrawler/),
-    ).toBeTruthy();
-    expect(screen.getByText(/Global concurrency: 8/)).toBeTruthy();
+      (screen.getByLabelText("Global concurrency") as HTMLInputElement).value,
+    ).toBe(String(fixtureAppSettings.global_concurrency));
     expect(screen.queryByText("Could not load backend state")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Sites" }));

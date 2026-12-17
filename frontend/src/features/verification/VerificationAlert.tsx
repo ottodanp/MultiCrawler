@@ -29,8 +29,11 @@ export function VerificationAlert({
       tone={pendingCount > 0 ? "warning" : "neutral"}
       prefixIcon="bell"
       label={verificationAlertLabel(pendingCount)}
+      aria-label={verificationAlertLabel(pendingCount)}
       aria-haspopup="dialog"
       aria-expanded={open}
+      aria-live="polite"
+      aria-atomic="true"
       onClick={onOpen}
     />
   );

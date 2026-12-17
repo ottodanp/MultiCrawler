@@ -4,7 +4,6 @@ import {
   Button,
   Column,
   Feedback,
-  Heading,
   Input,
   Row,
   Text,
@@ -19,6 +18,7 @@ import type {
 } from "@/lib/ipc/types";
 import { describeError, useAppStore } from "@/lib/store/app-store";
 import { FindingRow } from "./FindingRow";
+import { NoMatchesEmptyState } from "./EmptyStates";
 import { ScanCoverageBanner } from "./ScanCoverageBanner";
 
 const SEARCH_DEBOUNCE_MS = 250;
@@ -46,46 +46,6 @@ const thStyle: CSSProperties = {
   top: 0,
   background: "var(--surface-background)",
 };
-
-function coverageLimited(coverage: ScanCoverage): boolean {
-  return (
-    coverage.pages_scanned === 0 ||
-    coverage.pages_partial > 0 ||
-    coverage.scan_failed > 0
-  );
-}
-
-function emptyStateCopy(
-  coverage: ScanCoverage,
-  hasFilters: boolean,
-): { title: string; description: string } {
-  if (coverage.pages_scanned === 0) {
-    return {
-      title: "Nothing scanned yet",
-      description:
-        "No pages have been scanned for matches yet. Only successful in-scope textual page responses (HTML, XHTML, XML, JSON, and plain text) are scanned; downloaded assets and binary responses are skipped.",
-    };
-  }
-  if (hasFilters) {
-    return {
-      title: "No matching findings",
-      description: coverageLimited(coverage)
-        ? "No findings match the current pattern-set filter or search. Scan coverage is also partial or incomplete, so matches may be missing."
-        : "No findings match the current pattern-set filter or search. All scanned pages were checked for the active filter.",
-    };
-  }
-  if (coverageLimited(coverage)) {
-    return {
-      title: "No matches found in partial coverage",
-      description: `Coverage is partial or incomplete (${coverage.pages_partial} partial page scan(s), ${coverage.scan_failed} failed scan(s)), so matches may be missing. No matches were found in the pages that were checked.`,
-    };
-  }
-  return {
-    title: "No matches found",
-    description:
-      "All scanned pages were checked and none matched the saved pattern sets.",
-  };
-}
 
 export interface FindingsTabProps {
   runId: string;
@@ -275,10 +235,7 @@ export function FindingsTab({ runId }: FindingsTabProps) {
     ? [...new Set(config.pattern_sets.map((set) => set.name))]
     : [];
   const hasFilters = patternSetFilter !== "" || debouncedSearch !== "";
-  const emptyState =
-    coverage && !loading && !error && rows.length === 0
-      ? emptyStateCopy(coverage, hasFilters)
-      : null;
+  const showEmptyState = coverage && !loading && !error && rows.length === 0;
 
   return (
     <Column fillWidth gap="16">
@@ -339,32 +296,18 @@ export function FindingsTab({ runId }: FindingsTabProps) {
       ) : null}
 
       {loading && rows.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
+        <Text role="status" textVariant="body-default-s" onBackground="neutral-weak">
           Loading findings…
         </Text>
       ) : null}
 
-      {emptyState ? (
-        <Column
-          fillWidth
-          background="page"
-          border
-          radius="l"
-          padding="20"
-          gap="8"
-        >
-          <Heading as="h3" textVariant="display-strong-xs">
-            {emptyState.title}
-          </Heading>
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            {emptyState.description}
-          </Text>
-        </Column>
+      {showEmptyState && coverage ? (
+        <NoMatchesEmptyState coverage={coverage} hasFilters={hasFilters} />
       ) : null}
 
       {rows.length > 0 ? (
         <Column fillWidth gap="12">
-          <div style={tableWrapperStyle}>
+          <div className="mc-table-scroll" style={tableWrapperStyle}>
             <table aria-label="Findings" style={tableStyle}>
               <thead>
                 <tr>

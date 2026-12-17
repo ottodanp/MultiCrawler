@@ -18,15 +18,17 @@ import {
   Tag,
   Text,
   ThemeSwitcher,
+  useSidebar,
   type IconName,
 } from "@once-ui-system/core";
 import { useEffect, useRef, useState } from "react";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { RecoveryBanner } from "@/components/RecoveryBanner";
-import { ViewShell } from "@/components/view-shell";
 import { BatchOverview } from "@/features/batches/BatchOverview";
 import { Dashboard } from "@/features/dashboard/Dashboard";
 import { HistoryView } from "@/features/history/HistoryView";
 import { PatternSetList } from "@/features/patterns/PatternSetList";
+import { SettingsView } from "@/features/settings/SettingsView";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import { SiteList } from "@/features/sites/SiteList";
 import { RunDetail } from "@/features/runs/RunDetail";
@@ -42,7 +44,6 @@ import {
   useHashRoute,
   type Route,
 } from "@/lib/routing/hash-route";
-import type { AppStoreState } from "@/lib/store/app-store";
 import { useAppStore } from "@/lib/store/app-store";
 
 type NavDefinition = {
@@ -67,31 +68,42 @@ const TERMINAL_STATES = new Set([
   "failed",
 ]);
 
-function SettingsPlaceholder({ state }: { state: AppStoreState }) {
-  return (
-    <ViewShell
-      title="Settings"
-      description="Default output root and app-wide request concurrency."
-    >
-      <Column fillWidth border radius="l" padding="16" gap="8">
-        <Text textVariant="body-default-s">
-          Output root: {state.settings ? state.settings.output_root : "—"}
-        </Text>
-        <Text textVariant="body-default-s">
-          Global concurrency: {state.settings ? state.settings.global_concurrency : "—"}
-        </Text>
-      </Column>
-    </ViewShell>
-  );
+const NARROW_RAIL_QUERY = "(max-width: 1179px)";
+
+/**
+ * Below 1180 px the shell rail folds into its compact icon rail with tooltips.
+ * The threshold matches the narrow-window CSS in app/globals.css.
+ */
+function NarrowRailSync() {
+  const { setCollapsed } = useSidebar();
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia(NARROW_RAIL_QUERY);
+    const apply = () => {
+      if (query.matches) {
+        setCollapsed(true);
+      }
+    };
+    apply();
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", apply);
+      return () => query.removeEventListener("change", apply);
+    }
+    query.addListener?.(apply);
+    return () => query.removeListener?.(apply);
+  }, [setCollapsed]);
+
+  return null;
 }
 
 function RouteView({
   route,
-  state,
   navigate,
 }: {
   route: Route;
-  state: AppStoreState;
   navigate: (route: Route) => void;
 }) {
   switch (route.view) {
@@ -125,7 +137,7 @@ function RouteView({
     case "patterns":
       return <PatternSetList />;
     case "settings":
-      return <SettingsPlaceholder state={state} />;
+      return <SettingsView />;
   }
 }
 
@@ -162,7 +174,8 @@ export function AppShell() {
   return (
     <VerificationUiProvider openQueue={() => setVerificationOpen(true)}>
       <SidebarProvider persist="multicrawler-shell" defaultWidth={240}>
-        <Row fillWidth height="100dvh" padding="8" gap="8">
+        <NarrowRailSync />
+        <Row fillWidth height="100dvh" padding="8" gap="8" className="mc-shell">
           <Sidebar aria-label="Primary navigation" expandOnHover>
             <SidebarHeader>
               <Row fillWidth gap="4" vertical="center">
@@ -254,7 +267,14 @@ export function AppShell() {
               <ThemeSwitcher collapsed direction="column" />
             </Row>
             <Line />
-            <Column maxWidth="xl" paddingX="24" paddingY="24" gap="24" fitHeight>
+            <Column
+              className="mc-view-content"
+              maxWidth="xl"
+              paddingX="24"
+              paddingY="24"
+              gap="24"
+              fitHeight
+            >
               <RecoveryBanner navigate={navigate} />
               {state.subscriptionError ? (
                 <Column gap="8" fillWidth>
@@ -283,7 +303,9 @@ export function AppShell() {
                   </Row>
                 </Column>
               ) : null}
-              <RouteView route={route} state={state} navigate={navigate} />
+              <ErrorBoundary resetKey={routeHash}>
+                <RouteView route={route} navigate={navigate} />
+              </ErrorBoundary>
             </Column>
           </Column>
         </Row>

@@ -17,6 +17,7 @@ export interface LogPanelProps {
   hasOlder?: boolean;
   loadingOlder?: boolean;
   error?: string | null;
+  onRetry?: () => void;
   maxEntries?: number;
 }
 
@@ -54,6 +55,7 @@ export function LogPanel({
   hasOlder = false,
   loadingOlder = false,
   error = null,
+  onRetry,
   maxEntries = LOG_RING_CAPACITY,
 }: LogPanelProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -286,14 +288,41 @@ export function LogPanel({
       </Row>
 
       {error ? (
-        <Feedback tone="danger" title="Could not load run logs" description={error} />
+        <Column gap="8" fillWidth>
+          <Feedback tone="danger" title="Could not load run logs" description={error} />
+          {onRetry ? (
+            <Row>
+              <Button
+                type="button"
+                variant="secondary"
+                size="s"
+                label="Retry logs"
+                aria-label="Retry logs"
+                onClick={onRetry}
+              />
+            </Row>
+          ) : null}
+        </Column>
       ) : null}
 
-      <div ref={scrollRef} role="log" aria-label="Run log" onScroll={handleScroll} style={scrollStyle}>
+      <div
+        ref={scrollRef}
+        role="log"
+        aria-label="Run log"
+        aria-live="polite"
+        onScroll={handleScroll}
+        style={scrollStyle}
+      >
         {boundedEntries.length === 0 ? (
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            No log lines yet.
-          </Text>
+          <Column gap="4">
+            <Text textVariant="body-default-s" onBackground="neutral-weak">
+              No log lines yet.
+            </Text>
+            <Text textVariant="body-default-xs" onBackground="neutral-weak">
+              Next: the run log appears here as entries are recorded or when
+              older pages load.
+            </Text>
+          </Column>
         ) : (
           <Column fillWidth gap="4">
             {boundedEntries.map((entry) => (

@@ -1,5 +1,6 @@
 import "@once-ui-system/core/css/styles.css";
 import "@once-ui-system/core/css/tokens.css";
+import "./globals.css";
 
 import { Column, ThemeInit } from "@once-ui-system/core";
 import type { Metadata } from "next";

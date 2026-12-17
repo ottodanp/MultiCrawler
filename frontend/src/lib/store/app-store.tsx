@@ -162,6 +162,7 @@ export type AppStoreAction =
       runs: RunSummary[];
     }
   | { type: "load_failed"; message: string }
+  | { type: "settings_loaded"; settings: AppSettings }
   | { type: "subscription_failed"; message: string; retained: boolean }
   | { type: "subscription_succeeded" }
   | { type: "event_received"; event: AppEvent }
@@ -604,6 +605,8 @@ export function appStoreReducer(
     }
     case "load_failed":
       return { ...state, loading: false, error: action.message };
+    case "settings_loaded":
+      return { ...state, settings: action.settings };
     case "subscription_failed":
       return {
         ...state,
@@ -1293,6 +1296,7 @@ interface AppStoreContextValue {
   dispatch: React.Dispatch<AppStoreAction>;
   resubscribeEvents: () => Promise<void>;
   refreshRuns: () => Promise<void>;
+  refreshSettings: () => Promise<void>;
 }
 
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
@@ -1370,13 +1374,25 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [api]);
 
+  const refreshSettings = useCallback(async () => {
+    try {
+      const settings = await api.getAppSettings();
+      if (mountedRef.current) {
+        dispatch({ type: "settings_loaded", settings });
+      }
+    } catch {
+      // Settings resync is best-effort; the last authoritative value stays in
+      // the store and the Settings view surfaces its own load errors.
+    }
+  }, [api]);
+
   const resubscribeEvents = useCallback(async () => {
     await subscribe();
-    // Re-query authoritative run summaries to rebuild pending verification
-    // state after resubscribe; list_runs failures stay non-fatal like the
-    // initial optional Stage 4 load.
-    await refreshRuns();
-  }, [subscribe, refreshRuns]);
+    // Re-query authoritative run summaries and app settings to rebuild pending
+    // verification state and app-wide defaults after resubscribe; failures
+    // stay non-fatal like the initial optional Stage 4 load.
+    await Promise.all([refreshRuns(), refreshSettings()]);
+  }, [refreshRuns, refreshSettings, subscribe]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1430,8 +1446,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   }, [api, subscribe]);
 
   const value = useMemo(
-    () => ({ state, dispatch, resubscribeEvents, refreshRuns }),
-    [state, resubscribeEvents, refreshRuns],
+    () => ({
+      state,
+      dispatch,
+      resubscribeEvents,
+      refreshRuns,
+      refreshSettings,
+    }),
+    [state, resubscribeEvents, refreshRuns, refreshSettings],
   );
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;

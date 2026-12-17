@@ -33,7 +33,12 @@ export function ScanCoverageBanner({ coverage }: ScanCoverageBannerProps) {
   }
 
   return (
-    <Column fillWidth gap="8" aria-label="Scan coverage">
+    <Column
+      fillWidth
+      gap="8"
+      role="region"
+      aria-label="Scan coverage"
+    >
       <Column
         fillWidth
         background="page"

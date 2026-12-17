@@ -4,7 +4,6 @@ import {
   Button,
   Column,
   Feedback,
-  Heading,
   Input,
   Row,
   Text,
@@ -15,6 +14,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import { NoLinksEmptyState } from "@/features/runs/EmptyStates";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { LinkClassification, LinkQuery, LinkRow } from "@/lib/ipc/types";
 import { describeError, useAppStore } from "@/lib/store/app-store";
@@ -60,23 +60,6 @@ const urlStyle: CSSProperties = {
 
 function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
-}
-
-function emptyStateCopy(
-  classification: LinkClassification,
-  hasSearch: boolean,
-  isTerminal: boolean,
-): string {
-  if (hasSearch) {
-    return `No ${classification} links match the current search.`;
-  }
-  if (classification === "excluded") {
-    return "No excluded links recorded. Excluding a subdomain moves link edges from or to that host into links/excluded.csv; committed raw and mirror files stay on disk and are labeled excluded.";
-  }
-  if (isTerminal) {
-    return `This run finished without recorded ${classification} links. URL include/exclude patterns or robots.txt rules may have skipped pages, so zero links does not always mean zero pages were reachable.`;
-  }
-  return `No ${classification} links recorded yet.`;
 }
 
 export interface LinksTabProps {
@@ -294,32 +277,22 @@ export function LinksTab({ runId }: LinksTabProps) {
       ) : null}
 
       {loading && rows.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
+        <Text role="status" textVariant="body-default-s" onBackground="neutral-weak">
           Loading links…
         </Text>
       ) : null}
 
       {!loading && !error && rows.length === 0 ? (
-        <Column
-          fillWidth
-          background="page"
-          border
-          radius="l"
-          padding="20"
-          gap="8"
-        >
-          <Heading as="h3" textVariant="display-strong-xs">
-            No {capitalize(classification)} links
-          </Heading>
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            {emptyStateCopy(classification, hasSearch, isTerminal)}
-          </Text>
-        </Column>
+        <NoLinksEmptyState
+          classification={classification}
+          hasSearch={hasSearch}
+          isTerminal={isTerminal}
+        />
       ) : null}
 
       {rows.length > 0 ? (
         <Column fillWidth gap="12">
-          <div style={tableWrapperStyle}>
+          <div className="mc-table-scroll" style={tableWrapperStyle}>
             <table
               aria-label={`${capitalize(classification)} links`}
               style={tableStyle}

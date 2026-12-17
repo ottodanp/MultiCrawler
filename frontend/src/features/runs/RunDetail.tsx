@@ -53,6 +53,7 @@ function RunLogTab({ runId }: { runId: string }) {
   const [loading, setLoading] = useState(!loaded);
   const [error, setError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
   const fetchedLogs = state.runFetchedLogs[runId];
   const liveLogs = state.runLogs[runId];
   const logs = useMemo(
@@ -90,7 +91,13 @@ function RunLogTab({ runId }: { runId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [api, dispatch, loaded, runId]);
+  }, [api, dispatch, loaded, reloadToken, runId]);
+
+  function retryLog() {
+    setError(null);
+    setLoading(true);
+    setReloadToken((current) => current + 1);
+  }
 
   async function loadOlder() {
     if (!nextCursor || loadingOlder) {
@@ -129,6 +136,7 @@ function RunLogTab({ runId }: { runId: string }) {
           hasOlder={nextCursor !== null}
           loadingOlder={loadingOlder}
           error={error}
+          onRetry={retryLog}
         />
       )}
     </Column>
@@ -264,7 +272,11 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
               ) : null}
             </Row>
             {run ? (
-              <Text textVariant="body-default-s" onBackground="neutral-weak">
+              <Text
+                textVariant="body-default-s"
+                onBackground="neutral-weak"
+                style={{ overflowWrap: "anywhere" }}
+              >
                 {run.root_url}
               </Text>
             ) : null}
