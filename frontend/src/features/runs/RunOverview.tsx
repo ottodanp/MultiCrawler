@@ -27,7 +27,13 @@ import {
 } from "@/lib/store/app-store";
 import { combineLogEntries } from "@/lib/store/event-reducer";
 import { OverviewWarnings } from "./OverviewWarnings";
-import { pauseReasonLabel, RUN_STATE_META, scopeLabel } from "./run-state";
+import { RunControls } from "./RunControls";
+import {
+  pauseReasonDescription,
+  pauseReasonLabel,
+  RUN_STATE_META,
+  scopeLabel,
+} from "./run-state";
 import { VerificationBanner } from "./VerificationBanner";
 
 function defaultNavigate(route: Route) {
@@ -392,6 +398,7 @@ export function RunOverview({
 
   const stateMeta = RUN_STATE_META[run.state];
   const pauseLabel = pauseReasonLabel(run);
+  const pauseDescription = pauseReasonDescription(run);
   const progress = run.progress;
 
   const content = (
@@ -426,8 +433,8 @@ export function RunOverview({
           title={pauseLabel}
           description={
             run.pause_reason === "storage_error"
-              ? `${run.error_summary ? `${run.error_summary}. ` : ""}Fix the storage path before resuming.`
-              : run.error_summary ?? undefined
+              ? pauseDescription ?? undefined
+              : run.error_summary ?? pauseDescription ?? undefined
           }
         />
       ) : run.error_summary ? (
@@ -436,6 +443,10 @@ export function RunOverview({
           title="Run error"
           description={run.error_summary}
         />
+      ) : null}
+
+      {!embedded ? (
+        <RunControls run={run} showPauseReason={false} />
       ) : null}
 
       {!embedded ? (

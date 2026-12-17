@@ -1427,6 +1427,176 @@ describe("AppStore Stage 4 verification state", () => {
   });
 });
 
+describe("AppStore Stage 4 batch state", () => {
+  it("tracks batch_started summaries, settings concurrency, and the active batch shortcut", () => {
+    const runA = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "run-batch-a",
+      batch_id: "batch-a",
+      state: "queued" as const,
+    };
+    const runB = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "run-batch-b",
+      batch_id: "batch-a",
+      state: "queued" as const,
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-a",
+      runs: [runA, runB],
+      globalConcurrency: 6,
+    });
+    expect(state.batches["batch-a"]).toMatchObject({
+      total_runs: 2,
+      active_runs: 2,
+      queued_runs: 2,
+      completed_runs: 0,
+      failed_runs: 0,
+      global_concurrency: 6,
+    });
+    expect(state.activeBatchId).toBe("batch-a");
+    expect(state.settings).toBeNull();
+
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "batch_progress",
+        batch_id: "batch-a",
+        total_runs: 2,
+        active_runs: 1,
+        queued_runs: 0,
+        completed_runs: 1,
+        failed_runs: 0,
+      },
+    });
+    expect(state.batches["batch-a"]).toMatchObject({
+      active_runs: 1,
+      queued_runs: 0,
+      completed_runs: 1,
+    });
+    expect(state.activeBatchId).toBe("batch-a");
+
+    state = appStoreReducer(state, {
+      type: "batch_loaded",
+      batch: {
+        ...state.batches["batch-a"]!,
+        active_runs: 0,
+        completed_runs: 2,
+        runs: [
+          { ...runA, state: "completed" },
+          { ...runB, state: "completed" },
+        ],
+      },
+    });
+    expect(state.batches["batch-a"]?.active_runs).toBe(0);
+    expect(state.activeBatchId).toBeNull();
+  });
+
+  it("syncs cached batch member rows and counts from run events and snapshots", () => {
+    const runA = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "run-sync-a",
+      batch_id: "batch-sync",
+      state: "queued" as const,
+      progress: {
+        ...structuredClone(fixtureRunProgress),
+        queued: 1,
+        in_flight: 0,
+        done: 0,
+      },
+    };
+    const runB = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: "run-sync-b",
+      batch_id: "batch-sync",
+      state: "queued" as const,
+      progress: {
+        ...structuredClone(fixtureRunProgress),
+        queued: 1,
+        in_flight: 0,
+        done: 0,
+      },
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "batch_started",
+      batchId: "batch-sync",
+      runs: [runA, runB],
+      globalConcurrency: 4,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_progress",
+        run_id: runA.run_id,
+        seq: 1,
+        state: "running",
+        queued: 0,
+        in_flight: 1,
+        done: 5,
+        failed: 0,
+        skipped: 0,
+        excluded: 0,
+        pages_per_second: null,
+        active_hosts: 1,
+      },
+    });
+    let cached = state.batches["batch-sync"];
+    expect(
+      cached?.runs.find((run) => run.run_id === runA.run_id)?.progress.done,
+    ).toBe(5);
+    expect(cached?.active_runs).toBe(2);
+
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_finished",
+        run_id: runA.run_id,
+        seq: 2,
+        state: "completed",
+        output_dir: "C:\\runs\\sync-a",
+        progress: { ...structuredClone(fixtureRunProgress), done: 9 },
+      },
+    });
+    cached = state.batches["batch-sync"];
+    expect(
+      cached?.runs.find((run) => run.run_id === runA.run_id)?.state,
+    ).toBe("completed");
+    expect(cached?.completed_runs).toBe(1);
+    expect(cached?.active_runs).toBe(1);
+    expect(state.activeBatchId).toBe("batch-sync");
+
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...runB,
+        state: "cancelled",
+        finished_at: "2026-01-15T12:10:00.000Z",
+      },
+    });
+    cached = state.batches["batch-sync"];
+    expect(
+      cached?.runs.find((run) => run.run_id === runB.run_id)?.state,
+    ).toBe("cancelled");
+    expect(cached?.active_runs).toBe(0);
+    expect(state.activeBatchId).toBeNull();
+  });
+
+  it("derives a known active batch from snapshot runs for the shell shortcut", () => {
+    const state = appStoreReducer(initialAppStoreState, {
+      type: "snapshot_loaded",
+      appInfo: fixtureAppInfo,
+      settings: { output_root: "C:\\Runs", global_concurrency: 8 },
+      sites: [fixtureSiteDocs],
+      patternSets: [fixturePatternSet],
+      patternSetsError: null,
+      patternSetsBaseRevision: 0,
+      runs: [structuredClone(fixtureRunSummary)],
+    });
+    expect(state.activeBatchId).toBe(fixtureRunSummary.batch_id);
+  });
+});
+
 describe("describeError", () => {
   it("handles plain-string Tauri command and deserialization errors", () => {
     expect(describeError("Command list_runs not found")).toBe(

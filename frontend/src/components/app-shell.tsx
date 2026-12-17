@@ -21,7 +21,11 @@ import {
   type IconName,
 } from "@once-ui-system/core";
 import { useEffect, useRef, useState } from "react";
+import { RecoveryBanner } from "@/components/RecoveryBanner";
 import { ViewShell } from "@/components/view-shell";
+import { BatchOverview } from "@/features/batches/BatchOverview";
+import { Dashboard } from "@/features/dashboard/Dashboard";
+import { HistoryView } from "@/features/history/HistoryView";
 import { PatternSetList } from "@/features/patterns/PatternSetList";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import { SiteList } from "@/features/sites/SiteList";
@@ -63,56 +67,6 @@ const TERMINAL_STATES = new Set([
   "failed",
 ]);
 
-function SummaryTile({ label, value }: { label: string; value: string | number }) {
-  return (
-    <Column
-      flex={1}
-      minWidth="10rem"
-      background="page"
-      border
-      radius="l"
-      padding="16"
-      gap="4"
-    >
-      <Text textVariant="label-default-s" onBackground="neutral-weak">
-        {label}
-      </Text>
-      <Text textVariant="display-strong-xs">{value}</Text>
-    </Column>
-  );
-}
-
-function DashboardView({ state }: { state: AppStoreState }) {
-  return (
-    <ViewShell
-      title="Dashboard"
-      description="Operations overview for saved sites, pattern sets, batches, and runs."
-    >
-      {state.loading && !state.appInfo ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          Loading backend state…
-        </Text>
-      ) : null}
-      {state.error ? (
-        <Feedback
-          tone="danger"
-          title="Could not load backend state"
-          description={state.error}
-        />
-      ) : null}
-      <Row gap="16" wrap fillWidth>
-        <SummaryTile label="Saved sites" value={state.sites.length} />
-        <SummaryTile label="Pattern sets" value={state.patternSets.length} />
-        <SummaryTile label="Runs" value={state.runs.length} />
-        <SummaryTile
-          label="Contract"
-          value={state.appInfo ? `v${state.appInfo.contract_version}` : "—"}
-        />
-      </Row>
-    </ViewShell>
-  );
-}
-
 function SettingsPlaceholder({ state }: { state: AppStoreState }) {
   return (
     <ViewShell
@@ -142,7 +96,7 @@ function RouteView({
 }) {
   switch (route.view) {
     case "dashboard":
-      return <DashboardView state={state} />;
+      return <Dashboard navigate={navigate} />;
     case "sites":
       return <SiteList navigate={navigate} />;
     case "site-new":
@@ -151,11 +105,11 @@ function RouteView({
       return <SiteEditor key={route.siteId} siteId={route.siteId} navigate={navigate} />;
     case "batch":
       return (
-        <ViewShell title="Batch" description="Member runs and live batch progress.">
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            Batch ID: {route.batchId}
-          </Text>
-        </ViewShell>
+        <BatchOverview
+          key={route.batchId}
+          batchId={route.batchId}
+          navigate={navigate}
+        />
       );
     case "run":
       return (
@@ -167,13 +121,7 @@ function RouteView({
         />
       );
     case "history":
-      return (
-        <ViewShell title="History" description="Completed, failed, cancelled, and paused runs.">
-          <Text textVariant="body-default-s" onBackground="neutral-weak">
-            {state.runs.length} run{state.runs.length === 1 ? "" : "s"} loaded.
-          </Text>
-        </ViewShell>
-      );
+      return <HistoryView />;
     case "patterns":
       return <PatternSetList />;
     case "settings":
@@ -195,6 +143,7 @@ export function AppShell() {
   const activeRunCount = state.runs.filter(
     (run) => !TERMINAL_STATES.has(run.state),
   ).length;
+  const activeBatchId = state.activeBatchId;
 
   useEffect(() => {
     // The initial mount is reconciled by the store bootstrap; later route
@@ -280,6 +229,16 @@ export function AppShell() {
                   {routeTitle(route)}
                 </Text>
               </Row>
+              {activeBatchId ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="s"
+                  label="Active batch"
+                  aria-label="Open active batch"
+                  onClick={() => navigate({ view: "batch", batchId: activeBatchId })}
+                />
+              ) : null}
               <VerificationAlert
                 pendingCount={pendingCount}
                 open={verificationOpen}
@@ -296,6 +255,7 @@ export function AppShell() {
             </Row>
             <Line />
             <Column maxWidth="xl" paddingX="24" paddingY="24" gap="24" fitHeight>
+              <RecoveryBanner navigate={navigate} />
               {state.subscriptionError ? (
                 <Column gap="8" fillWidth>
                   <Feedback
