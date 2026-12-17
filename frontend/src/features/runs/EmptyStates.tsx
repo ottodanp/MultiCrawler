@@ -182,6 +182,20 @@ export function NoLinksEmptyState({
   );
 }
 
+export function NoChartLinksEmptyState({ isTerminal }: { isTerminal: boolean }) {
+  return (
+    <EmptyState
+      title="No links to chart yet"
+      description={
+        isTerminal
+          ? "This run finished without recorded links, so there are no page connections to draw. URL include/exclude patterns, robots.txt rules, or a single-page crawl can leave the chart empty."
+          : "The chart draws crawled pages as nodes and recorded links as directed edges. No links have been recorded for this run yet; pages appear here as the crawl discovers links."
+      }
+      nextAction="Next: wait for the run to record links, or check the Links tab and run log for skipped pages and filters."
+    />
+  );
+}
+
 export function NoSubdomainsEmptyState() {
   return (
     <EmptyState

@@ -27,6 +27,7 @@ import {
   useAppStore,
 } from "@/lib/store/app-store";
 import { combineLogEntries, isTerminalRunState } from "@/lib/store/event-reducer";
+import { ChartTab } from "./ChartTab";
 import { FilesTab } from "./FilesTab";
 import { FindingsTab } from "./FindingsTab";
 import { LinksTab } from "./LinksTab";
@@ -336,6 +337,9 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
           </TabPanel>
           <TabPanel value="links">
             <LinksTab runId={runId} />
+          </TabPanel>
+          <TabPanel value="chart">
+            <ChartTab runId={runId} />
           </TabPanel>
           <TabPanel value="findings">
             <FindingsTab runId={runId} />

@@ -4,6 +4,7 @@ export const RUN_TABS = [
   "overview",
   "subdomains",
   "links",
+  "chart",
   "findings",
   "files",
   "log",
