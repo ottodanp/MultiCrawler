@@ -1,6 +1,7 @@
 //! Run manager: active crawler handles, shared gate, event pump, and run commands.
 
 pub mod dirs;
+pub mod queries;
 pub mod run_handle;
 
 use std::collections::HashMap;
@@ -307,18 +308,28 @@ impl RunManager {
                     let finished_at = now_timestamp();
                     match handle.snapshot().await {
                         Ok(snapshot) => {
-                            let _ = db
+                            if let Err(error) = db
                                 .sync_run_snapshot(&monitor_run_id, snapshot, &finished_at)
-                                .await;
+                                .await
+                            {
+                                eprintln!(
+                                    "failed to sync terminal snapshot for run {monitor_run_id}: {error}"
+                                );
+                            }
                         }
                         Err(error) => {
                             let message = match wait_result {
                                 Ok(_) => error.to_string(),
                                 Err(wait_error) => wait_error.to_string(),
                             };
-                            let _ = db
+                            if let Err(sync_error) = db
                                 .mark_run_failed(&monitor_run_id, &message, &finished_at)
-                                .await;
+                                .await
+                            {
+                                eprintln!(
+                                    "failed to mark run {monitor_run_id} failed: {sync_error}"
+                                );
+                            }
                         }
                     }
                     let mut active = active
@@ -349,6 +360,12 @@ impl RunManager {
                 Err(CmdError::from(error))
             }
         }
+    }
+
+    /// Delete a saved site while serialized against run-start snapshot resolution.
+    pub async fn delete_site(&self, site_id: &str) -> Result<(), CmdError> {
+        let _site_guard = self.inner.start_lock.lock().await;
+        self.inner.db.delete_site(site_id).await
     }
 
     /// Return a run summary using live handle state when the run is active.
@@ -540,12 +557,14 @@ async fn process_and_emit(inner: &RunManagerInner, events: Vec<AppEvent>) {
         return;
     }
     for event in &events {
-        mirror_app_event(&inner.db, event).await;
+        if let Err(error) = mirror_app_event(&inner.db, event).await {
+            eprintln!("failed to mirror app event: {error}");
+        }
     }
     emit_events(inner, events);
 }
 
-async fn mirror_app_event(db: &AppDb, event: &AppEvent) {
+async fn mirror_app_event(db: &AppDb, event: &AppEvent) -> Result<(), CmdError> {
     match event {
         AppEvent::RunStateChanged {
             run_id,
@@ -555,15 +574,14 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) {
             at,
             ..
         } => {
-            let _ = db
-                .update_run_state_from_event(
-                    run_id,
-                    *state,
-                    *pause_reason,
-                    error_summary.as_deref(),
-                    at,
-                )
-                .await;
+            db.update_run_state_from_event(
+                run_id,
+                *state,
+                *pause_reason,
+                error_summary.as_deref(),
+                at,
+            )
+            .await?;
         }
         AppEvent::RunProgress {
             run_id,
@@ -577,21 +595,20 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) {
             active_hosts,
             ..
         } => {
-            let _ = db
-                .update_run_progress(
-                    run_id,
-                    RunProgress {
-                        queued: *queued,
-                        in_flight: *in_flight,
-                        done: *done,
-                        failed: *failed,
-                        skipped: *skipped,
-                        excluded: *excluded,
-                        pages_per_second: *pages_per_second,
-                        active_hosts: *active_hosts,
-                    },
-                )
-                .await;
+            db.update_run_progress(
+                run_id,
+                RunProgress {
+                    queued: *queued,
+                    in_flight: *in_flight,
+                    done: *done,
+                    failed: *failed,
+                    skipped: *skipped,
+                    excluded: *excluded,
+                    pages_per_second: *pages_per_second,
+                    active_hosts: *active_hosts,
+                },
+            )
+            .await?;
         }
         AppEvent::RunFinished {
             run_id,
@@ -600,9 +617,8 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) {
             ..
         } => {
             let at = now_timestamp();
-            let _ = db
-                .finish_run_from_event(run_id, *state, progress.clone(), &at)
-                .await;
+            db.finish_run_from_event(run_id, *state, progress.clone(), &at)
+                .await?;
         }
         AppEvent::RunLog { .. }
         | AppEvent::RunDataChanged { .. }
@@ -610,6 +626,7 @@ async fn mirror_app_event(db: &AppDb, event: &AppEvent) {
         | AppEvent::VerificationResolved { .. }
         | AppEvent::BatchProgress { .. } => {}
     }
+    Ok(())
 }
 
 fn emit_events(inner: &RunManagerInner, events: Vec<AppEvent>) {

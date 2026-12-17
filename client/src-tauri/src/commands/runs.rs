@@ -39,3 +39,12 @@ pub async fn get_run_config(
 ) -> Result<RunConfigSnapshot, CmdError> {
     state.manager.get_run_config(&run_id).await
 }
+
+/// Cancel an active run, finalize partial outputs, and return the run summary.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<RunSummary, CmdError> {
+    state.manager.cancel_run(&run_id).await
+}

@@ -162,6 +162,10 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
         "open_run_folder",
         "get_app_settings",
         "list_run_logs",
+        "list_run_subdomains",
+        "exclude_subdomain",
+        "list_run_links",
+        "cancel_run",
     ]
     .into_iter()
     .map(str::to_owned)

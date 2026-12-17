@@ -15,6 +15,10 @@
     "allow-get-run-config",
     "allow-open-run-folder",
     "allow-get-app-settings",
-    "allow-list-run-logs"
+    "allow-list-run-logs",
+    "allow-list-run-subdomains",
+    "allow-exclude-subdomain",
+    "allow-list-run-links",
+    "allow-cancel-run"
   ]
 }

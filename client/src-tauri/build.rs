@@ -12,6 +12,10 @@ fn main() {
             "open_run_folder",
             "get_app_settings",
             "list_run_logs",
+            "list_run_subdomains",
+            "exclude_subdomain",
+            "list_run_links",
+            "cancel_run",
         ]),
     ))
     .expect("failed to run tauri-build");

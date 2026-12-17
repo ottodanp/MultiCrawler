@@ -55,5 +55,5 @@ pub async fn save_site(
 /// Delete a saved site unless a non-terminal run references it.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn delete_site(state: State<'_, AppState>, site_id: String) -> Result<(), CmdError> {
-    state.manager.db().delete_site(&site_id).await
+    state.manager.delete_site(&site_id).await
 }

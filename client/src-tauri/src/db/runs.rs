@@ -257,7 +257,9 @@ pub(crate) fn update_run_state_from_event(
              started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?5 ELSE started_at END,
              finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
                                 THEN COALESCE(finished_at, ?5) ELSE finished_at END
-         WHERE run_id = ?1",
+         WHERE run_id = ?1
+           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+           AND NOT (state IN ('paused', 'interrupted') AND ?2 IN ('running', 'queued'))",
         params![
             run_id,
             state.as_str(),
@@ -279,7 +281,8 @@ pub(crate) fn update_run_progress(
         "UPDATE runs SET
              queued = ?2, in_flight = ?3, done = ?4, failed = ?5, skipped = ?6,
              excluded = ?7, pages_per_second = ?8, active_hosts = ?9
-         WHERE run_id = ?1",
+         WHERE run_id = ?1
+           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
         params![
             run_id,
             storage_count(progress.queued),
@@ -311,7 +314,8 @@ pub(crate) fn finish_run_from_event(
              excluded = ?8, pages_per_second = ?9, active_hosts = ?10,
              pending_verification_json = NULL,
              finished_at = COALESCE(finished_at, ?11)
-         WHERE run_id = ?1",
+         WHERE run_id = ?1
+           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
         params![
             run_id,
             state.as_str(),
@@ -354,7 +358,9 @@ pub(crate) fn sync_run_snapshot(
              started_at = CASE WHEN ?2 <> 'queued' AND started_at IS NULL THEN ?14 ELSE started_at END,
              finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
                                 THEN COALESCE(finished_at, ?14) ELSE finished_at END
-         WHERE run_id = ?1",
+         WHERE run_id = ?1
+           AND (state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                OR state = ?2)",
         params![
             run_id,
             snapshot.state.as_str(),
@@ -389,7 +395,8 @@ pub(crate) fn mark_run_failed(
              error_summary = ?2,
              pending_verification_json = NULL,
              finished_at = COALESCE(finished_at, ?3)
-         WHERE run_id = ?1",
+         WHERE run_id = ?1
+           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
         params![run_id, error_summary, at],
     )
     .map_err(storage_error)?;

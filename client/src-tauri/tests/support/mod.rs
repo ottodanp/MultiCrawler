@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,11 +62,28 @@ pub fn site_input(name: &str, root_url: &str) -> SiteInput {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TestRoute {
+    status: u16,
+    content_type: String,
+    body: String,
+    location: Option<String>,
+    delay: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    host: String,
+    path: String,
+}
+
 /// Minimal HTTP/1.1 fixture server for client tests.
 pub struct TestServer {
+    address: SocketAddr,
     base_url: String,
-    requests: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
     delays: Arc<Mutex<HashMap<String, Duration>>>,
+    routes: Arc<Mutex<HashMap<(String, String), TestRoute>>>,
     accept_task: JoinHandle<()>,
 }
 
@@ -82,8 +100,11 @@ impl TestServer {
         let base_url = format!("http://{host}:{}", address.port());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let delays = Arc::new(Mutex::new(HashMap::new()));
+        let routes: Arc<Mutex<HashMap<(String, String), TestRoute>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let accept_requests = Arc::clone(&requests);
         let accept_delays = Arc::clone(&delays);
+        let accept_routes = Arc::clone(&routes);
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -92,6 +113,7 @@ impl TestServer {
                 };
                 let requests = Arc::clone(&accept_requests);
                 let delays = Arc::clone(&accept_delays);
+                let routes = Arc::clone(&accept_routes);
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 16 * 1024];
                     let read = match socket.read(&mut buffer).await {
@@ -99,6 +121,26 @@ impl TestServer {
                         _ => return,
                     };
                     let request = String::from_utf8_lossy(&buffer[..read]);
+                    let mut host = String::new();
+                    for line in request.lines().skip(1) {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("host")
+                        {
+                            let raw = value.trim().to_ascii_lowercase();
+                            host = raw
+                                .strip_prefix('[')
+                                .and_then(|rest| {
+                                    rest.split(']').next().map(|inner| format!("[{inner}]"))
+                                })
+                                .unwrap_or_else(|| {
+                                    raw.split(':').next().unwrap_or_default().to_owned()
+                                });
+                            break;
+                        }
+                    }
                     let path = request
                         .lines()
                         .next()
@@ -106,7 +148,34 @@ impl TestServer {
                         .unwrap_or("/")
                         .to_owned();
                     if let Ok(mut log) = requests.lock() {
-                        log.push(path.clone());
+                        log.push(RecordedRequest {
+                            host: host.clone(),
+                            path: path.clone(),
+                        });
+                    }
+                    let route = routes
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&(host.clone(), path.clone())).cloned());
+                    if let Some(route) = route {
+                        if let Some(delay) = route.delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let mut headers = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+                            route.status,
+                            status_text(route.status),
+                            route.content_type,
+                            route.body.len()
+                        );
+                        if let Some(location) = route.location {
+                            headers.push_str(&format!("Location: {location}\r\n"));
+                        }
+                        headers.push_str("Connection: close\r\n\r\n");
+                        let response = format!("{headers}{}", route.body);
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
                     }
                     let delay = {
                         let map = delays.lock().expect("delays lock");
@@ -130,15 +199,21 @@ impl TestServer {
         });
 
         Self {
+            address,
             base_url,
             requests,
             delays,
+            routes,
             accept_task,
         }
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.address
     }
 
     pub fn set_delay(&self, path: &str, delay: Duration) {
@@ -148,8 +223,84 @@ impl TestServer {
             .insert(path.to_owned(), delay);
     }
 
+    pub fn set_page(&self, host: &str, path: &str, body: &str) {
+        self.set_route(
+            host,
+            path,
+            TestRoute {
+                status: 200,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                body: body.to_owned(),
+                location: None,
+                delay: None,
+            },
+        );
+    }
+
+    pub fn set_page_with_delay(&self, host: &str, path: &str, body: &str, delay: Duration) {
+        self.set_route(
+            host,
+            path,
+            TestRoute {
+                status: 200,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                body: body.to_owned(),
+                location: None,
+                delay: Some(delay),
+            },
+        );
+    }
+
+    pub fn set_redirect(&self, host: &str, path: &str, location: &str) {
+        self.set_route(
+            host,
+            path,
+            TestRoute {
+                status: 302,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                body: String::new(),
+                location: Some(location.to_owned()),
+                delay: None,
+            },
+        );
+    }
+
+    fn set_route(&self, host: &str, path: &str, route: TestRoute) {
+        self.routes
+            .lock()
+            .expect("routes lock")
+            .insert((host.to_ascii_lowercase(), path.to_owned()), route);
+    }
+
     pub fn requests(&self) -> Vec<String> {
-        self.requests.lock().expect("requests lock").clone()
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .iter()
+            .map(|request| request.path.clone())
+            .collect()
+    }
+
+    pub fn requests_for_host(&self, host: &str) -> Vec<String> {
+        let host = host.to_ascii_lowercase();
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .iter()
+            .filter(|request| request.host == host)
+            .map(|request| request.path.clone())
+            .collect()
+    }
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        301 => "Moved Permanently",
+        302 => "Found",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
     }
 }
 

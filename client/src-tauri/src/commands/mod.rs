@@ -1,9 +1,11 @@
 pub mod events;
 pub mod folders;
+pub mod links;
 pub mod logs;
 pub mod runs;
 pub mod settings;
 pub mod sites;
+pub mod subdomains;
 
 use crate::app_info::{AppInfo, app_info};
 
