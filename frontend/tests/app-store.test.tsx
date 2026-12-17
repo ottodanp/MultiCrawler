@@ -4,6 +4,7 @@ import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import {
   fixtureAppInfo,
+  fixturePatternSet,
   fixtureRunIds,
   fixtureRunProgress,
   fixtureRunSummary,
@@ -460,6 +461,79 @@ describe("AppStore log retention", () => {
     expect(
       (state.runFetchedLogs[runId] ?? []).map((entry) => entry.seq),
     ).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+});
+
+describe("AppStore Stage 3 actions", () => {
+  it("replaces, upserts, and deletes pattern sets", () => {
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "pattern_sets_loaded",
+      patternSets: [fixturePatternSet],
+    });
+    expect(state.patternSets).toEqual([fixturePatternSet]);
+
+    const updated = { ...fixturePatternSet, name: "Edited set" };
+    state = appStoreReducer(state, {
+      type: "pattern_set_saved",
+      patternSet: updated,
+    });
+    expect(state.patternSets).toEqual([updated]);
+
+    const added = {
+      ...fixturePatternSet,
+      pattern_set_id: "0193f0c0-0000-7000-8000-000000000199",
+      name: "New set",
+    };
+    state = appStoreReducer(state, {
+      type: "pattern_set_saved",
+      patternSet: added,
+    });
+    expect(state.patternSets.map((set) => set.name)).toEqual([
+      "New set",
+      "Edited set",
+    ]);
+
+    state = appStoreReducer(state, {
+      type: "pattern_set_deleted",
+      patternSetId: added.pattern_set_id,
+    });
+    expect(state.patternSets).toEqual([updated]);
+  });
+
+  it("records run_data_changed seq per kind and ignores stale events", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "event_received",
+      event: {
+        type: "run_data_changed",
+        run_id: runId,
+        seq: 5,
+        kinds: ["matches", "files"],
+      },
+    });
+    expect(state.runDataSeq[runId]).toEqual({ matches: 5, files: 5 });
+
+    const stale = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_data_changed",
+        run_id: runId,
+        seq: 4,
+        kinds: ["matches"],
+      },
+    });
+    expect(stale).toBe(state);
+
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_data_changed",
+        run_id: runId,
+        seq: 6,
+        kinds: ["files"],
+      },
+    });
+    expect(state.runDataSeq[runId]).toEqual({ matches: 5, files: 6 });
   });
 });
 

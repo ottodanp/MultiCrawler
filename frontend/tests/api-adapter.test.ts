@@ -608,6 +608,44 @@ describe("MockApi", () => {
     expect(otherReceived).toEqual(received.slice(0, fixtureEvents.length));
   });
 
+  it("withholds excluded-host matches, lists nested files, and includes the offending regex in pattern errors", async () => {
+    const api = new MockApi();
+    const matches = await api.listRunMatches(fixtureRunIds.primary);
+    expect(matches.items.some((row) => row.host === "blog.example.test")).toBe(
+      true,
+    );
+    await api.excludeSubdomain(fixtureRunIds.primary, "blog.example.test");
+    const filtered = await api.listRunMatches(fixtureRunIds.primary);
+    expect(
+      filtered.items.some((row) => row.host === "blog.example.test"),
+    ).toBe(false);
+
+    const nested = await api.listRunFiles(fixtureRunIds.primary, "saved/assets");
+    expect(nested).toMatchObject({
+      directory: "saved/assets",
+      missing: false,
+      total_files: 1,
+      total_bytes: 1024,
+    });
+    expect(nested.entries[0]?.name).toBe("app.js");
+    const saved = await api.listRunFiles(fixtureRunIds.primary, "saved");
+    expect(saved.entries.some((entry) => entry.excluded)).toBe(true);
+
+    await expect(
+      api.savePatternSet({
+        pattern_set_id: null,
+        name: "Lookaround",
+        patterns: [
+          { kind: "regex", pattern: "(?=look)", case_sensitive: false },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      code: "invalid_regex",
+      field: "patterns",
+      message: expect.stringContaining("(?=look)"),
+    });
+  });
+
   it("uses first 8 run-id characters in MockApi run directories and enum scopes", async () => {
     const api = new MockApi();
     const started = await api.startRun({ site_id: fixtureSiteIds.xss });

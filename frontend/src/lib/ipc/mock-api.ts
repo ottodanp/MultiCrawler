@@ -822,6 +822,13 @@ export class MockApi implements MultiCrawlerApi {
       };
     }
 
+    // Excluded-host matches are withheld from active findings views; committed
+    // evidence stays stored in the run rather than being reported here.
+    this.matches = {
+      ...this.matches,
+      items: this.matches.items.filter((row) => row.host !== host),
+    };
+
     const run = this.runs.find((candidate) => candidate.run_id === runId);
     if (run?.pending_verification?.host === host) {
       run.pending_verification = null;
@@ -864,6 +871,8 @@ export class MockApi implements MultiCrawlerApi {
       items = items.filter(
         (row) =>
           row.url.toLowerCase().includes(needle) ||
+          row.host.toLowerCase().includes(needle) ||
+          row.pattern.toLowerCase().includes(needle) ||
           row.match.toLowerCase().includes(needle) ||
           row.context.toLowerCase().includes(needle),
       );
@@ -909,13 +918,20 @@ export class MockApi implements MultiCrawlerApi {
         missing: false,
       };
     }
-    if (directory === "saved/index.html" || directory === "mirror/index.html") {
+    if (directory === "saved/assets") {
       return {
-        directory,
-        entries: [],
-        total_files: 0,
-        total_bytes: 0,
-        missing: true,
+        directory: "saved/assets",
+        entries: [
+          {
+            name: "app.js",
+            kind: "file",
+            size_bytes: 1024,
+            excluded: false,
+          },
+        ],
+        total_files: 1,
+        total_bytes: 1024,
+        missing: false,
       };
     }
     return {
@@ -940,9 +956,13 @@ export class MockApi implements MultiCrawlerApi {
     if (input.patterns.length === 0) {
       this.failure("validation_error", "Add at least one pattern", "patterns");
     }
-    for (const pattern of input.patterns) {
-      if (!pattern.pattern) {
-        this.failure("validation_error", "Pattern text is required", "patterns");
+    for (const [index, pattern] of input.patterns.entries()) {
+      if (!pattern.pattern.trim()) {
+        this.failure(
+          "validation_error",
+          `Pattern ${index + 1} text is required`,
+          "patterns",
+        );
       }
       if (
         pattern.kind === "regex" &&
@@ -954,7 +974,7 @@ export class MockApi implements MultiCrawlerApi {
       ) {
         this.failure(
           "invalid_regex",
-          "Regex uses unsupported look-around or backreference syntax",
+          `Pattern ${index + 1} uses unsupported look-around or backreference syntax: ${pattern.pattern}`,
           "patterns",
         );
       }

@@ -11,9 +11,9 @@ import {
 } from "@once-ui-system/core";
 import type { SiteSummary } from "@/lib/ipc/types";
 import type {
-  SiteFieldKey,
   SiteFormErrors,
   SiteFormValues,
+  SiteStringFieldKey,
 } from "@/lib/ipc/validation";
 import { CRAWL_FIELD_HELP, scopeSentence } from "./crawl-fields";
 
@@ -27,7 +27,7 @@ export interface CrawlSettingsSectionProps {
   errors: SiteFormErrors;
   savedSite: SiteSummary | null;
   disabled?: boolean;
-  onFieldChange: (field: SiteFieldKey, value: string) => void;
+  onFieldChange: (field: SiteStringFieldKey, value: string) => void;
   onRobotsChange: (checked: boolean) => void;
 }
 

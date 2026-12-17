@@ -21,6 +21,7 @@ import {
   type IconName,
 } from "@once-ui-system/core";
 import { ViewShell } from "@/components/view-shell";
+import { PatternSetList } from "@/features/patterns/PatternSetList";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import { SiteList } from "@/features/sites/SiteList";
 import { RunDetail } from "@/features/runs/RunDetail";
@@ -123,38 +124,6 @@ function SettingsPlaceholder({ state }: { state: AppStoreState }) {
   );
 }
 
-function PatternsPlaceholder({ state }: { state: AppStoreState }) {
-  return (
-    <ViewShell
-      title="Pattern Sets"
-      description="Reusable named sets of literal and regular-expression patterns."
-    >
-      {state.patternSets.length === 0 ? (
-        <Text textVariant="body-default-s" onBackground="neutral-weak">
-          No pattern sets saved yet.
-        </Text>
-      ) : (
-        <Column fillWidth border radius="l" paddingX="16" paddingY="4">
-          {state.patternSets.map((set, index) => (
-            <Row
-              key={set.pattern_set_id}
-              fillWidth
-              gap="8"
-              vertical="center"
-              horizontal="between"
-              paddingY="12"
-              borderTop={index > 0}
-            >
-              <Text textVariant="body-default-m">{set.name}</Text>
-              <Tag size="s" label={`${set.patterns.length} patterns`} />
-            </Row>
-          ))}
-        </Column>
-      )}
-    </ViewShell>
-  );
-}
-
 function RouteView({
   route,
   state,
@@ -199,7 +168,7 @@ function RouteView({
         </ViewShell>
       );
     case "patterns":
-      return <PatternsPlaceholder state={state} />;
+      return <PatternSetList />;
     case "settings":
       return <SettingsPlaceholder state={state} />;
   }

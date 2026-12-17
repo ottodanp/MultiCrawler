@@ -88,6 +88,9 @@ export type AppStoreAction =
   | { type: "event_received"; event: AppEvent }
   | { type: "site_saved"; site: SiteSummary }
   | { type: "site_deleted"; siteId: string }
+  | { type: "pattern_sets_loaded"; patternSets: PatternSet[] }
+  | { type: "pattern_set_saved"; patternSet: PatternSet }
+  | { type: "pattern_set_deleted"; patternSetId: string }
   | { type: "run_snapshot_loaded"; run: RunSummary }
   | { type: "run_config_loaded"; runId: string; config: RunConfigSnapshot }
   | {
@@ -178,6 +181,24 @@ export function appStoreReducer(
       return {
         ...state,
         sites: state.sites.filter((site) => site.site_id !== action.siteId),
+      };
+    case "pattern_sets_loaded":
+      return { ...state, patternSets: action.patternSets };
+    case "pattern_set_saved":
+      return {
+        ...state,
+        patternSets: upsertById(
+          state.patternSets,
+          "pattern_set_id",
+          action.patternSet,
+        ),
+      };
+    case "pattern_set_deleted":
+      return {
+        ...state,
+        patternSets: state.patternSets.filter(
+          (set) => set.pattern_set_id !== action.patternSetId,
+        ),
       };
     case "run_snapshot_loaded":
       return {
