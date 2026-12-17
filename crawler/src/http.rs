@@ -1,6 +1,9 @@
 //! KTD4 HTTP client: manual redirects, retries, timeouts, header ceilings,
 //! decompression, cookie jar, challenge signals, and a streamed body cap.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -34,6 +37,30 @@ pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 const CHALLENGE_PREFIX_LIMIT: usize = 64 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static TEST_HOST_OVERRIDES: OnceLock<RwLock<HashMap<String, SocketAddr>>> = OnceLock::new();
+
+/// Register a loopback host override for fixture-server tests.
+///
+/// Only hosts explicitly registered here are overridden; production runs never
+/// register any.
+#[doc(hidden)]
+pub fn register_test_host_override(host: &str, addr: SocketAddr) {
+    let overrides = TEST_HOST_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut map) = overrides.write() {
+        map.insert(host.trim().to_ascii_lowercase(), addr);
+    }
+}
+
+/// Remove all fixture-server host overrides.
+#[doc(hidden)]
+pub fn clear_test_host_overrides() {
+    if let Some(overrides) = TEST_HOST_OVERRIDES.get()
+        && let Ok(mut map) = overrides.write()
+    {
+        map.clear();
+    }
+}
 
 /// Per-attempt timeout configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +249,7 @@ impl HttpSession {
             HttpTimeouts::default(),
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
+            true,
         )
     }
 
@@ -238,6 +266,28 @@ impl HttpSession {
             timeouts,
             MAX_BODY_BYTES,
             HTTP1_MAX_HEADERS,
+            true,
+        )
+    }
+
+    /// Build a cookieless session for robots.txt fetches.
+    pub fn for_robots(spec: &CrawlRunSpec) -> Result<Self, CrawlError> {
+        Self::for_robots_with_timeouts(spec, HttpTimeouts::default())
+    }
+
+    /// Build a cookieless session for robots.txt fetches with custom timeouts.
+    pub fn for_robots_with_timeouts(
+        spec: &CrawlRunSpec,
+        timeouts: HttpTimeouts,
+    ) -> Result<Self, CrawlError> {
+        let start_url = normalize_root_url(&spec.root_url)?;
+        Self::build(
+            &start_url,
+            &RunSecrets::default(),
+            timeouts,
+            MAX_BODY_BYTES,
+            HTTP1_MAX_HEADERS,
+            false,
         )
     }
 
@@ -247,20 +297,28 @@ impl HttpSession {
         timeouts: HttpTimeouts,
         max_body_bytes: usize,
         http1_max_headers: usize,
+        use_cookies: bool,
     ) -> Result<Self, CrawlError> {
-        let cookie_jar = build_cookie_jar(start_url, secrets);
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .cookie_provider(cookie_jar)
             .user_agent(USER_AGENT)
             .http1_max_headers(http1_max_headers)
-            .connect_timeout(timeouts.connect)
-            .build()
-            .map_err(|error| CrawlError::Storage {
-                path: None,
-                message: format!("failed to build HTTP client: {error}"),
-            })?;
+            .connect_timeout(timeouts.connect);
+        if use_cookies {
+            builder = builder.cookie_provider(build_cookie_jar(start_url, secrets));
+        }
+        if let Some(overrides) = TEST_HOST_OVERRIDES.get()
+            && let Ok(map) = overrides.read()
+        {
+            for (host, addr) in map.iter() {
+                builder = builder.resolve(host, *addr);
+            }
+        }
+        let client = builder.build().map_err(|error| CrawlError::Storage {
+            path: None,
+            message: format!("failed to build HTTP client: {error}"),
+        })?;
         Ok(Self {
             client,
             timeouts,

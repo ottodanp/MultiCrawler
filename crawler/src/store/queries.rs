@@ -1,16 +1,20 @@
 //! Typed SQLite queries used by the store actor, readers, and exporters.
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
-use crate::api::{ExclusionReason, LinkKind, LinkRow};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::api::{
+    ExclusionReason, LinkClassification, LinkKind, LinkPage, LinkQuery, LinkRow, SubdomainList,
+    SubdomainRecord,
+};
 use crate::config::RunConfigSnapshot;
 use crate::error::CrawlError;
 use crate::events::{
     LogEntry, LogLevel, LogPage, PauseReason, PendingVerification, RunProgress, RunSnapshot,
     RunState,
 };
-use crate::url_scope::Scope;
+use crate::url_scope::{Scope, ScopeInfo, host_in_scope, scope_host_key};
 use crate::{RunId, Timestamp};
 
 /// Stored run metadata and frozen configuration snapshot.
@@ -106,6 +110,8 @@ pub struct UrlCompletion {
 pub struct AttemptRecord {
     /// URL key the attempt belongs to.
     pub url_key: String,
+    /// Lease token held by the worker recording this attempt.
+    pub lease_token: String,
     /// Attempt start timestamp.
     pub started_at: Timestamp,
     /// Attempt finish timestamp.
@@ -122,10 +128,187 @@ pub struct AttemptRecord {
     pub next_attempt_at: Option<Timestamp>,
 }
 
+/// Kind of URL row tracked in the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UrlKind {
+    /// Navigable page URL eligible for fetch/render and depth/page caps.
+    Page,
+    /// In-scope asset URL discovered for later output stages.
+    Asset,
+}
+
+impl UrlKind {
+    /// Store representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Asset => "asset",
+        }
+    }
+}
+
+/// Pre-check outcome for a discovered URL before the commit transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryDisposition {
+    /// Eligible for queueing (max_pages is evaluated inside the commit transaction).
+    Eligible,
+    /// Filtered with a recorded skip reason.
+    Skip(String),
+    /// Target host is excluded; park as excluded without queueing.
+    ExcludedHost,
+}
+
+/// One URL discovered while processing a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredItem {
+    /// Original discovered URL string.
+    pub original_url: String,
+    /// Canonical target URL.
+    pub canonical_url: String,
+    /// Normalized host key.
+    pub host: String,
+    /// Discovered link depth.
+    pub depth: u32,
+    /// Page or asset.
+    pub kind: UrlKind,
+    /// Pre-check disposition.
+    pub disposition: DiscoveryDisposition,
+}
+
+/// Fenced page commit input: completion fields, link edges, and discovered URLs.
+#[derive(Debug, Clone)]
+pub struct PageCommitData {
+    /// Claimed URL key.
+    pub url_key: String,
+    /// Held lease token.
+    pub lease_token: String,
+    /// Claimed host key.
+    pub host: String,
+    /// Final response fields.
+    pub completion: UrlCompletion,
+    /// Extracted link edges to insert.
+    pub links: Vec<LinkRow>,
+    /// Discovered internal pages/assets to insert.
+    pub discovered: Vec<DiscoveredItem>,
+    /// Configured page cap (0 means unlimited).
+    pub max_pages: u32,
+    /// Commit timestamp.
+    pub now: Timestamp,
+}
+
+/// Outcome of a fenced page commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Completion, links, and discoveries committed.
+    Committed,
+    /// Lease token or row state no longer matches.
+    StaleLease,
+    /// Source host was excluded before commit.
+    ExcludedHost,
+}
+
+/// Result of a fenced page commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitPageResult {
+    /// Commit outcome.
+    pub outcome: CommitOutcome,
+    /// Number of newly inserted link edges.
+    pub inserted_links: u64,
+    /// Number of newly inserted URL rows.
+    pub inserted_urls: u64,
+}
+
+/// Pending artifact paths to clean up after host exclusion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactPath {
+    /// Final relative artifact path.
+    pub relative_path: String,
+    /// Temporary relative or absolute path, if recorded.
+    pub temp_path: Option<String>,
+}
+
+/// Outcome of excluding a host.
+#[derive(Debug, Clone)]
+pub struct ExcludeHostOutcome {
+    /// Subdomain record after exclusion.
+    pub record: SubdomainRecord,
+    /// Whether the host was already excluded.
+    pub already_excluded: bool,
+    /// Pending artifact files that must be removed from disk.
+    pub pending_artifacts: Vec<ArtifactPath>,
+}
+
+/// Committed artifact metadata included in the manifest file list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactFile {
+    /// Relative path under the run directory.
+    pub relative_path: String,
+    /// Artifact kind (`raw`, `mirror`, `asset`).
+    pub kind: String,
+    /// Size in bytes.
+    pub size_bytes: u64,
+    /// SHA-256 hex.
+    pub sha256: String,
+    /// Whether the artifact belongs to an excluded host.
+    pub excluded: bool,
+    /// Host associated with the artifact.
+    pub host: Option<String>,
+}
+
+/// Cached robots.txt outcome kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RobotsOutcome {
+    /// Parsed rules body.
+    Rules,
+    /// 4xx except 429, too many redirects, or invalid body: allow all.
+    AllowAll,
+    /// 429/5xx/network failure after retries: disallow the origin.
+    DisallowAll,
+}
+
+impl RobotsOutcome {
+    /// Store representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::AllowAll => "allow_all",
+            Self::DisallowAll => "disallow_all",
+        }
+    }
+
+    /// Parse a stored outcome.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "rules" => Some(Self::Rules),
+            "allow_all" => Some(Self::AllowAll),
+            "disallow_all" => Some(Self::DisallowAll),
+            _ => None,
+        }
+    }
+}
+
+/// Cached robots rules per origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedRobots {
+    /// Origin key (`scheme://host[:port]`).
+    pub origin: String,
+    /// Cached outcome.
+    pub outcome: RobotsOutcome,
+    /// Raw robots body when outcome is `Rules`.
+    pub body: Option<String>,
+    /// Effective Crawl-delay in milliseconds.
+    pub crawl_delay_ms: Option<u64>,
+    /// Fetch timestamp.
+    pub fetched_at: Timestamp,
+}
+
 /// Compute the SHA-256 hex key for a canonical URL.
 #[must_use]
 pub fn url_key_for(canonical_url: &str) -> String {
-    sha256_hex(canonical_url.as_bytes())
+    crate::url_scope::canonical_url_key(canonical_url)
 }
 
 /// Load the singleton run row.
@@ -221,17 +404,9 @@ pub fn load_run(conn: &Connection) -> Result<StoredRun, CrawlError> {
     })
 }
 
-/// Compute live progress counters from URL rows.
+/// Compute live page progress counters from URL rows.
 pub fn run_progress(conn: &Connection) -> Result<RunProgress, CrawlError> {
-    let (queued, in_flight, done, failed, skipped, excluded, active_hosts): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn
+    let (queued, in_flight, done, failed, skipped, excluded): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT
                 COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0),
@@ -239,9 +414,8 @@ pub fn run_progress(conn: &Connection) -> Result<RunProgress, CrawlError> {
                 COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN state = 'skipped' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN state = 'excluded' THEN 1 ELSE 0 END), 0),
-                COUNT(DISTINCT CASE WHEN state != 'excluded' THEN host END)
-             FROM urls",
+                COALESCE(SUM(CASE WHEN state = 'excluded' THEN 1 ELSE 0 END), 0)
+             FROM urls WHERE kind = 'page'",
             [],
             |row| {
                 Ok((
@@ -251,9 +425,16 @@ pub fn run_progress(conn: &Connection) -> Result<RunProgress, CrawlError> {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
                 ))
             },
+        )
+        .map_err(storage_error)?;
+    let active_hosts: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT u.host) FROM urls u
+             WHERE NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = u.host)",
+            [],
+            |row| row.get(0),
         )
         .map_err(storage_error)?;
     Ok(RunProgress {
@@ -285,10 +466,10 @@ pub fn load_run_snapshot(conn: &Connection) -> Result<RunSnapshot, CrawlError> {
 pub fn initialize_run(conn: &mut Connection, new: &NewRun) -> Result<(), CrawlError> {
     let root = url::Url::parse(&new.config.root_url)
         .map_err(|error| corrupt(format!("invalid snapshot root URL: {error}")))?;
-    let host = root
-        .host_str()
-        .ok_or_else(|| corrupt("snapshot root URL has no host"))?
-        .to_owned();
+    let host = scope_host_key(
+        root.host_str()
+            .ok_or_else(|| corrupt("snapshot root URL has no host"))?,
+    );
     let config_json = serde_json::to_string(&new.config)
         .map_err(|error| corrupt(format!("failed to serialize config snapshot: {error}")))?;
     let transaction = conn
@@ -395,10 +576,12 @@ pub fn claim_next_url(
         .query_row(
             "SELECT url_key, original_url, canonical_url, host, depth, attempt_count
              FROM urls
-             WHERE (
-                (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))
-                OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1)
-             )
+             WHERE kind = 'page'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
+               AND (
+                    (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))
+                    OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1)
+               )
              ORDER BY depth ASC, rowid ASC
              LIMIT 1",
             params![now],
@@ -424,6 +607,8 @@ pub fn claim_next_url(
             "UPDATE urls
              SET state = 'in_flight', lease_token = ?1, lease_expires_at = ?2, updated_at = ?3
              WHERE url_key = ?4
+               AND kind = 'page'
+               AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
                AND (
                     (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?3))
                     OR (state = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?3)
@@ -520,21 +705,197 @@ pub fn skip_url_fenced(
     Ok(changed == 1)
 }
 
-/// Persist one HTTP attempt and update the URL's attempt counter and retry time.
-pub fn record_attempt(conn: &mut Connection, record: &AttemptRecord) -> Result<u32, CrawlError> {
+/// Release a claimed URL back to the queue only when the lease token matches.
+pub fn release_url_fenced(
+    conn: &Connection,
+    url_key: &str,
+    lease_token: &str,
+    now: &str,
+) -> Result<bool, CrawlError> {
+    let changed = conn
+        .execute(
+            "UPDATE urls
+             SET state = 'queued', lease_token = NULL, lease_expires_at = NULL,
+                 next_attempt_at = NULL, updated_at = ?1
+             WHERE url_key = ?2 AND state = 'in_flight' AND lease_token = ?3",
+            params![now, url_key, lease_token],
+        )
+        .map_err(storage_error)?;
+    Ok(changed == 1)
+}
+
+/// Atomically commit a fenced page completion, its link edges, and discovered URLs.
+pub fn commit_page_result(
+    conn: &mut Connection,
+    data: &PageCommitData,
+) -> Result<CommitPageResult, CrawlError> {
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_error)?;
-    let exists: Option<i64> = transaction
+    let source_excluded: bool = transaction
         .query_row(
-            "SELECT 1 FROM urls WHERE url_key = ?1",
-            params![record.url_key],
+            "SELECT EXISTS(SELECT 1 FROM excluded_hosts WHERE host = ?1)",
+            params![data.host],
             |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if source_excluded {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(CommitPageResult {
+            outcome: CommitOutcome::ExcludedHost,
+            inserted_links: 0,
+            inserted_urls: 0,
+        });
+    }
+    let changed = transaction
+        .execute(
+            "UPDATE urls
+             SET state = 'done', lease_token = NULL, lease_expires_at = NULL,
+                 http_status = ?1, content_type = ?2, body_size = ?3, final_url = ?4,
+                 error = NULL, next_attempt_at = NULL, completed_at = ?5, updated_at = ?5
+             WHERE url_key = ?6 AND state = 'in_flight' AND lease_token = ?7 AND host = ?8",
+            params![
+                data.completion.http_status.map(i64::from),
+                data.completion.content_type,
+                data.completion.body_size.map(|value| value as i64),
+                data.completion.final_url,
+                data.now,
+                data.url_key,
+                data.lease_token,
+                data.host,
+            ],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(CommitPageResult {
+            outcome: CommitOutcome::StaleLease,
+            inserted_links: 0,
+            inserted_urls: 0,
+        });
+    }
+
+    let mut inserted_links = 0_u64;
+    for link in &data.links {
+        inserted_links += insert_link_row_count(&transaction, link)? as u64;
+    }
+
+    let mut inserted_urls = 0_u64;
+    for item in &data.discovered {
+        let url_key = url_key_for(&item.canonical_url);
+        let exists: Option<i64> = transaction
+            .query_row(
+                "SELECT 1 FROM urls WHERE url_key = ?1",
+                params![url_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if exists.is_some() {
+            continue;
+        }
+        let host_excluded: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM excluded_hosts WHERE host = ?1)",
+                params![item.host],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        let disposition = if host_excluded {
+            DiscoveryDisposition::ExcludedHost
+        } else {
+            match &item.disposition {
+                DiscoveryDisposition::Eligible if item.kind == UrlKind::Page => {
+                    if data.max_pages > 0 {
+                        let accepted: i64 = transaction
+                            .query_row(
+                                "SELECT COUNT(*) FROM urls
+                                 WHERE kind = 'page' AND state != 'skipped'",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .map_err(storage_error)?;
+                        if accepted >= i64::from(data.max_pages) {
+                            DiscoveryDisposition::Skip("max_pages".to_owned())
+                        } else {
+                            DiscoveryDisposition::Eligible
+                        }
+                    } else {
+                        DiscoveryDisposition::Eligible
+                    }
+                }
+                other => other.clone(),
+            }
+        };
+        let (state, skip_reason, excluded_at, completed_at) = match disposition {
+            DiscoveryDisposition::Eligible => ("queued", None, None, None),
+            DiscoveryDisposition::Skip(reason) => {
+                ("skipped", Some(reason), None, Some(data.now.clone()))
+            }
+            DiscoveryDisposition::ExcludedHost => (
+                "excluded",
+                None,
+                Some(data.now.clone()),
+                Some(data.now.clone()),
+            ),
+        };
+        transaction
+            .execute(
+                "INSERT INTO urls (
+                    url_key, original_url, canonical_url, host, kind, depth, state,
+                    skip_reason, excluded_at, created_at, updated_at, completed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                params![
+                    url_key,
+                    item.original_url,
+                    item.canonical_url,
+                    item.host,
+                    item.kind.as_str(),
+                    i64::from(item.depth),
+                    state,
+                    skip_reason,
+                    excluded_at,
+                    data.now,
+                    completed_at,
+                ],
+            )
+            .map_err(storage_error)?;
+        inserted_urls += 1;
+    }
+    transaction.commit().map_err(storage_error)?;
+    Ok(CommitPageResult {
+        outcome: CommitOutcome::Committed,
+        inserted_links,
+        inserted_urls,
+    })
+}
+
+/// Persist one HTTP attempt and update the URL's attempt counter and retry time.
+///
+/// The write is fenced on the claimed URL still being `in_flight` under the
+/// same lease token. Returns `Ok(None)` without writing when the lease is
+/// stale, already completed, excluded, or otherwise no longer owned.
+pub fn record_attempt(
+    conn: &mut Connection,
+    record: &AttemptRecord,
+) -> Result<Option<u32>, CrawlError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let current: Option<(String, Option<String>)> = transaction
+        .query_row(
+            "SELECT state, lease_token FROM urls WHERE url_key = ?1",
+            params![record.url_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(storage_error)?;
-    if exists.is_none() {
+    let Some((state, lease_token)) = current else {
         return Err(corrupt(format!("unknown url_key {}", record.url_key)));
+    };
+    if state != "in_flight" || lease_token.as_deref() != Some(record.lease_token.as_str()) {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
     }
     let attempt_no: i64 = transaction
         .query_row(
@@ -562,44 +923,56 @@ pub fn record_attempt(conn: &mut Connection, record: &AttemptRecord) -> Result<u
             ],
         )
         .map_err(storage_error)?;
-    transaction
+    let changed = transaction
         .execute(
             "UPDATE urls
              SET attempt_count = ?1, updated_at = ?2, next_attempt_at = ?3
-             WHERE url_key = ?4",
+             WHERE url_key = ?4 AND state = 'in_flight' AND lease_token = ?5",
             params![
                 attempt_no,
                 record.finished_at,
                 record.next_attempt_at,
                 record.url_key,
+                record.lease_token,
             ],
         )
         .map_err(storage_error)?;
+    if changed != 1 {
+        transaction.commit().map_err(storage_error)?;
+        return Ok(None);
+    }
     transaction.commit().map_err(storage_error)?;
-    Ok(attempt_no.max(0) as u32)
+    Ok(Some(attempt_no.max(0) as u32))
 }
 
 /// Insert a link edge, ignoring duplicates for the same source/target pair.
 pub fn insert_link_row(conn: &Connection, link: &LinkRow) -> Result<(), CrawlError> {
-    conn.execute(
-        "INSERT INTO links (
-            source_url, target_url, anchor_text, kind, source_host, target_host,
-            source_depth, exclusion_reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT (source_url, target_url) DO NOTHING",
-        params![
-            link.source_url,
-            link.target_url,
-            link.anchor_text,
-            link.kind.as_str(),
-            link.source_host,
-            link.target_host,
-            i64::from(link.source_depth),
-            link.exclusion_reason.map(ExclusionReason::as_str),
-        ],
-    )
-    .map_err(storage_error)?;
-    Ok(())
+    insert_link_row_count(conn, link).map(|_| ())
+}
+
+fn insert_link_row_count(conn: &Connection, link: &LinkRow) -> Result<usize, CrawlError> {
+    let changed = conn
+        .execute(
+            "INSERT INTO links (
+                source_url, target_url, anchor_text, kind, source_host, target_host,
+                source_depth, exclusion_reason
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (source_url, target_url) DO UPDATE SET
+                anchor_text = excluded.anchor_text
+             WHERE links.anchor_text = '' AND excluded.anchor_text != ''",
+            params![
+                link.source_url,
+                link.target_url,
+                link.anchor_text,
+                link.kind.as_str(),
+                link.source_host,
+                link.target_host,
+                i64::from(link.source_depth),
+                link.exclusion_reason.map(ExclusionReason::as_str),
+            ],
+        )
+        .map_err(storage_error)?;
+    Ok(changed)
 }
 
 /// Load all committed link rows in discovery order.
@@ -877,16 +1250,556 @@ pub fn committed_artifact_counts(conn: &Connection) -> Result<(u64, u64), CrawlE
     Ok((saved.max(0) as u64, mirrored.max(0) as u64))
 }
 
-/// Number of URLs skipped with reason `blocked_challenge`.
-pub fn count_blocked_challenges(conn: &Connection) -> Result<u64, CrawlError> {
+/// Number of URLs skipped with a specific reason.
+pub fn count_skipped_reason(conn: &Connection, reason: &str) -> Result<u64, CrawlError> {
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM urls WHERE state = 'skipped' AND skip_reason = 'blocked_challenge'",
-            [],
+            "SELECT COUNT(*) FROM urls WHERE state = 'skipped' AND skip_reason = ?1",
+            params![reason],
             |row| row.get(0),
         )
         .map_err(storage_error)?;
     Ok(count.max(0) as u64)
+}
+
+/// Number of URLs skipped with reason `blocked_challenge`.
+pub fn count_blocked_challenges(conn: &Connection) -> Result<u64, CrawlError> {
+    count_skipped_reason(conn, "blocked_challenge")
+}
+
+/// Load the set of excluded host keys for a run.
+pub fn load_excluded_hosts(conn: &Connection) -> Result<HashSet<String>, CrawlError> {
+    let mut statement = conn
+        .prepare("SELECT host FROM excluded_hosts")
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut hosts = HashSet::new();
+    for row in rows {
+        hosts.insert(row.map_err(storage_error)?);
+    }
+    Ok(hosts)
+}
+
+/// Return whether a host is excluded for the run.
+pub fn is_host_excluded(conn: &Connection, host: &str) -> Result<bool, CrawlError> {
+    let excluded: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM excluded_hosts WHERE host = ?1)",
+            params![host],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(excluded)
+}
+
+/// Compute link classification and exclusion reason under the current excluded-host policy.
+///
+/// Existing rows with an explicit stored `exclusion_reason` remain excluded for
+/// compatibility with directly inserted test rows and legacy state.
+pub fn classify_link_policy(
+    link: &mut LinkRow,
+    scope_info: &ScopeInfo,
+    excluded_hosts: &HashSet<String>,
+) -> LinkClassification {
+    let stored = link.exclusion_reason;
+    let source_key = scope_host_key(&link.source_host);
+    let target_key = scope_host_key(&link.target_host);
+    let target_in_scope = host_in_scope(scope_info, &target_key);
+    let source_excluded = excluded_hosts.contains(&source_key)
+        || matches!(
+            stored,
+            Some(ExclusionReason::SourceHostExcluded | ExclusionReason::BothHostsExcluded)
+        );
+    let target_excluded = (target_in_scope && excluded_hosts.contains(&target_key))
+        || matches!(
+            stored,
+            Some(ExclusionReason::TargetHostExcluded | ExclusionReason::BothHostsExcluded)
+        );
+    let (classification, reason) = if source_excluded && target_excluded {
+        (
+            LinkClassification::Excluded,
+            Some(ExclusionReason::BothHostsExcluded),
+        )
+    } else if source_excluded {
+        (
+            LinkClassification::Excluded,
+            Some(ExclusionReason::SourceHostExcluded),
+        )
+    } else if target_excluded {
+        (
+            LinkClassification::Excluded,
+            Some(ExclusionReason::TargetHostExcluded),
+        )
+    } else if target_in_scope {
+        (LinkClassification::Internal, None)
+    } else {
+        (LinkClassification::External, None)
+    };
+    link.exclusion_reason = reason;
+    classification
+}
+
+/// Load classified link rows in discovery order.
+pub fn load_classified_links(conn: &Connection) -> Result<Vec<LinkRow>, CrawlError> {
+    load_classified_links_with_id(conn).map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+}
+
+fn load_classified_links_with_id(conn: &Connection) -> Result<Vec<(i64, LinkRow)>, CrawlError> {
+    let run = load_run(conn)?;
+    let scope_info = ScopeInfo {
+        registrable_domain: run.registrable_domain,
+        scope: run.scope,
+    };
+    let excluded_hosts = load_excluded_hosts(conn)?;
+    let mut statement = conn
+        .prepare(
+            "SELECT id, source_url, target_url, anchor_text, kind, source_host,
+                    target_host, source_depth, exclusion_reason
+             FROM links ORDER BY id ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(storage_error)?;
+    let mut links = Vec::new();
+    for row in rows {
+        let (
+            id,
+            source_url,
+            target_url,
+            anchor_text,
+            kind,
+            source_host,
+            target_host,
+            source_depth,
+            exclusion_reason,
+        ) = row.map_err(storage_error)?;
+        let kind =
+            LinkKind::parse(&kind).ok_or_else(|| corrupt(format!("unknown link kind {kind}")))?;
+        let exclusion_reason = match exclusion_reason {
+            Some(value) => Some(
+                ExclusionReason::parse(&value)
+                    .ok_or_else(|| corrupt(format!("unknown exclusion reason {value}")))?,
+            ),
+            None => None,
+        };
+        let mut link = LinkRow {
+            source_url,
+            target_url,
+            anchor_text,
+            kind,
+            source_host,
+            target_host,
+            source_depth: source_depth.max(0) as u32,
+            exclusion_reason,
+        };
+        let _ = classify_link_policy(&mut link, &scope_info, &excluded_hosts);
+        links.push((id, link));
+    }
+    Ok(links)
+}
+
+/// Cursor-page classified links with optional search over source, target, and anchor text.
+pub fn query_links(conn: &Connection, query: &LinkQuery) -> Result<LinkPage, CrawlError> {
+    let limit = if query.limit == 0 {
+        100
+    } else {
+        query.limit.min(1000)
+    };
+    let after_id: i64 = match query.cursor.as_deref() {
+        Some(value) => value
+            .parse::<i64>()
+            .map_err(|_| CrawlError::InvalidConfig {
+                field: "cursor".to_owned(),
+                message: "invalid link cursor".to_owned(),
+            })?,
+        None => 0,
+    };
+    let search = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
+    let run = load_run(conn)?;
+    let scope_info = ScopeInfo {
+        registrable_domain: run.registrable_domain,
+        scope: run.scope,
+    };
+    let excluded_hosts = load_excluded_hosts(conn)?;
+    let rows = load_classified_links_with_id(conn)?;
+    let mut items = Vec::new();
+    let mut last_returned_id = None;
+    let mut has_more = false;
+    for (id, mut link) in rows {
+        if id <= after_id {
+            continue;
+        }
+        let classification = classify_link_policy(&mut link, &scope_info, &excluded_hosts);
+        if classification != query.classification {
+            continue;
+        }
+        if let Some(search) = &search {
+            let matches = link.source_url.to_lowercase().contains(search)
+                || link.target_url.to_lowercase().contains(search)
+                || link.anchor_text.to_lowercase().contains(search);
+            if !matches {
+                continue;
+            }
+        }
+        if items.len() == limit {
+            has_more = true;
+            break;
+        }
+        last_returned_id = Some(id);
+        items.push(link);
+    }
+    let next_cursor = if has_more {
+        last_returned_id.map(|id| id.to_string())
+    } else {
+        None
+    };
+    Ok(LinkPage { items, next_cursor })
+}
+
+/// Build active and excluded subdomain records for a run.
+pub fn load_subdomains(conn: &Connection) -> Result<SubdomainList, CrawlError> {
+    let run = load_run(conn)?;
+    let root = url::Url::parse(&run.root_url)
+        .map_err(|error| corrupt(format!("invalid stored root URL: {error}")))?;
+    let root_host = scope_host_key(
+        root.host_str()
+            .ok_or_else(|| corrupt("stored root URL has no host"))?,
+    );
+    let mut excluded: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    {
+        let mut statement = conn
+            .prepare("SELECT host, excluded_at FROM excluded_hosts")
+            .map_err(storage_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?;
+        for row in rows {
+            let (host, excluded_at) = row.map_err(storage_error)?;
+            excluded.insert(scope_host_key(&host), excluded_at);
+        }
+    }
+    let mut counts: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT host,
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN kind = 'page' AND state = 'done' THEN 1 ELSE 0 END), 0)
+                 FROM urls GROUP BY host",
+            )
+            .map_err(storage_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(storage_error)?;
+        for row in rows {
+            let (host, discovered, crawled) = row.map_err(storage_error)?;
+            counts.insert(
+                scope_host_key(&host),
+                (discovered.max(0) as u64, crawled.max(0) as u64),
+            );
+        }
+    }
+    let mut hosts: HashSet<String> = counts.keys().cloned().collect();
+    hosts.extend(excluded.keys().cloned());
+    hosts.insert(root_host.clone());
+    let mut active = Vec::new();
+    let mut excluded_records = Vec::new();
+    for host in hosts {
+        let is_root = host == root_host;
+        let (discovered_urls, crawled_urls) = counts.get(&host).copied().unwrap_or((0, 0));
+        let excluded_at = if is_root {
+            None
+        } else {
+            excluded.get(&host).cloned()
+        };
+        let record = SubdomainRecord {
+            host: host.clone(),
+            is_root,
+            discovered_urls,
+            crawled_urls,
+            excluded_at: excluded_at.clone(),
+        };
+        if excluded_at.is_some() {
+            excluded_records.push(record);
+        } else {
+            active.push(record);
+        }
+    }
+    active.sort_by(|left, right| {
+        right
+            .is_root
+            .cmp(&left.is_root)
+            .then_with(|| left.host.cmp(&right.host))
+    });
+    excluded_records.sort_by(|left, right| left.host.cmp(&right.host));
+    Ok(SubdomainList {
+        active,
+        excluded: excluded_records,
+    })
+}
+
+/// Load one subdomain record for a host.
+pub fn load_subdomain_record(
+    conn: &Connection,
+    host: &str,
+    root_host: &str,
+) -> Result<SubdomainRecord, CrawlError> {
+    let host = scope_host_key(host);
+    let (discovered, crawled): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN kind = 'page' AND state = 'done' THEN 1 ELSE 0 END), 0)
+             FROM urls WHERE host = ?1",
+            params![host],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(storage_error)?;
+    let excluded_at: Option<String> = conn
+        .query_row(
+            "SELECT excluded_at FROM excluded_hosts WHERE host = ?1",
+            params![host],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    Ok(SubdomainRecord {
+        is_root: host == root_host,
+        host,
+        discovered_urls: discovered.max(0) as u64,
+        crawled_urls: crawled.max(0) as u64,
+        excluded_at,
+    })
+}
+
+/// Exclude one exact non-root host in a single short write transaction.
+pub fn exclude_host(
+    conn: &mut Connection,
+    host: &str,
+    root_host: &str,
+    now: &str,
+) -> Result<ExcludeHostOutcome, CrawlError> {
+    let host = scope_host_key(host);
+    let root_host = scope_host_key(root_host);
+    if host == root_host {
+        return Err(CrawlError::InvalidConfig {
+            field: "host".to_owned(),
+            message: "the root host cannot be excluded".to_owned(),
+        });
+    }
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let run = load_run(&transaction)?;
+    let already: Option<String> = transaction
+        .query_row(
+            "SELECT excluded_at FROM excluded_hosts WHERE host = ?1",
+            params![host],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    if already.is_some() {
+        let record = load_subdomain_record(&transaction, &host, &root_host)?;
+        transaction.commit().map_err(storage_error)?;
+        return Ok(ExcludeHostOutcome {
+            record,
+            already_excluded: true,
+            pending_artifacts: Vec::new(),
+        });
+    }
+    if run.state.is_terminal() {
+        return Err(CrawlError::InvalidStateTransition {
+            state: run.state,
+            action: "exclude a subdomain on a terminal run".to_owned(),
+        });
+    }
+    let pending_artifacts = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT relative_path, temp_path FROM artifacts
+                 WHERE host = ?1 AND state = 'pending' ORDER BY id ASC",
+            )
+            .map_err(storage_error)?;
+        let rows = statement
+            .query_map(params![host], |row| {
+                Ok(ArtifactPath {
+                    relative_path: row.get(0)?,
+                    temp_path: row.get(1)?,
+                })
+            })
+            .map_err(storage_error)?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row.map_err(storage_error)?);
+        }
+        paths
+    };
+    transaction
+        .execute(
+            "INSERT INTO excluded_hosts (host, excluded_at) VALUES (?1, ?2)",
+            params![host, now],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "UPDATE urls
+             SET state = 'excluded', lease_token = NULL, lease_expires_at = NULL,
+                 next_attempt_at = NULL, excluded_at = ?1, completed_at = ?1, updated_at = ?1
+             WHERE host = ?2 AND state IN ('queued', 'in_flight')",
+            params![now, host],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "UPDATE urls
+             SET excluded_at = COALESCE(excluded_at, ?1), updated_at = ?1
+             WHERE host = ?2 AND state IN ('done', 'failed', 'skipped', 'excluded')",
+            params![now, host],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "UPDATE artifacts
+             SET state = CASE WHEN state = 'pending' THEN 'removed' ELSE state END,
+                 excluded = 1
+             WHERE host = ?1",
+            params![host],
+        )
+        .map_err(storage_error)?;
+    if let Some(pending_json) = run.pending_verification.as_ref() {
+        let pending_host = scope_host_key(&pending_json.host);
+        if pending_host == host {
+            transaction
+                .execute(
+                    "UPDATE run SET pending_verification_json = NULL WHERE id = 1",
+                    [],
+                )
+                .map_err(storage_error)?;
+        }
+    }
+    let record = load_subdomain_record(&transaction, &host, &root_host)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(ExcludeHostOutcome {
+        record,
+        already_excluded: false,
+        pending_artifacts,
+    })
+}
+
+/// Load committed artifacts for manifest file listing.
+pub fn load_committed_artifacts(conn: &Connection) -> Result<Vec<ArtifactFile>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT relative_path, kind, size_bytes, sha256, excluded, host
+             FROM artifacts WHERE state = 'committed' ORDER BY id ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            let size: i64 = row.get(2)?;
+            let excluded: i64 = row.get(4)?;
+            Ok(ArtifactFile {
+                relative_path: row.get(0)?,
+                kind: row.get(1)?,
+                size_bytes: size.max(0) as u64,
+                sha256: row.get(3)?,
+                excluded: excluded != 0,
+                host: row.get(5)?,
+            })
+        })
+        .map_err(storage_error)?;
+    let mut artifacts = Vec::new();
+    for row in rows {
+        artifacts.push(row.map_err(storage_error)?);
+    }
+    Ok(artifacts)
+}
+
+/// Load cached robots rules for an origin.
+pub fn get_robots_cache(
+    conn: &Connection,
+    origin: &str,
+) -> Result<Option<CachedRobots>, CrawlError> {
+    let row = conn
+        .query_row(
+            "SELECT origin, outcome, body, crawl_delay_ms, fetched_at
+             FROM robots_cache WHERE origin = ?1",
+            params![origin],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some((origin, outcome, body, crawl_delay_ms, fetched_at)) = row else {
+        return Ok(None);
+    };
+    let outcome = RobotsOutcome::parse(&outcome)
+        .ok_or_else(|| corrupt(format!("unknown robots outcome {outcome}")))?;
+    Ok(Some(CachedRobots {
+        origin,
+        outcome,
+        body,
+        crawl_delay_ms: crawl_delay_ms.map(|value| value.max(0) as u64),
+        fetched_at,
+    }))
+}
+
+/// Insert or replace cached robots rules for an origin.
+pub fn upsert_robots_cache(conn: &Connection, cached: &CachedRobots) -> Result<(), CrawlError> {
+    conn.execute(
+        "INSERT INTO robots_cache (origin, outcome, body, crawl_delay_ms, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (origin) DO UPDATE SET
+            outcome = excluded.outcome,
+            body = excluded.body,
+            crawl_delay_ms = excluded.crawl_delay_ms,
+            fetched_at = excluded.fetched_at",
+        params![
+            cached.origin,
+            cached.outcome.as_str(),
+            cached.body,
+            cached.crawl_delay_ms.map(|value| value as i64),
+            cached.fetched_at,
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
 }
 
 pub(crate) fn storage_error(error: rusqlite::Error) -> CrawlError {
@@ -901,15 +1814,4 @@ fn corrupt(message: impl Into<String>) -> CrawlError {
         path: None,
         message: message.into(),
     }
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        output.push(char::from(HEX[(byte >> 4) as usize]));
-        output.push(char::from(HEX[(byte & 0x0f) as usize]));
-    }
-    output
 }

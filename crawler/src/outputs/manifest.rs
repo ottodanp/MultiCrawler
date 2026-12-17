@@ -20,6 +20,24 @@ pub struct OutputFile {
     pub sha256: String,
 }
 
+/// One committed artifact file listed in the manifest, including excluded hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestFile {
+    /// Path relative to the run directory.
+    pub path: String,
+    /// Artifact kind (`raw`, `mirror`, or `asset`).
+    pub kind: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Lowercase hex SHA-256 of the file bytes.
+    pub sha256: String,
+    /// Whether the file belongs to an excluded host.
+    pub excluded: bool,
+    /// Host associated with the artifact, if recorded.
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
 /// Counts and coverage summary recorded in `run.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RunCounts {
@@ -98,4 +116,7 @@ pub struct RunManifest {
     pub counts: RunCounts,
     /// Exported output files with sizes and hashes.
     pub outputs: Vec<OutputFile>,
+    /// Committed raw/mirror/asset files, labeled excluded when applicable.
+    #[serde(default)]
+    pub files: Vec<ManifestFile>,
 }
