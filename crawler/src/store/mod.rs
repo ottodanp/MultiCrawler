@@ -349,6 +349,19 @@ impl Store {
             .await
     }
 
+    /// Whether an internal redirect chain from `current_url` reaches `ancestor_url`.
+    pub fn redirect_chain_contains(
+        &self,
+        ancestor_url: &str,
+        current_url: &str,
+    ) -> Result<bool, CrawlError> {
+        let ancestor_url = ancestor_url.to_owned();
+        let current_url = current_url.to_owned();
+        self.read(move |connection| {
+            queries::redirect_chain_contains(connection, &ancestor_url, &current_url)
+        })
+    }
+
     /// Load all raw link edges.
     pub fn links_all(&self) -> Result<Vec<LinkRow>, CrawlError> {
         self.read(queries::load_links)

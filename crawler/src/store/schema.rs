@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use crate::error::CrawlError;
 
 /// Current schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE run (
@@ -143,6 +143,10 @@ CREATE TABLE robots_cache (
 ) STRICT;
 "#;
 
+const SCHEMA_V3: &str = r#"
+ALTER TABLE urls ADD COLUMN redirect_hops INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// Configure every writer connection with the contract pragmas.
 pub(crate) fn configure_writer(conn: &Connection, db_path: &Path) -> Result<(), CrawlError> {
     let journal_mode: String = conn
@@ -201,6 +205,11 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Crawl
     if version < 2 {
         transaction
             .execute_batch(SCHEMA_V2)
+            .map_err(|error| storage_error(db_path, error))?;
+    }
+    if version < 3 {
+        transaction
+            .execute_batch(SCHEMA_V3)
             .map_err(|error| storage_error(db_path, error))?;
     }
     transaction

@@ -772,6 +772,7 @@ impl<'a> RunContext<'a> {
                     depth,
                     kind: UrlKind::Page,
                     disposition,
+                    redirect_hops: 0,
                 }),
                 TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
             }
@@ -801,6 +802,7 @@ impl<'a> RunContext<'a> {
                     depth: claim.depth,
                     kind: UrlKind::Asset,
                     disposition,
+                    redirect_hops: 0,
                 }),
                 TargetCheck::ClaimStopped(state) => return Ok(Some(state)),
             }
@@ -1120,6 +1122,7 @@ impl<'a> RunContext<'a> {
                             depth: claim.depth,
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::ExcludedHost,
+                            redirect_hops: 0,
                         }];
                         let message = format!(
                             "Redirect to excluded target {target_url} recorded without fetching"
@@ -1146,6 +1149,7 @@ impl<'a> RunContext<'a> {
                             depth: claim.depth,
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::Skip(reason.to_owned()),
+                            redirect_hops: 0,
                         }];
                         let message = format!("Redirect target {target_url} skipped: {reason}");
                         let links = std::mem::take(&mut redirect_links);
@@ -1179,6 +1183,7 @@ impl<'a> RunContext<'a> {
                                 depth: claim.depth,
                                 kind: UrlKind::Page,
                                 disposition: DiscoveryDisposition::ExcludedHost,
+                                redirect_hops: 0,
                             }];
                             let message = format!(
                                 "Redirect to excluded target {target_url} recorded without fetching"
@@ -1212,6 +1217,7 @@ impl<'a> RunContext<'a> {
                             depth: claim.depth,
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::Skip("robots_disallowed".to_owned()),
+                            redirect_hops: 0,
                         }];
                         let message = format!(
                             "Redirect target {target_url} disallowed by robots.txt; skipped"
@@ -1221,8 +1227,19 @@ impl<'a> RunContext<'a> {
                             .commit_response(&claim, completion, links, discovered, Some(message))
                             .await;
                     }
-                    if redirects_followed >= MAX_REDIRECT_HOPS as u32 {
-                        let message = format!("redirect limit exceeded ({MAX_REDIRECT_HOPS} hops)");
+                    let followed_hops = claim.redirect_hops.saturating_add(redirects_followed);
+                    let redirect_loop = target_host != claim.host
+                        && self
+                            .store
+                            .redirect_chain_contains(&target_url, &claim.canonical_url)?;
+                    if followed_hops >= MAX_REDIRECT_HOPS as u32 || redirect_loop {
+                        let message = if redirect_loop {
+                            format!(
+                                "redirect limit exceeded: redirect loop detected ({MAX_REDIRECT_HOPS} hops)"
+                            )
+                        } else {
+                            format!("redirect limit exceeded ({MAX_REDIRECT_HOPS} hops)")
+                        };
                         let failed = self
                             .store
                             .fail_url_claim(
@@ -1242,7 +1259,8 @@ impl<'a> RunContext<'a> {
                         // Cross-host in-scope redirects become a separate queued
                         // page claim for the target host so exclusion, pacing,
                         // link attribution, and subdomain accounting all use
-                        // that host's row and controls.
+                        // that host's row and controls. Carry the hop count
+                        // forward so the 10-hop budget spans split claims.
                         let completion = UrlCompletion {
                             http_status: Some(status),
                             content_type: None,
@@ -1256,6 +1274,7 @@ impl<'a> RunContext<'a> {
                             depth: claim.depth,
                             kind: UrlKind::Page,
                             disposition: DiscoveryDisposition::Eligible,
+                            redirect_hops: followed_hops.saturating_add(1),
                         }];
                         let message =
                             format!("Redirect to in-scope host {target_host}; queued {target_url}");

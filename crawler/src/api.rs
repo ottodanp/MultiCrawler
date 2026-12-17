@@ -400,16 +400,6 @@ impl CrawlHandle {
                 message: "host is outside the run's registrable-domain scope".to_owned(),
             });
         }
-        if run.state.is_terminal() {
-            let existing = self.inner.store.subdomain_record(&normalized, &root_host)?;
-            if existing.excluded_at.is_some() {
-                return Ok(existing);
-            }
-            return Err(CrawlError::InvalidStateTransition {
-                state: run.state,
-                action: "exclude a subdomain on a terminal run".to_owned(),
-            });
-        }
         let now = now_timestamp();
         let outcome = self
             .inner
@@ -434,6 +424,15 @@ impl CrawlHandle {
         }
         if outcome.already_excluded {
             // Idempotent repeat: still retry cleanup and refresh exports.
+            for error in cleanup_errors {
+                emit_log(
+                    &self.inner.store,
+                    &self.inner.emitter,
+                    LogLevel::Warn,
+                    format!("Failed to remove pending artifact for excluded host: {error}"),
+                )
+                .await?;
+            }
             self.inner.store.export_snapshot().await?;
             return Ok(outcome.record);
         }

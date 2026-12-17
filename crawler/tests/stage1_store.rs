@@ -171,7 +171,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 user_version,
                 multicrawler_crawler::store::schema::SCHEMA_VERSION
             );
-            assert_eq!(user_version, 2);
+            assert_eq!(user_version, 3);
 
             let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
             let tables = statement
@@ -237,7 +237,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
     let logs = reopened.list_logs(None, 10).expect("logs");
     assert_eq!(logs.items.len(), 1);
     assert_eq!(logs.items[0].message, "persisted marker");
@@ -285,6 +285,7 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
                 "DROP TABLE excluded_hosts;
                  DROP TABLE robots_cache;
                  ALTER TABLE urls DROP COLUMN excluded_at;
+                 ALTER TABLE urls DROP COLUMN redirect_hops;
                  PRAGMA user_version = 1;",
             )
             .expect("downgrade to v1 shape");
@@ -298,7 +299,7 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let run = upgraded.load_run().expect("run preserved");
     assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
     let logs = upgraded.list_logs(None, 10).expect("logs preserved");
@@ -321,6 +322,12 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
                 .query_row("SELECT COUNT(*) FROM robots_cache", [], |row| row.get(0))
                 .map_err(db_err)?;
             assert_eq!(robots, 0);
+            let redirect_hops: i64 = connection
+                .query_row("SELECT redirect_hops FROM urls LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .map_err(db_err)?;
+            assert_eq!(redirect_hops, 0);
             Ok(())
         })
         .await

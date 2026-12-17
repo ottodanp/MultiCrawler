@@ -1008,6 +1008,94 @@ async fn cross_host_in_scope_redirect_queues_target_and_attributes_links_to_fina
 }
 
 #[tokio::test]
+async fn cross_host_redirect_chain_shares_ten_hop_limit() {
+    let fixture = FixtureServer::start().await;
+    let port = fixture.addr.port();
+    let hosts: Vec<String> = (0..=11)
+        .map(|index| format!("h{index}.chain.test"))
+        .collect();
+    // 11 redirect responses are fetched (h0..h10); h10's redirect is the
+    // 11th hop and must fail the claim instead of queuing h11.
+    for index in 0..=10 {
+        let target = format!("http://{}:{port}/step{}", hosts[index + 1], index + 1);
+        fixture.set_redirect(&hosts[index], &format!("/step{index}"), &target);
+    }
+    let root = format!("http://{}:{port}/step0", hosts[0]);
+    let temp = TempDir::new("stage2-cross-chain");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::CompletedWithErrors);
+    assert!(snapshot.progress.failed >= 1);
+    let total_requests: usize = fixture.requests().len();
+    assert_eq!(total_requests, 11, "10 hops followed, 11th redirect fails");
+    let h11 = format!("http://{}:{port}/step11", hosts[11]);
+    assert_eq!(fixture.request_count("/step11"), 0);
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let failed_error: String = connection
+        .query_row(
+            "SELECT error FROM urls WHERE canonical_url = ?1 AND state = 'failed'",
+            [format!("http://{}:{port}/step10", hosts[10])],
+            |row| row.get(0),
+        )
+        .expect("failing hop row");
+    assert!(
+        failed_error.to_ascii_lowercase().contains("redirect limit"),
+        "unexpected error: {failed_error}"
+    );
+    assert!(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM urls WHERE canonical_url = ?1",
+                [&h11],
+                |row| row.get::<_, i64>(0)
+            )
+            .expect("h11 row count")
+            == 0
+    );
+}
+
+#[tokio::test]
+async fn cross_host_redirect_loop_fails_with_redirect_limit() {
+    let fixture = FixtureServer::start().await;
+    let port = fixture.addr.port();
+    let host_a = "loop-a.loop.test";
+    let host_b = "loop-b.loop.test";
+    let url_a = format!("http://{host_a}:{port}/a");
+    let url_b = format!("http://{host_b}:{port}/b");
+    fixture.set_redirect(host_a, "/a", &url_b);
+    fixture.set_redirect(host_b, "/b", &url_a);
+
+    let temp = TempDir::new("stage2-cross-loop");
+    let run_dir = temp.run_dir("run");
+    let (handle, _events) = start_run(&run_dir, spec_for(&url_a), RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(10)).await;
+    assert_eq!(snapshot.state, RunState::CompletedWithErrors);
+    assert_eq!(snapshot.progress.failed, 1);
+    assert_eq!(fixture.requests().len(), 2);
+    let connection = rusqlite::Connection::open_with_flags(
+        run_dir.join("run.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("db");
+    let error: String = connection
+        .query_row(
+            "SELECT error FROM urls WHERE canonical_url = ?1 AND state = 'failed'",
+            [&url_b],
+            |row| row.get(0),
+        )
+        .expect("loop failure row");
+    assert!(
+        error.to_ascii_lowercase().contains("redirect"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn excluding_cross_host_redirect_target_mid_fetch_aborts_and_moves_edge_to_excluded() {
     let fixture = FixtureServer::start().await;
     let host_a = "www.cross-excl.test";

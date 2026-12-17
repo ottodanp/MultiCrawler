@@ -90,6 +90,8 @@ pub struct ClaimedUrl {
     pub lease_token: String,
     /// Lease expiry timestamp.
     pub lease_expires_at: Timestamp,
+    /// Redirect hops already followed before this claim's URL was reached.
+    pub redirect_hops: u32,
 }
 
 /// Result fields committed with a successful page fetch.
@@ -174,6 +176,8 @@ pub struct DiscoveredItem {
     pub kind: UrlKind,
     /// Pre-check disposition.
     pub disposition: DiscoveryDisposition,
+    /// Redirect hops followed before this URL when queued from a redirect split.
+    pub redirect_hops: u32,
 }
 
 /// Fenced page commit input: completion fields, link edges, and discovered URLs.
@@ -574,7 +578,7 @@ pub fn claim_next_url(
         .map_err(storage_error)?;
     let row = transaction
         .query_row(
-            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count
+            "SELECT url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops
              FROM urls
              WHERE kind = 'page'
                AND NOT EXISTS (SELECT 1 FROM excluded_hosts e WHERE e.host = urls.host)
@@ -593,12 +597,15 @@ pub fn claim_next_url(
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             },
         )
         .optional()
         .map_err(storage_error)?;
-    let Some((url_key, original_url, canonical_url, host, depth, attempt_count)) = row else {
+    let Some((url_key, original_url, canonical_url, host, depth, attempt_count, redirect_hops)) =
+        row
+    else {
         transaction.commit().map_err(storage_error)?;
         return Ok(None);
     };
@@ -630,6 +637,7 @@ pub fn claim_next_url(
         attempt_count: attempt_count.max(0) as u32,
         lease_token: lease_token.to_owned(),
         lease_expires_at: lease_expires_at.to_owned(),
+        redirect_hops: redirect_hops.max(0) as u32,
     }))
 }
 
@@ -783,19 +791,36 @@ pub fn commit_page_result(
     let mut inserted_urls = 0_u64;
     for item in &data.discovered {
         let url_key = url_key_for(&item.canonical_url);
-        let existing: Option<(String, String)> = transaction
+        let existing: Option<(String, String, i64)> = transaction
             .query_row(
-                "SELECT kind, state FROM urls WHERE url_key = ?1",
+                "SELECT kind, state, redirect_hops FROM urls WHERE url_key = ?1",
                 params![url_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(storage_error)?;
         let upgrade_asset_to_page = match &existing {
-            Some((kind, _)) => item.kind == UrlKind::Page && kind == "asset",
+            Some((kind, _, _)) => item.kind == UrlKind::Page && kind == "asset",
             None => false,
         };
-        if existing.is_some() && !upgrade_asset_to_page {
+        if let Some((kind, state, existing_hops)) = &existing
+            && !upgrade_asset_to_page
+        {
+            // Carry the redirect hop budget onto an already queued target so
+            // a chain that crosses hosts cannot reset the hop limit.
+            if kind == "page"
+                && state == "queued"
+                && item.kind == UrlKind::Page
+                && item.redirect_hops > (*existing_hops).max(0) as u32
+            {
+                transaction
+                    .execute(
+                        "UPDATE urls SET redirect_hops = ?1, updated_at = ?2
+                         WHERE url_key = ?3 AND kind = 'page' AND state = 'queued'",
+                        params![i64::from(item.redirect_hops), data.now, url_key],
+                    )
+                    .map_err(storage_error)?;
+            }
             continue;
         }
         let host_excluded: bool = transaction
@@ -853,14 +878,16 @@ pub fn commit_page_result(
                          skip_reason = ?4, excluded_at = ?5, lease_token = NULL,
                          lease_expires_at = NULL, next_attempt_at = NULL, error = NULL,
                          http_status = NULL, content_type = NULL, body_size = NULL,
-                         final_url = NULL, completed_at = ?6, updated_at = ?7
-                     WHERE url_key = ?8 AND kind = 'asset'",
+                         final_url = NULL, redirect_hops = ?6, completed_at = ?7,
+                         updated_at = ?8
+                     WHERE url_key = ?9 AND kind = 'asset'",
                     params![
                         item.original_url,
                         i64::from(item.depth),
                         state,
                         skip_reason,
                         excluded_at,
+                        i64::from(item.redirect_hops),
                         completed_at,
                         data.now,
                         url_key,
@@ -872,8 +899,9 @@ pub fn commit_page_result(
                 .execute(
                     "INSERT INTO urls (
                         url_key, original_url, canonical_url, host, kind, depth, state,
-                        skip_reason, excluded_at, created_at, updated_at, completed_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                        skip_reason, excluded_at, redirect_hops, created_at, updated_at,
+                        completed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
                     params![
                         url_key,
                         item.original_url,
@@ -884,6 +912,7 @@ pub fn commit_page_result(
                         state,
                         skip_reason,
                         excluded_at,
+                        i64::from(item.redirect_hops),
                         data.now,
                         completed_at,
                     ],
@@ -1061,6 +1090,40 @@ pub fn load_links(conn: &Connection) -> Result<Vec<LinkRow>, CrawlError> {
         });
     }
     Ok(links)
+}
+
+/// Return whether `ancestor_url` appears in the recorded internal redirect
+/// chain ending at `current_url` (which may be `ancestor_url` itself).
+pub fn redirect_chain_contains(
+    conn: &Connection,
+    ancestor_url: &str,
+    current_url: &str,
+) -> Result<bool, CrawlError> {
+    let mut cursor = current_url.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..=crate::http::MAX_REDIRECT_HOPS + 1 {
+        if cursor == ancestor_url {
+            return Ok(true);
+        }
+        if !seen.insert(cursor.clone()) {
+            return Ok(false);
+        }
+        let parent: Option<String> = conn
+            .query_row(
+                "SELECT source_url FROM links
+                 WHERE target_url = ?1 AND kind = 'redirect'
+                 ORDER BY id ASC LIMIT 1",
+                params![cursor],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        match parent {
+            Some(parent) => cursor = parent,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// Append one log entry with the next per-run sequence number.
