@@ -1,6 +1,6 @@
 # Current Project State — Read This First
 
-**Last updated:** 2026-12-17 (Stage 4 crawler and frontend merged; client final U6+U7 integration returned 94/94 tests passing under final delta review; then merge client + Stage 4 gate)
+**Last updated:** 2026-12-17 (Stage 4 all branches merged; test-only transient lock/artifact wait fix `67226a2` under delta check before final gate re-runs)
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
 **Fresh manager:** read [handover-for-new-manager.md](handover-for-new-manager.md), [orchestration-handbook.md](orchestration-handbook.md), and the [constitution](ai-software-development-constitution.md), then verify live state with the commands at the bottom.
 
