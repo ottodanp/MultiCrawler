@@ -583,6 +583,322 @@ async fn pause_while_awaiting_verification_keeps_pending_and_resume_reemits_it()
 }
 
 #[tokio::test]
+async fn normal_start_emits_running_state_changed_once() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-normal-start.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(host, "/", "<html><body>normal start</body></html>");
+    let temp = TempDir::new("stage4-rec-normal-start");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec_for(&root), RunSecrets::default()).await;
+    let snapshot = wait_run(&handle, Duration::from_secs(5)).await;
+    assert_eq!(snapshot.state, RunState::Completed);
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    match events.first().expect("normal start emitted events") {
+        RunEvent::RunStateChanged {
+            state,
+            pause_reason,
+            error_summary,
+            seq,
+            ..
+        } => {
+            assert_eq!(*state, RunState::Running);
+            assert_eq!(*pause_reason, None);
+            assert!(error_summary.is_none());
+            assert!(*seq > 0);
+        }
+        other => panic!("first normal-start event must be state_changed Running, got {other:?}"),
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RunEvent::RunStateChanged {
+                    state: RunState::Running,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "normal start must emit exactly one Running state change: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RunEvent::RunStateChanged {
+                    state: RunState::Completed,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "terminal state change should also occur once"
+    );
+}
+
+#[tokio::test]
+async fn resume_paused_run_sets_running_before_return_and_emits_one_state_event() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-imm-running.test";
+    let root = base_url(&fixture, host, "/");
+    fixture.set_page(
+        host,
+        "/",
+        r#"<html><body><a href="/slow">slow</a></body></html>"#,
+    );
+    fixture.set_sequence(
+        host,
+        "/slow",
+        vec![
+            RouteSpec::html("<html><body>slow first</body></html>").delay_ms(5000),
+            RouteSpec::html("<html><body>slow resumed</body></html>"),
+        ],
+    );
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    let temp = TempDir::new("stage4-rec-imm-running");
+    let run_dir = temp.run_dir("run");
+    let (handle, _rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    wait_for_host_path(&fixture, host, "/slow", 1, Duration::from_secs(5)).await;
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pause_reason, Some(PauseReason::User));
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader")
+            .snapshot()
+            .expect("reader snapshot")
+            .state,
+        RunState::Paused
+    );
+    let max_before_resume = max_event_seq(&run_dir);
+
+    let (resumed, mut resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume paused run");
+    // Immediate snapshot after resume must observe the resumed state, not the
+    // pre-resume Paused row waiting for the spawned supervisor to start.
+    let immediate = resumed.snapshot().await.expect("immediate snapshot");
+    assert_eq!(immediate.state, RunState::Running);
+    assert_eq!(immediate.pause_reason, None);
+    assert_eq!(immediate.pending_verification, None);
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader after resume")
+            .snapshot()
+            .expect("reader snapshot after resume")
+            .state,
+        RunState::Running
+    );
+
+    let first = tokio::time::timeout(Duration::from_secs(2), resume_rx.recv())
+        .await
+        .expect("first resumed event timed out")
+        .expect("resumed event sender closed");
+    match &first {
+        RunEvent::RunStateChanged {
+            state,
+            pause_reason,
+            error_summary,
+            seq,
+            ..
+        } => {
+            assert_eq!(*state, RunState::Running);
+            assert_eq!(*pause_reason, None);
+            assert!(error_summary.is_none());
+            assert!(
+                *seq > max_before_resume,
+                "first resumed seq {seq} must exceed pre-pause max {max_before_resume}"
+            );
+        }
+        other => {
+            panic!("first resumed event must be state_changed Running, got {other:?}")
+        }
+    }
+    let completed = wait_run(&resumed, Duration::from_secs(10)).await;
+    assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.progress.done, 2);
+
+    let mut resumed_events = vec![first];
+    while let Ok(event) = resume_rx.try_recv() {
+        resumed_events.push(event);
+    }
+    let running_states = resumed_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                RunEvent::RunStateChanged {
+                    state: RunState::Running,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        running_states, 1,
+        "resumed run must not emit duplicate Running state_changed events: {resumed_events:?}"
+    );
+    let mut previous = max_before_resume;
+    for event in &resumed_events {
+        assert!(
+            event.seq() > previous,
+            "resumed event seq {} must exceed prior {}: {resumed_events:?}",
+            event.seq(),
+            previous
+        );
+        previous = event.seq();
+    }
+}
+
+#[tokio::test]
+async fn resume_paused_verification_sets_awaiting_immediately_before_reemit() {
+    let fixture = FixtureServer::start().await;
+    let host = "rec-imm-verify.test";
+    let root = base_url(&fixture, host, "/start");
+    fixture.set_sequence(
+        host,
+        "/start",
+        vec![
+            challenge_route(),
+            RouteSpec::html("<html><body>resumed after pause</body></html>"),
+        ],
+    );
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(host, &gateway);
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    let temp = TempDir::new("stage4-rec-imm-verify");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
+    let mut events = Vec::new();
+    let pending = wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    assert_eq!(pending.attempt, 1);
+    let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause())
+        .await
+        .expect("pause timeout")
+        .expect("pause result");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pending_verification, Some(pending.clone()));
+    let max_before_resume = max_event_seq(&run_dir);
+
+    let (resumed, mut resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
+        .await
+        .expect("resume paused pending run");
+    let immediate = resumed.snapshot().await.expect("immediate snapshot");
+    assert_eq!(immediate.state, RunState::AwaitingVerification);
+    assert_eq!(immediate.pause_reason, None);
+    assert_eq!(immediate.pending_verification, Some(pending.clone()));
+    assert_eq!(
+        RunReader::open(&run_dir)
+            .expect("reader after resume")
+            .snapshot()
+            .expect("reader snapshot after resume"),
+        immediate
+    );
+
+    let mut resume_events = Vec::new();
+    let reemitted =
+        wait_for_required(&mut resume_rx, &mut resume_events, Duration::from_secs(5)).await;
+    assert_eq!(reemitted, pending);
+    let state_pos = resume_events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                RunEvent::RunStateChanged {
+                    state: RunState::AwaitingVerification,
+                    ..
+                }
+            )
+        })
+        .expect("awaiting state_changed event");
+    let required_pos = resume_events
+        .iter()
+        .position(|event| matches!(event, RunEvent::VerificationRequired { .. }))
+        .expect("verification_required event");
+    assert_eq!(state_pos, 0, "first resumed event must be state_changed");
+    assert!(
+        state_pos < required_pos,
+        "awaiting state_changed must precede verification_required: {resume_events:?}"
+    );
+    match &resume_events[state_pos] {
+        RunEvent::RunStateChanged {
+            pause_reason,
+            error_summary,
+            seq,
+            ..
+        } => {
+            assert_eq!(*pause_reason, None);
+            assert!(error_summary.is_none());
+            assert!(
+                *seq > max_before_resume,
+                "resumed awaiting seq {seq} must exceed pre-pause max {max_before_resume}"
+            );
+        }
+        other => panic!("unexpected state event: {other:?}"),
+    }
+    assert_eq!(
+        resume_events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RunEvent::RunStateChanged {
+                    state: RunState::AwaitingVerification,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "pending resume must not emit duplicate AwaitingVerification state events"
+    );
+
+    resumed
+        .skip_verification()
+        .await
+        .expect("skip resumed verification");
+    let completed = wait_run(&resumed, Duration::from_secs(5)).await;
+    assert_eq!(completed.state, RunState::CompletedWithErrors);
+    assert_eq!(completed.pending_verification, None);
+    while let Ok(event) = resume_rx.try_recv() {
+        resume_events.push(event);
+    }
+    assert_eq!(
+        resume_events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RunEvent::RunStateChanged {
+                    state: RunState::AwaitingVerification,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "no duplicate awaiting state_changed events over resumed lifetime"
+    );
+    let mut previous = max_before_resume;
+    for event in &resume_events {
+        assert!(
+            event.seq() > previous,
+            "resumed event seq {} must exceed prior {}: {resume_events:?}",
+            event.seq(),
+            previous
+        );
+        previous = event.seq();
+    }
+}
+
+#[tokio::test]
 async fn cancel_stops_active_and_paused_runs_finalizes_cancelled_and_rejects_resume() {
     let fixture = FixtureServer::start().await;
     let host = "rec-cancel.test";

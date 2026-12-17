@@ -1052,6 +1052,27 @@ pub(crate) async fn resume_run(
     if let Some(version) = provision.version.clone() {
         store.set_browser_version(Some(version)).await?;
     }
+    // Transition persisted state before returning the handle so an immediate
+    // snapshot after resume already observes the resumed state, and the first
+    // resumed event is the state change seeded above the pre-pause max seq.
+    let startup_state = if stored.pending_verification.is_some() {
+        RunState::AwaitingVerification
+    } else {
+        RunState::Running
+    };
+    let startup_at = now_timestamp();
+    store
+        .set_state(startup_state, None, None, &startup_at)
+        .await?;
+    emit_state_changed(
+        &store,
+        emitter.as_ref(),
+        startup_state,
+        None,
+        None,
+        &startup_at,
+    )
+    .await?;
     let handle = spawn_run_task(
         store,
         run_dir,
@@ -6372,10 +6393,12 @@ async fn run_supervisor(
     } else {
         RunState::Running
     };
-    store
-        .set_state(startup_state, None, None, &started_at)
-        .await?;
-    emit_state_changed(store, emitter, startup_state, None, None, &started_at).await?;
+    if startup_run.state != startup_state {
+        store
+            .set_state(startup_state, None, None, &started_at)
+            .await?;
+        emit_state_changed(store, emitter, startup_state, None, None, &started_at).await?;
+    }
     emit_log(
         store,
         emitter,
