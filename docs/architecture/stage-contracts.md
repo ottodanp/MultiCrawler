@@ -211,7 +211,7 @@ JSON field names are `snake_case`. IDs are strings, timestamps are ISO-8601 UTC 
 | `Pattern` | `kind` (`literal` or `regex`), `pattern`, `case_sensitive` (honored for literal rows; regex rows send `false` and use inline flags) |
 | `PatternSet` | `pattern_set_id`, `name`, `patterns: Pattern[]`, `created_at`, `updated_at` |
 | `PatternSetInput` | optional `pattern_set_id`, `name`, `patterns: Pattern[]` |
-| `RunProgress` | `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (number or `null`), `active_hosts` |
+| `RunProgress` | `queued`, `in_flight`, `done`, `failed`, `skipped`, `excluded`, `pages_per_second` (number or `null`), `active_hosts`, `in_flight_requests`, `downloaded_bytes`, `uploaded_bytes` |
 | `PendingVerification` | `host`, `origin`, `attempt` (1 or 2), `reason` (`challenge` or `login`) |
 | `RunSummary` | `run_id`, `batch_id`, `site_id`, `site_name`, `root_url`, `registrable_domain`, `output_dir`, `state`, `pause_reason` (`user`, `storage_error`, `app_close`, or `null`), `error_summary`, `created_at`, `started_at`, `finished_at`, `progress: RunProgress`, `pending_verification: PendingVerification|null` |
 | `RunConfigSnapshot` | `root_url`, `registrable_domain`, `scope` (`registrable_domain` or `host_exact`), `per_site_concurrency`, `request_delay_ms`, `max_depth`, `max_pages`, `url_include_patterns`, `url_exclude_patterns`, `respect_robots_txt`, `js_mode`, `save_raw_responses`, `mirror_site`, `browser_fallback_enabled`, `pattern_sets: PatternSet[]`, `psl_snapshot_date`, `snapshot_hash` |
@@ -235,6 +235,8 @@ JSON field names are `snake_case`. IDs are strings, timestamps are ISO-8601 UTC 
 | `CmdError` | `code`, `message`, `field` (string or `null`) |
 
 `list_run_logs` returns each page's entries oldest-to-newest, with `next_cursor` fetching the next older page. `list_runs` and all other `Page` results use opaque cursors; clients pass the previous `next_cursor` unchanged.
+
+`RunProgress` telemetry fields are live per-run counters: `in_flight_requests` counts currently active outbound crawler HTTP request attempts (pages, assets, robots) plus active browser render slots; `downloaded_bytes` is cumulative decoded response body bytes received by crawler HTTP fetches (headers excluded; browser-rendered document/asset network traffic is not counted); `uploaded_bytes` is cumulative approximate HTTP request bytes sent by crawler fetches (request line, headers, and body; HTTP/2 header compression not modeled). Active handles/snapshots and progress events report live values; inactive/history snapshots may report `0` when telemetry is unavailable.
 
 ### Stream Events
 

@@ -36,7 +36,12 @@ This is the persistent source of truth for project status, active work, blockers
 
 ## Active Work
 
-**No active subagents.** All planned stages (0–5) are complete. Remaining items are recorded release residuals/gaps in `known-issues.md` (KI-2/3/5/9/15/16/17/19/20/21/22/23).
+**Post-Stage-5 feature work in progress (stage gates 0–5 remain complete):**
+- crawler challenge/retry fixes merged (`83a45dd`/`474859f`).
+- crawler live transfer telemetry agent running (`RunProgress` additive fields in contract `f5fd870`).
+- frontend chart/active-runs agent running (chart review fixes + Links-tab flicker fix + Local only badge + `#/active` Active runs page).
+- queued: client RunProgress telemetry mapping, frontend Dashboard in-flight/bandwidth summary, reviews/merges, rebuilt installer if needed.
+Remaining release residuals/gaps stay in `known-issues.md` (KI-2/3/5/9/15/16/17/19/20/21/22/23).
 
 ## Blocked Work
 
