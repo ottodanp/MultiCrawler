@@ -150,7 +150,23 @@ fn tauri_config_pins_the_shell_contract() {
 fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
     let build_rs = include_str!("../build.rs");
     let commands = manifest_commands(build_rs);
-    assert_eq!(commands, vec!["get_app_info".to_owned()]);
+    let expected_commands: Vec<String> = [
+        "get_app_info",
+        "subscribe_events",
+        "list_sites",
+        "save_site",
+        "delete_site",
+        "start_run",
+        "get_run",
+        "get_run_config",
+        "open_run_folder",
+        "get_app_settings",
+        "list_run_logs",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(commands, expected_commands);
 
     let expected_permissions: BTreeSet<String> = std::iter::once("core:default".to_owned())
         .chain(commands.iter().map(|command| allow_permission(command)))
@@ -206,6 +222,18 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn invoke_handler_registers_every_manifest_command() {
+    let build_rs = include_str!("../build.rs");
+    let lib_rs = include_str!("../src/lib.rs");
+    for command in manifest_commands(build_rs) {
+        assert!(
+            lib_rs.contains(&format!("::{command}")),
+            "lib.rs invoke handler must register {command}"
+        );
     }
 }
 

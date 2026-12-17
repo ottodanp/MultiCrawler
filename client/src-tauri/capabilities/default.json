@@ -5,6 +5,16 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "allow-get-app-info"
+    "allow-get-app-info",
+    "allow-subscribe-events",
+    "allow-list-sites",
+    "allow-save-site",
+    "allow-delete-site",
+    "allow-start-run",
+    "allow-get-run",
+    "allow-get-run-config",
+    "allow-open-run-folder",
+    "allow-get-app-settings",
+    "allow-list-run-logs"
   ]
 }

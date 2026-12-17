@@ -1,0 +1,423 @@
+use multicrawler_crawler::{
+    PauseReason, PendingVerification, RunConfigSnapshot, RunProgress, RunSnapshot, RunState,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::db::settings::write_global_concurrency;
+use crate::db::storage_error;
+use crate::error::CmdError;
+
+const TERMINAL_STATES_SQL: &str = "('cancelled', 'completed', 'completed_with_errors', 'failed')";
+
+/// Parameters for creating a batch and its first queued run row.
+#[derive(Debug, Clone)]
+pub struct NewRunRecord {
+    pub run_id: String,
+    pub batch_id: String,
+    pub site_id: String,
+    pub site_name: String,
+    pub root_url: String,
+    pub registrable_domain: String,
+    pub output_dir: String,
+    pub config: RunConfigSnapshot,
+    pub created_at: String,
+    pub batch_global_concurrency: u32,
+    pub update_global_concurrency: Option<u32>,
+}
+
+/// Persisted app-DB row for one run, including its immutable config snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredRun {
+    pub run_id: String,
+    pub batch_id: String,
+    pub site_id: String,
+    pub site_name: String,
+    pub root_url: String,
+    pub registrable_domain: String,
+    pub output_dir: String,
+    pub state: RunState,
+    pub pause_reason: Option<PauseReason>,
+    pub error_summary: Option<String>,
+    pub progress: RunProgress,
+    pub pending_verification: Option<PendingVerification>,
+    pub config: RunConfigSnapshot,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+const RUN_COLUMNS: &str = "run_id, batch_id, site_id, site_name, root_url, registrable_domain, \
+    output_dir, state, pause_reason, error_summary, queued, in_flight, done, failed, skipped, \
+    excluded, pages_per_second, active_hosts, pending_verification_json, config_json, created_at, \
+    started_at, finished_at";
+
+fn storage_count(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn count_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    Ok(u64::try_from(value.max(0)).unwrap_or(0))
+}
+
+fn invalid_text_data(index: usize, message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message.into(),
+        )),
+    )
+}
+
+fn run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredRun> {
+    let run_id: String = row.get(0)?;
+    let batch_id: String = row.get(1)?;
+    let site_id: String = row.get(2)?;
+    let site_name: String = row.get(3)?;
+    let root_url: String = row.get(4)?;
+    let registrable_domain: String = row.get(5)?;
+    let output_dir: String = row.get(6)?;
+    let state_raw: String = row.get(7)?;
+    let pause_reason_raw: Option<String> = row.get(8)?;
+    let error_summary: Option<String> = row.get(9)?;
+    let progress = RunProgress {
+        queued: count_from_row(row, 10)?,
+        in_flight: count_from_row(row, 11)?,
+        done: count_from_row(row, 12)?,
+        failed: count_from_row(row, 13)?,
+        skipped: count_from_row(row, 14)?,
+        excluded: count_from_row(row, 15)?,
+        pages_per_second: row.get(16)?,
+        active_hosts: count_from_row(row, 17)?,
+    };
+    let pending_raw: Option<String> = row.get(18)?;
+    let config_json: String = row.get(19)?;
+    let created_at: String = row.get(20)?;
+    let started_at: Option<String> = row.get(21)?;
+    let finished_at: Option<String> = row.get(22)?;
+
+    let state = RunState::parse(&state_raw)
+        .ok_or_else(|| invalid_text_data(7, format!("invalid stored run state: {state_raw}")))?;
+    let pause_reason =
+        match pause_reason_raw {
+            Some(raw) => Some(PauseReason::parse(&raw).ok_or_else(|| {
+                invalid_text_data(8, format!("invalid stored pause reason: {raw}"))
+            })?),
+            None => None,
+        };
+    let pending_verification = match pending_raw {
+        Some(raw) => Some(
+            serde_json::from_str::<PendingVerification>(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    18,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let config: RunConfigSnapshot = serde_json::from_str(&config_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(19, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+
+    Ok(StoredRun {
+        run_id,
+        batch_id,
+        site_id,
+        site_name,
+        root_url,
+        registrable_domain,
+        output_dir,
+        state,
+        pause_reason,
+        error_summary,
+        progress,
+        pending_verification,
+        config,
+        created_at,
+        started_at,
+        finished_at,
+    })
+}
+
+pub(crate) fn insert_run_with_batch(
+    conn: &mut Connection,
+    record: &NewRunRecord,
+) -> Result<(), CmdError> {
+    let config_json = serde_json::to_string(&record.config)
+        .map_err(|error| storage_error(format!("failed to serialize run config: {error}")))?;
+    let transaction = conn.transaction().map_err(storage_error)?;
+    if let Some(limit) = record.update_global_concurrency {
+        write_global_concurrency(&transaction, limit)?;
+    }
+    transaction
+        .execute(
+            "INSERT INTO batches (batch_id, created_at, global_concurrency) VALUES (?1, ?2, ?3)",
+            params![
+                record.batch_id,
+                record.created_at,
+                record.batch_global_concurrency
+            ],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "INSERT INTO runs (
+                 run_id, batch_id, site_id, site_name, root_url, registrable_domain, output_dir,
+                 state, config_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8, ?9)",
+            params![
+                record.run_id,
+                record.batch_id,
+                record.site_id,
+                record.site_name,
+                record.root_url,
+                record.registrable_domain,
+                record.output_dir,
+                config_json,
+                record.created_at
+            ],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "INSERT INTO batch_runs (batch_id, run_id, ordinal) VALUES (?1, ?2, 0)",
+            params![record.batch_id, record.run_id],
+        )
+        .map_err(storage_error)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(())
+}
+
+pub(crate) fn get_run(conn: &Connection, run_id: &str) -> Result<Option<StoredRun>, CmdError> {
+    conn.query_row(
+        &format!("SELECT {RUN_COLUMNS} FROM runs WHERE run_id = ?1"),
+        params![run_id],
+        run_from_row,
+    )
+    .optional()
+    .map_err(storage_error)
+}
+
+pub(crate) fn non_terminal_run_ids_for_domain(
+    conn: &Connection,
+    registrable_domain: &str,
+) -> Result<Vec<String>, CmdError> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT run_id FROM runs
+             WHERE registrable_domain = ?1 AND state NOT IN {TERMINAL_STATES_SQL}
+             ORDER BY created_at ASC, run_id ASC"
+        ))
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map(params![registrable_domain], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut run_ids = Vec::new();
+    for row in rows {
+        run_ids.push(row.map_err(storage_error)?);
+    }
+    Ok(run_ids)
+}
+
+pub(crate) fn has_non_terminal_run_for_site(
+    conn: &Connection,
+    site_id: &str,
+) -> Result<bool, CmdError> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM runs
+                 WHERE site_id = ?1 AND state NOT IN {TERMINAL_STATES_SQL}
+             )"
+        ),
+        params![site_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .map_err(storage_error)
+}
+
+pub(crate) fn update_run_state_from_event(
+    conn: &Connection,
+    run_id: &str,
+    state: RunState,
+    pause_reason: Option<PauseReason>,
+    error_summary: Option<&str>,
+    at: &str,
+) -> Result<(), CmdError> {
+    conn.execute(
+        "UPDATE runs SET
+             state = ?2,
+             pause_reason = ?3,
+             error_summary = ?4,
+             started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?5 ELSE started_at END,
+             finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                                THEN COALESCE(finished_at, ?5) ELSE finished_at END
+         WHERE run_id = ?1",
+        params![
+            run_id,
+            state.as_str(),
+            pause_reason.map(PauseReason::as_str),
+            error_summary,
+            at
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+pub(crate) fn update_run_progress(
+    conn: &Connection,
+    run_id: &str,
+    progress: &RunProgress,
+) -> Result<(), CmdError> {
+    conn.execute(
+        "UPDATE runs SET
+             queued = ?2, in_flight = ?3, done = ?4, failed = ?5, skipped = ?6,
+             excluded = ?7, pages_per_second = ?8, active_hosts = ?9
+         WHERE run_id = ?1",
+        params![
+            run_id,
+            storage_count(progress.queued),
+            storage_count(progress.in_flight),
+            storage_count(progress.done),
+            storage_count(progress.failed),
+            storage_count(progress.skipped),
+            storage_count(progress.excluded),
+            progress.pages_per_second,
+            storage_count(progress.active_hosts)
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+pub(crate) fn finish_run_from_event(
+    conn: &Connection,
+    run_id: &str,
+    state: RunState,
+    progress: &RunProgress,
+    at: &str,
+) -> Result<(), CmdError> {
+    conn.execute(
+        "UPDATE runs SET
+             state = ?2,
+             pause_reason = NULL,
+             queued = ?3, in_flight = ?4, done = ?5, failed = ?6, skipped = ?7,
+             excluded = ?8, pages_per_second = ?9, active_hosts = ?10,
+             pending_verification_json = NULL,
+             finished_at = COALESCE(finished_at, ?11)
+         WHERE run_id = ?1",
+        params![
+            run_id,
+            state.as_str(),
+            storage_count(progress.queued),
+            storage_count(progress.in_flight),
+            storage_count(progress.done),
+            storage_count(progress.failed),
+            storage_count(progress.skipped),
+            storage_count(progress.excluded),
+            progress.pages_per_second,
+            storage_count(progress.active_hosts),
+            at,
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+pub(crate) fn sync_run_snapshot(
+    conn: &Connection,
+    run_id: &str,
+    snapshot: &RunSnapshot,
+    at: &str,
+) -> Result<(), CmdError> {
+    let pending_json = match &snapshot.pending_verification {
+        Some(pending) => Some(serde_json::to_string(pending).map_err(|error| {
+            storage_error(format!("failed to serialize pending verification: {error}"))
+        })?),
+        None => None,
+    };
+    let progress = &snapshot.progress;
+    conn.execute(
+        "UPDATE runs SET
+             state = ?2,
+             pause_reason = ?3,
+             error_summary = ?4,
+             queued = ?5, in_flight = ?6, done = ?7, failed = ?8, skipped = ?9,
+             excluded = ?10, pages_per_second = ?11, active_hosts = ?12,
+             pending_verification_json = ?13,
+             started_at = CASE WHEN ?2 <> 'queued' AND started_at IS NULL THEN ?14 ELSE started_at END,
+             finished_at = CASE WHEN ?2 IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+                                THEN COALESCE(finished_at, ?14) ELSE finished_at END
+         WHERE run_id = ?1",
+        params![
+            run_id,
+            snapshot.state.as_str(),
+            snapshot.pause_reason.map(PauseReason::as_str),
+            snapshot.error_summary.as_deref(),
+            storage_count(progress.queued),
+            storage_count(progress.in_flight),
+            storage_count(progress.done),
+            storage_count(progress.failed),
+            storage_count(progress.skipped),
+            storage_count(progress.excluded),
+            progress.pages_per_second,
+            storage_count(progress.active_hosts),
+            pending_json,
+            at
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+pub(crate) fn mark_run_failed(
+    conn: &Connection,
+    run_id: &str,
+    error_summary: &str,
+    at: &str,
+) -> Result<(), CmdError> {
+    conn.execute(
+        "UPDATE runs SET
+             state = 'failed',
+             pause_reason = NULL,
+             error_summary = ?2,
+             pending_verification_json = NULL,
+             finished_at = COALESCE(finished_at, ?3)
+         WHERE run_id = ?1",
+        params![run_id, error_summary, at],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+pub(crate) fn rollback_started_run(
+    conn: &mut Connection,
+    run_id: &str,
+    batch_id: &str,
+    restore_global_concurrency: Option<u32>,
+) -> Result<(), CmdError> {
+    let transaction = conn.transaction().map_err(storage_error)?;
+    transaction
+        .execute(
+            "DELETE FROM batch_runs WHERE batch_id = ?1",
+            params![batch_id],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute("DELETE FROM runs WHERE run_id = ?1", params![run_id])
+        .map_err(storage_error)?;
+    transaction
+        .execute("DELETE FROM batches WHERE batch_id = ?1", params![batch_id])
+        .map_err(storage_error)?;
+    if let Some(limit) = restore_global_concurrency {
+        write_global_concurrency(&transaction, limit)?;
+    }
+    transaction.commit().map_err(storage_error)?;
+    Ok(())
+}

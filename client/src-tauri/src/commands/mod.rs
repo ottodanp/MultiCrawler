@@ -1,3 +1,10 @@
+pub mod events;
+pub mod folders;
+pub mod logs;
+pub mod runs;
+pub mod settings;
+pub mod sites;
+
 use crate::app_info::{AppInfo, app_info};
 
 /// Returns application version and contract/schema version metadata.
