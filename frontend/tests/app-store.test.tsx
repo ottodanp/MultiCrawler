@@ -576,6 +576,155 @@ describe("AppStore Stage 3 actions", () => {
   });
 });
 
+describe("AppStore Stage 4 verification state", () => {
+  it("clears pending verification, outcomes, and waiting state for an excluded host only", () => {
+    const runId = fixtureRunSummary.run_id;
+    const otherRunId = "0193f0c0-0000-7000-8000-000000000299";
+    const run = structuredClone(fixtureRunSummary);
+    const otherRun = {
+      ...structuredClone(fixtureRunSummary),
+      run_id: otherRunId,
+      site_id: "0193f0c0-0000-7000-8000-000000000098",
+      site_name: "Other pending site",
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "snapshot_loaded",
+      appInfo: fixtureAppInfo,
+      settings: { output_root: "C:\\Runs", global_concurrency: 8 },
+      sites: [fixtureSiteDocs],
+      patternSets: [fixturePatternSet],
+      patternSetsError: null,
+      patternSetsBaseRevision: 0,
+      runs: [run, otherRun],
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: runId,
+        seq: 1,
+        host: "blog.example.test",
+        origin: "https://blog.example.test",
+        attempt: 2,
+        reason: "login",
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: otherRunId,
+        seq: 1,
+        host: "other.example.test",
+        origin: "https://other.example.test",
+        attempt: 1,
+        reason: "challenge",
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_resolved",
+        run_id: runId,
+        seq: 2,
+        host: "blog.example.test",
+        outcome: "failed",
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "verification_waiting_started",
+      runId,
+      host: "blog.example.test",
+    });
+    expect(state.verificationWaiting[runId]).toBe("blog.example.test");
+    expect(state.verificationOutcomes[runId]?.["blog.example.test"]?.outcome).toBe(
+      "failed",
+    );
+
+    state = appStoreReducer(state, {
+      type: "host_excluded",
+      runId,
+      host: "blog.example.test",
+    });
+    expect(
+      state.runs.find((candidate) => candidate.run_id === runId)
+        ?.pending_verification,
+    ).toBeNull();
+    expect(state.verificationOutcomes[runId]).toBeUndefined();
+    expect(state.verificationWaiting[runId]).toBeUndefined();
+    expect(
+      state.runs.find((candidate) => candidate.run_id === otherRunId)
+        ?.pending_verification?.host,
+    ).toBe("other.example.test");
+
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_resolved",
+        run_id: runId,
+        seq: 3,
+        host: "blog.example.test",
+        outcome: "skipped",
+      },
+    });
+    expect(state.verificationOutcomes[runId]).toBeUndefined();
+    expect(state.runSeq[runId]).toBe(2);
+  });
+
+  it("repairs pending verification from list_runs without replacing newer run snapshots", () => {
+    const runId = fixtureRunSummary.run_id;
+    const completedSnapshot = {
+      ...structuredClone(fixtureRunSummary),
+      state: "completed" as const,
+      progress: {
+        ...structuredClone(fixtureRunSummary.progress),
+        done: 42,
+        queued: 0,
+        in_flight: 0,
+      },
+      pending_verification: null,
+    };
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "runs_refreshed",
+      runs: [completedSnapshot],
+    });
+    expect(state.runs[0]?.state).toBe("completed");
+
+    state = appStoreReducer(state, {
+      type: "runs_refreshed",
+      runs: [
+        {
+          ...structuredClone(fixtureRunSummary),
+          state: "running",
+          progress: structuredClone(fixtureRunSummary.progress),
+          pending_verification: {
+            host: "login.example.test",
+            origin: "https://login.example.test",
+            attempt: 1,
+            reason: "challenge",
+          },
+        },
+        {
+          ...structuredClone(fixtureRunSummary),
+          run_id: "0193f0c0-0000-7000-8000-000000000298",
+          pending_verification: null,
+        },
+      ],
+    });
+    const kept = state.runs.find((candidate) => candidate.run_id === runId);
+    expect(kept?.state).toBe("completed");
+    expect(kept?.progress.done).toBe(42);
+    expect(kept?.pending_verification?.host).toBe("login.example.test");
+    expect(
+      state.runs.some(
+        (candidate) =>
+          candidate.run_id === "0193f0c0-0000-7000-8000-000000000298",
+      ),
+    ).toBe(true);
+    expect(state.runSeq).toEqual({});
+  });
+});
+
 describe("describeError", () => {
   it("handles plain-string Tauri command and deserialization errors", () => {
     expect(describeError("Command list_runs not found")).toBe(

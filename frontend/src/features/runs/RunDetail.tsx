@@ -31,6 +31,7 @@ import { RunOverview } from "./RunOverview";
 import { RunTabs } from "./RunTabs";
 import { RUN_STATE_META } from "./run-state";
 import { SubdomainsTab } from "./SubdomainsTab";
+import { VerificationBanner } from "./VerificationBanner";
 
 function defaultNavigate(route: Route) {
   if (typeof window !== "undefined") {
@@ -150,9 +151,12 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
 
   useEffect(() => {
     let cancelled = false;
-    void resubscribeEvents();
     (async () => {
       try {
+        // Resubscribe (and refresh authoritative run summaries) before the
+        // run snapshot so pending_verification from get_run is not overwritten
+        // by an older list_runs response.
+        await resubscribeEvents();
         const run = await api.getRun(runId);
         if (cancelled) {
           return;
@@ -172,8 +176,30 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
   }, [api, dispatch, resubscribeEvents, runId, reloadToken]);
 
   const run = state.runs.find((candidate) => candidate.run_id === runId) ?? null;
+  const config = state.runConfigs[runId] ?? null;
   const isTerminal = run !== null && isTerminalRunState(run.state);
   const stateMeta = run ? RUN_STATE_META[run.state] : null;
+
+  useEffect(() => {
+    if (activeTab === "overview" || config) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const loaded = await api.getRunConfig(runId);
+        if (!cancelled) {
+          dispatch({ type: "run_config_loaded", runId, config: loaded });
+        }
+      } catch {
+        // The banner still renders pending verification without the snapshot;
+        // RunOverview surfaces snapshot load errors on the overview tab.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, api, config, dispatch, runId]);
 
   function handleTabChange(value: string) {
     const nextTab: RunTab = (RUN_TABS as readonly string[]).includes(value)
@@ -204,6 +230,9 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
               ) : null}
               {stateMeta ? (
                 <Tag dot label={stateMeta.label} tone={stateMeta.tone} />
+              ) : null}
+              {run?.pending_verification ? (
+                <Tag size="s" label="Verification pending" tone="warning" />
               ) : null}
               {run ? (
                 <Tag size="s" label={run.registrable_domain} tone="brand" />
@@ -251,6 +280,8 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
             Loading run…
           </Text>
         ) : null}
+
+        <VerificationBanner runId={runId} config={config} />
 
         <Tabs value={activeTab} onValueChange={handleTabChange}>
           <RunTabs />

@@ -23,6 +23,7 @@ import { describeError, useAppStore } from "@/lib/store/app-store";
 import { combineLogEntries } from "@/lib/store/event-reducer";
 import { OverviewWarnings } from "./OverviewWarnings";
 import { pauseReasonLabel, RUN_STATE_META, scopeLabel } from "./run-state";
+import { VerificationBanner } from "./VerificationBanner";
 
 function defaultNavigate(route: Route) {
   if (typeof window !== "undefined") {
@@ -188,14 +189,14 @@ export function RunOverview({
 
   useEffect(() => {
     let cancelled = false;
-    // Embedded RunOverview lives inside RunDetail, which owns event
-    // resubscription for run routes. Resubscribing here too would replace the
-    // store's event channel twice on mount.
-    if (!embedded) {
-      void resubscribeEvents();
-    }
 
     async function load() {
+      // Embedded RunOverview lives inside RunDetail, which owns event
+      // resubscription for run routes. Resubscribing here too would replace the
+      // store's event channel twice on mount.
+      if (!embedded) {
+        await resubscribeEvents();
+      }
       const [runResult, configResult, logResult] = await Promise.allSettled([
         // RunDetail owns the run snapshot fetch when embedded; re-fetching it
         // here would duplicate get_run on every overview mount.
@@ -357,6 +358,9 @@ export function RunOverview({
               {run.site_name}
             </Heading>
             <Tag dot label={stateMeta.label} tone={stateMeta.tone} />
+            {run.pending_verification ? (
+              <Tag size="s" label="Verification pending" tone="warning" />
+            ) : null}
             <Tag size="s" label={run.registrable_domain} tone="brand" />
           </Row>
           <Text textVariant="body-default-s" onBackground="neutral-weak">
@@ -387,6 +391,10 @@ export function RunOverview({
           title="Run error"
           description={run.error_summary}
         />
+      ) : null}
+
+      {!embedded ? (
+        <VerificationBanner runId={runId} config={config} />
       ) : null}
 
       <OverviewWarnings run={run} config={config} />

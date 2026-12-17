@@ -920,4 +920,65 @@ describe("MockApi", () => {
       code: "invalid_state",
     });
   });
+
+  it("keeps deterministic Stage 4 verification and session helper state", async () => {
+    const api = new MockApi();
+    const fallbackDisabledRun = await api.startRun({ site_id: fixtureSiteIds.xss });
+    await expect(
+      api.beginVerification(fallbackDisabledRun.run.run_id),
+    ).rejects.toMatchObject({
+      code: "invalid_state",
+      message: "Browser fallback is disabled for this site",
+    });
+
+    const docRun = await api.startRun({ site_id: fixtureSiteDocs.site_id });
+    const pending = {
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 2 as const,
+      reason: "login" as const,
+    };
+    api.emitVerificationRequired(docRun.run.run_id, pending, 1);
+    expect((await api.getRun(docRun.run.run_id)).pending_verification).toEqual(
+      pending,
+    );
+    api.emitVerificationResolved(
+      docRun.run.run_id,
+      "failed",
+      pending.host,
+      2,
+    );
+    expect((await api.getRun(docRun.run.run_id)).pending_verification).toEqual(
+      pending,
+    );
+    expect((await api.getRun(docRun.run.run_id)).state).toBe(
+      "awaiting_verification",
+    );
+    api.emitVerificationResolved(docRun.run.run_id, "skipped", pending.host, 3);
+    expect(
+      (await api.getRun(docRun.run.run_id)).pending_verification,
+    ).toBeNull();
+    expect((await api.getRun(docRun.run.run_id)).state).toBe("running");
+    expect(await api.pauseRun(docRun.run.run_id)).toMatchObject({
+      state: "paused",
+      pause_reason: "user",
+    });
+    expect(await api.resumeRun(docRun.run.run_id)).toMatchObject({
+      state: "running",
+      pause_reason: null,
+    });
+
+    const seededStatus = {
+      cookie_header_present: true,
+      cookie_header_length: 42,
+      profile_exists: false,
+    };
+    api.seedSessionStatus(fixtureSiteDocs.site_id, seededStatus);
+    expect(await api.getSessionStatus(fixtureSiteDocs.site_id)).toEqual(
+      seededStatus,
+    );
+    expect(JSON.stringify(await api.getSessionStatus(fixtureSiteDocs.site_id))).not.toContain(
+      "cookie_header_value",
+    );
+  });
 });

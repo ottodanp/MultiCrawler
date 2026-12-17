@@ -343,4 +343,118 @@ describe("event reducer", () => {
     expect(second.lastEvent).toEqual({ ...batchEvent, active_runs: 0 });
     expect(second.runs).toEqual(state.runs);
   });
+
+  it("tracks verification outcomes per run and host with seq fencing", () => {
+    const run = makeRun({ state: "awaiting_verification" });
+    let state = makeState(run);
+    state = applyAppEvent(state, {
+      type: "verification_required",
+      run_id: run.run_id,
+      seq: 1,
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 1,
+      reason: "challenge",
+    });
+    expect(state.verificationOutcomes?.[run.run_id]).toBeUndefined();
+
+    state = applyAppEvent(state, {
+      type: "verification_resolved",
+      run_id: run.run_id,
+      seq: 2,
+      host: "login.example.test",
+      outcome: "failed",
+    });
+    expect(state.runs[0]?.pending_verification).toEqual({
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 1,
+      reason: "challenge",
+    });
+    expect(state.verificationOutcomes?.[run.run_id]?.["login.example.test"]).toEqual({
+      host: "login.example.test",
+      outcome: "failed",
+      seq: 2,
+    });
+
+    const stale = applyAppEvent(state, {
+      type: "verification_resolved",
+      run_id: run.run_id,
+      seq: 2,
+      host: "login.example.test",
+      outcome: "resumed",
+    });
+    expect(stale).toBe(state);
+    expect(state.runs[0]?.pending_verification?.attempt).toBe(1);
+
+    state = applyAppEvent(state, {
+      type: "verification_required",
+      run_id: run.run_id,
+      seq: 3,
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 2,
+      reason: "login",
+    });
+    expect(state.runs[0]?.pending_verification).toMatchObject({
+      attempt: 2,
+      reason: "login",
+    });
+    expect(state.verificationOutcomes?.[run.run_id]).toBeUndefined();
+
+    state = applyAppEvent(state, {
+      type: "verification_resolved",
+      run_id: run.run_id,
+      seq: 4,
+      host: "login.example.test",
+      outcome: "resumed",
+    });
+    expect(state.runs[0]?.pending_verification).toBeNull();
+    expect(state.verificationOutcomes?.[run.run_id]?.["login.example.test"]).toEqual({
+      host: "login.example.test",
+      outcome: "resumed",
+      seq: 4,
+    });
+
+    const staleOutcome = applyAppEvent(state, {
+      type: "verification_resolved",
+      run_id: run.run_id,
+      seq: 3,
+      host: "login.example.test",
+      outcome: "skipped",
+    });
+    expect(staleOutcome).toBe(state);
+  });
+
+  it("stores the latest batch_progress payload per batch id", () => {
+    const state = makeState();
+    const first = {
+      type: "batch_progress" as const,
+      batch_id: "batch-a",
+      total_runs: 2,
+      active_runs: 2,
+      queued_runs: 1,
+      completed_runs: 0,
+      failed_runs: 0,
+    };
+    const second = {
+      type: "batch_progress" as const,
+      batch_id: "batch-b",
+      total_runs: 3,
+      active_runs: 1,
+      queued_runs: 0,
+      completed_runs: 2,
+      failed_runs: 0,
+    };
+    let next = eventReducer(state, first);
+    expect(next.batchProgress?.["batch-a"]).toEqual(first);
+    next = eventReducer(next, { ...first, active_runs: 1, completed_runs: 1 });
+    next = eventReducer(next, second);
+    expect(next.batchProgress?.["batch-a"]).toEqual({
+      ...first,
+      active_runs: 1,
+      completed_runs: 1,
+    });
+    expect(next.batchProgress?.["batch-b"]).toEqual(second);
+  });
 });
