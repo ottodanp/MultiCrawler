@@ -42,9 +42,9 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler U10 merged to `main` `48c0798` (review fixes `37dff2c`, 215 tests + 3 ignored real-browser passed, OS profile lock, schema v5, delta review clean of critical/high/medium). U11 (pause/resume/crash/storage recovery, durable retry parking, concurrency) agent running.
-- client U6 returned at `c96d007` (batch/gate/pause-resume/cancel/reconciliation/shutdown/history/DPAPI + tests; 59/62 pass, 3 blocked only by crawler pause/resume stubs until crawler Stage 4 sync); independent review found 2 HIGH (lifecycle serialization/untracked handle; event seq fencing/pause_reason), 3 MEDIUM (shutdown concurrency, paused reconciliation missing store, inactive cancel secrets/no-run.db), 5 LOW; contract schema_version bumped to 3 (runs.last_event_seq); fix agent running; frontend fixture bump pending sync; U7 next.
-- frontend U7 fixed in `8c2255e` (205 tests) + schema v3 sync `829b016`; delta review found remaining MEDIUM stale in-flight getRun snapshot race (M4); fix agent running, then final check + U8.
+- crawler U10 merged to `main` `48c0798` (215 tests + 3 ignored). U11 returned `b4f903d` (234 tests + 3 ignored); review found 1 HIGH (verification/retry state unsafe with worker pool), 5 MEDIUM (paused exclude ack timeout, resume session harvest/TTL failure, flaky TTL test/wall fallback, AppClose gap, robots pacing before gate) + lows; contract additive `pause_with_reason` landed; fix agent running. Client low hardening returned `dc186e4` (88/93 pass, 5 blocked only U11 stubs). After U11 acceptance: merge crawler U11, sync client, rerun all client tests/strengthen paused-resume assertions, merge client, Stage 4 gate.
+- client U6 fixes accepted (`b1aa545`); client U7 review found no critical/high/medium; accepted at `00a9301` (81/86 pass, 5 blocked only crawler U11 pause/resume stubs); sync U11 + rerun tests and optional low hardening after crawler merge.
+- frontend U7 merged to `main` `10729a6` (`1ab2e64`, 21 files/213 tests, delta review clean). U8 review fixes `55b958f` (26 files/257 tests) accepted on delta review; frontend Stage 4 U7+U8 merged to `main` `db80b6d`. Frontend Stage 4 complete; Stage 5 U9 remains.
 
 Stage 3 gate is complete. Independent read-only review required for each branch before merge; update persistent docs after every return/fix/merge/gate.
 

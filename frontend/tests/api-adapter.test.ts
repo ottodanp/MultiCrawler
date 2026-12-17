@@ -27,6 +27,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import { API_METHODS, COMMAND_NAMES } from "@/lib/ipc/api";
 import {
+  FIXTURE_UPDATED_AT,
   FIXTURE_XSS_NAME,
   fixtureAppInfo,
   fixtureAppSettings,
@@ -42,6 +43,7 @@ import {
   fixturePendingVerification,
   fixtureRunConfigSnapshot,
   fixtureRunIds,
+  fixtureRunProgress,
   fixtureRunSummary,
   fixtureSessionStatus,
   fixtureSiteDocs,
@@ -825,14 +827,18 @@ describe("MockApi", () => {
     expect(paused.pause_reason).toBe("user");
     const resumed = await api.resumeRun(runStart.run.run_id);
     expect(resumed.state).toBe("running");
+    api.emitVerificationRequired(runStart.run.run_id);
     await expect(api.beginVerification(runStart.run.run_id)).resolves.toBeNull();
     expect((await api.getRun(runStart.run.run_id)).pending_verification).toEqual(
       fixturePendingVerification,
     );
     await expect(api.completeVerification(runStart.run.run_id)).resolves.toBeNull();
     expect((await api.getRun(runStart.run.run_id)).pending_verification).toBeNull();
+    api.emitVerificationRequired(runStart.run.run_id);
     await expect(api.beginVerification(runStart.run.run_id)).resolves.toBeNull();
     await expect(api.skipVerification(runStart.run.run_id)).resolves.toBeNull();
+    expect((await api.getRun(runStart.run.run_id)).pending_verification).toBeNull();
+    expect((await api.getRun(runStart.run.run_id)).state).toBe("running");
 
     // Subdomain exclusion.
     const excluded = await api.excludeSubdomain(
@@ -919,5 +925,263 @@ describe("MockApi", () => {
     await expect(api.resumeRun(runStart.run.run_id)).rejects.toMatchObject({
       code: "invalid_state",
     });
+  });
+
+  it("keeps deterministic Stage 4 verification and session helper state", async () => {
+    const api = new MockApi();
+    const fallbackDisabledRun = await api.startRun({ site_id: fixtureSiteIds.xss });
+    await expect(
+      api.beginVerification(fallbackDisabledRun.run.run_id),
+    ).rejects.toMatchObject({
+      code: "invalid_state",
+      message: "Browser fallback is disabled for this site",
+    });
+
+    const docRun = await api.startRun({ site_id: fixtureSiteDocs.site_id });
+    const pending = {
+      host: "login.example.test",
+      origin: "https://login.example.test",
+      attempt: 2 as const,
+      reason: "login" as const,
+    };
+    api.emitVerificationRequired(docRun.run.run_id, pending, 1);
+    expect((await api.getRun(docRun.run.run_id)).pending_verification).toEqual(
+      pending,
+    );
+    api.emitVerificationResolved(
+      docRun.run.run_id,
+      "failed",
+      pending.host,
+      2,
+    );
+    expect((await api.getRun(docRun.run.run_id)).pending_verification).toEqual(
+      pending,
+    );
+    expect((await api.getRun(docRun.run.run_id)).state).toBe(
+      "awaiting_verification",
+    );
+    api.emitVerificationResolved(docRun.run.run_id, "skipped", pending.host, 3);
+    expect(
+      (await api.getRun(docRun.run.run_id)).pending_verification,
+    ).toBeNull();
+    expect((await api.getRun(docRun.run.run_id)).state).toBe("running");
+    expect(await api.pauseRun(docRun.run.run_id)).toMatchObject({
+      state: "paused",
+      pause_reason: "user",
+    });
+    expect(await api.resumeRun(docRun.run.run_id)).toMatchObject({
+      state: "running",
+      pause_reason: null,
+    });
+
+    const seededStatus = {
+      cookie_header_present: true,
+      cookie_header_length: 42,
+      profile_exists: false,
+    };
+    api.seedSessionStatus(fixtureSiteDocs.site_id, seededStatus);
+    expect(await api.getSessionStatus(fixtureSiteDocs.site_id)).toEqual(
+      seededStatus,
+    );
+    expect(JSON.stringify(await api.getSessionStatus(fixtureSiteDocs.site_id))).not.toContain(
+      "cookie_header_value",
+    );
+  });
+
+  it("advances MockApi run event seq from replayFixtureEvents and syncs run snapshots", async () => {
+    const api = new MockApi();
+    const received: AppEvent[] = [];
+    await api.subscribeEvents((event) => {
+      received.push(event);
+    });
+    api.replayFixtureEvents();
+    const replayed = await api.getRun(fixtureRunIds.primary);
+    expect(replayed.state).toBe("completed");
+    expect(replayed.pending_verification).toBeNull();
+    expect(replayed.output_dir).toBe(fixtureRunSummary.output_dir);
+    expect(replayed.progress).toEqual(fixtureRunProgress);
+    expect(
+      (await api.listRuns({ state: "completed" })).items.some(
+        (run) => run.run_id === fixtureRunIds.primary,
+      ),
+    ).toBe(true);
+
+    api.emitVerificationRequired(fixtureRunIds.primary, fixturePendingVerification);
+    expect(received.at(-1)).toMatchObject({
+      type: "verification_required",
+      run_id: fixtureRunIds.primary,
+      seq: 8,
+    });
+  });
+
+  it("applies run state, progress, and finished events to MockApi snapshots", async () => {
+    const api = new MockApi();
+    api.emit({
+      type: "run_state_changed",
+      run_id: fixtureRunIds.primary,
+      seq: 10,
+      state: "paused",
+      at: "2026-01-15T12:20:00.000Z",
+      pause_reason: "user",
+      error_summary: null,
+    });
+    expect(await api.getRun(fixtureRunIds.primary)).toMatchObject({
+      state: "paused",
+      pause_reason: "user",
+    });
+    api.emit({
+      type: "run_progress",
+      run_id: fixtureRunIds.primary,
+      seq: 11,
+      state: "paused",
+      queued: 1,
+      in_flight: 0,
+      done: 8,
+      failed: 1,
+      skipped: 2,
+      excluded: 3,
+      pages_per_second: 1.5,
+      active_hosts: 4,
+    });
+    expect((await api.getRun(fixtureRunIds.primary)).progress).toEqual({
+      queued: 1,
+      in_flight: 0,
+      done: 8,
+      failed: 1,
+      skipped: 2,
+      excluded: 3,
+      pages_per_second: 1.5,
+      active_hosts: 4,
+    });
+    const finishedProgress = {
+      ...fixtureRunProgress,
+      queued: 0,
+      in_flight: 0,
+      done: 12,
+    };
+    api.emit({
+      type: "run_finished",
+      run_id: fixtureRunIds.primary,
+      seq: 12,
+      state: "failed",
+      output_dir: "C:\\Runs\\failed",
+      progress: finishedProgress,
+    });
+    const finished = await api.getRun(fixtureRunIds.primary);
+    expect(finished.state).toBe("failed");
+    expect(finished.output_dir).toBe("C:\\Runs\\failed");
+    expect(finished.pause_reason).toBeNull();
+    expect(finished.pending_verification).toBeNull();
+    expect(finished.finished_at).toBe(FIXTURE_UPDATED_AT);
+    expect(finished.progress).toEqual(finishedProgress);
+    expect(
+      (await api.listRuns({ state: "failed" })).items.some(
+        (run) => run.run_id === fixtureRunIds.primary,
+      ),
+    ).toBe(true);
+  });
+
+  it("emits verification_resolved from complete/skip and keeps snapshots consistent", async () => {
+    const api = new MockApi();
+    const received: AppEvent[] = [];
+    await api.subscribeEvents((event) => {
+      received.push(event);
+    });
+    api.emitVerificationRequired(
+      fixtureRunIds.primary,
+      fixturePendingVerification,
+      20,
+    );
+    await api.beginVerification(fixtureRunIds.primary);
+    await api.completeVerification(fixtureRunIds.primary);
+    expect(received.at(-1)).toMatchObject({
+      type: "verification_resolved",
+      run_id: fixtureRunIds.primary,
+      seq: 21,
+      host: fixturePendingVerification.host,
+      outcome: "resumed",
+    });
+    let run = await api.getRun(fixtureRunIds.primary);
+    expect(run.pending_verification).toBeNull();
+    expect(run.state).toBe("running");
+
+    api.emitVerificationRequired(fixtureRunIds.primary);
+    await api.beginVerification(fixtureRunIds.primary);
+    await api.skipVerification(fixtureRunIds.primary);
+    expect(received.at(-1)).toMatchObject({
+      type: "verification_resolved",
+      run_id: fixtureRunIds.primary,
+      seq: 23,
+      host: fixturePendingVerification.host,
+      outcome: "skipped",
+    });
+    run = await api.getRun(fixtureRunIds.primary);
+    expect(run.pending_verification).toBeNull();
+    expect(run.state).toBe("running");
+    expect(
+      (await api.listRuns()).items.find(
+        (candidate) => candidate.run_id === fixtureRunIds.primary,
+      )?.pending_verification,
+    ).toBeNull();
+  });
+
+  it("uses the run config snapshot and lifecycle state in beginVerification", async () => {
+    const api = new MockApi();
+    const disabledSite = await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: null,
+      name: "Snapshot off",
+      root_url: "https://snapshot-off.test/",
+      browser_fallback_enabled: false,
+    });
+    const disabledRun = await api.startRun({ site_id: disabledSite.site_id });
+    await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: disabledSite.site_id,
+      name: "Snapshot off",
+      root_url: "https://snapshot-off.test/",
+      browser_fallback_enabled: true,
+    });
+    api.emitVerificationRequired(disabledRun.run.run_id);
+    await expect(
+      api.beginVerification(disabledRun.run.run_id),
+    ).rejects.toMatchObject({
+      code: "invalid_state",
+      message: "Browser fallback is disabled for this site",
+    });
+
+    const docRun = await api.startRun({ site_id: fixtureSiteDocs.site_id });
+    api.emitVerificationRequired(docRun.run.run_id);
+    await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: fixtureSiteDocs.site_id,
+      name: fixtureSiteDocs.name,
+      root_url: fixtureSiteDocs.root_url,
+      url_exclude_patterns: fixtureSiteDocs.url_exclude_patterns,
+      pattern_set_ids: fixtureSiteDocs.pattern_set_ids,
+      browser_fallback_enabled: false,
+    });
+    await expect(api.beginVerification(docRun.run.run_id)).resolves.toBeNull();
+    await api.pauseRun(docRun.run.run_id);
+    await expect(api.beginVerification(docRun.run.run_id)).rejects.toMatchObject(
+      {
+        code: "invalid_state",
+        message: expect.stringMatching(/paused/i),
+      },
+    );
+
+    const queuedSite = await api.saveSite({
+      ...fixtureSiteInput,
+      site_id: null,
+      name: "Queued site",
+      root_url: "https://queued.test/",
+    });
+    const queuedRun = await api.startRun({ site_id: queuedSite.site_id });
+    await expect(api.beginVerification(queuedRun.run.run_id)).rejects.toMatchObject(
+      {
+        code: "invalid_state",
+        message: "Run is not awaiting verification",
+      },
+    );
   });
 });

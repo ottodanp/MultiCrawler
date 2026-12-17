@@ -41,6 +41,7 @@ export const EMPTY_SITE_FORM_VALUES: SiteFormValues = {
   js_mode: SITE_DEFAULTS.js_mode,
   save_raw_responses: SITE_DEFAULTS.save_raw_responses,
   mirror_site: SITE_DEFAULTS.mirror_site,
+  browser_fallback_enabled: SITE_DEFAULTS.browser_fallback_enabled,
   pattern_set_ids: [...SITE_DEFAULTS.pattern_set_ids],
 };
 
@@ -68,6 +69,8 @@ export function siteFormValuesFromSite(
     save_raw_responses:
       site.save_raw_responses ?? SITE_DEFAULTS.save_raw_responses,
     mirror_site: site.mirror_site ?? SITE_DEFAULTS.mirror_site,
+    browser_fallback_enabled:
+      site.browser_fallback_enabled ?? SITE_DEFAULTS.browser_fallback_enabled,
     pattern_set_ids: [...(site.pattern_set_ids ?? SITE_DEFAULTS.pattern_set_ids)],
   };
 }
@@ -102,9 +105,7 @@ export function siteInputFromForm(
     js_mode: values.js_mode,
     save_raw_responses: values.save_raw_responses,
     mirror_site: values.mirror_site,
-    browser_fallback_enabled:
-      baseSite?.browser_fallback_enabled ??
-      SITE_DEFAULTS.browser_fallback_enabled,
+    browser_fallback_enabled: values.browser_fallback_enabled,
     pattern_set_ids: [...values.pattern_set_ids],
   };
 }

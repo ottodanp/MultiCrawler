@@ -16,6 +16,8 @@ import type {
   AppEvent,
   AppInfo,
   AppSettings,
+  BatchProgressEvent,
+  BatchSummary,
   DataKind,
   LogEntry,
   PatternSet,
@@ -26,8 +28,10 @@ import type {
 import {
   applyAppEvent,
   combineLogEntries,
+  isTerminalRunState,
   mergeRetainedLogEntries,
   type EventReducerState,
+  type VerificationOutcomeRecord,
 } from "./event-reducer";
 
 export interface AppStoreState extends EventReducerState {
@@ -41,12 +45,47 @@ export interface AppStoreState extends EventReducerState {
    *  list fetches cannot overwrite locally saved or deleted sets. */
   patternSetsRevision: number;
   runs: RunSummary[];
+  verificationOutcomes: Record<string, Record<string, VerificationOutcomeRecord>>;
+  batchProgress: Record<string, BatchProgressEvent>;
+  /** Authoritative batch snapshots keyed by batch_id. */
+  batches: Record<string, BatchSummary>;
+  /** Latest batch known to have active work, for the top-status shortcut. */
+  activeBatchId: string | null;
+  /** Local batch-level revision bumped by batch_progress hints. */
+  batchEpochs: Record<string, number>;
+  /** Per-query run/batch epoch baselines captured when get_batch starts. */
+  batchQueryBases: Record<
+    number,
+    {
+      batchId: string;
+      baseEpochs: Record<string, number>;
+      batchEpoch: number;
+    }
+  >;
+  /** Highest applied get_batch request generation per batch_id. */
+  batchRefreshApplied: Record<string, number>;
+  /** Incremented on every applied run_finished event to refresh paginated views. */
+  runFinishedRevision: number;
+  /** Browser-open waiting state keyed by run_id -> pending host. */
+  verificationWaiting: Record<string, string>;
+  /** Hosts excluded per run; late verification events for them are ignored. */
+  excludedHosts: Record<string, string[]>;
   loading: boolean;
   error: string | null;
   subscriptionError: string | null;
   subscriptionRetained: boolean;
   lastEvent: AppEvent | null;
   runSeq: Record<string, number>;
+  /** Monotonic local revision per run, bumped on events, snapshots, and
+   *  exclusion changes so older list_runs responses cannot overwrite newer
+   *  authoritative state. */
+  runEpochs: Record<string, number>;
+  /** Highest applied list_runs request generation; older responses are ignored. */
+  runsRefreshApplied: number;
+  /** Per-request epoch baselines captured when a list_runs refresh starts. */
+  runsRefreshBaseEpochs: Record<number, Record<string, number>>;
+  /** Per-query run epoch baselines captured when a get_run snapshot starts. */
+  runSnapshotQueryBases: Record<number, { runId: string; epoch: number }>;
   /** Bounded live ring of `run_log` event entries (newest 500). */
   runLogs: Record<string, LogEntry[]>;
   /** Entries fetched explicitly through `list_run_logs`, including older pages. */
@@ -55,6 +94,22 @@ export interface AppStoreState extends EventReducerState {
   runLogsLoaded: Record<string, boolean>;
   runConfigs: Record<string, RunConfigSnapshot>;
   runDataSeq: Record<string, Partial<Record<DataKind, number>>>;
+}
+
+let runSnapshotRequestSequence = 0;
+
+/** Monotonic request id used to fence query-origin get_run snapshots. */
+export function nextRunSnapshotRequestId(): number {
+  runSnapshotRequestSequence += 1;
+  return runSnapshotRequestSequence;
+}
+
+let batchRequestSequence = 0;
+
+/** Monotonic request id used to fence query-origin get_batch snapshots. */
+export function nextBatchRequestId(): number {
+  batchRequestSequence += 1;
+  return batchRequestSequence;
 }
 
 export const initialAppStoreState: AppStoreState = {
@@ -66,12 +121,26 @@ export const initialAppStoreState: AppStoreState = {
   patternSetsError: null,
   patternSetsRevision: 0,
   runs: [],
+  verificationOutcomes: {},
+  batchProgress: {},
+  batches: {},
+  activeBatchId: null,
+  batchEpochs: {},
+  batchQueryBases: {},
+  batchRefreshApplied: {},
+  runFinishedRevision: 0,
+  verificationWaiting: {},
+  excludedHosts: {},
   loading: true,
   error: null,
   subscriptionError: null,
   subscriptionRetained: false,
   lastEvent: null,
   runSeq: {},
+  runEpochs: {},
+  runsRefreshApplied: 0,
+  runsRefreshBaseEpochs: {},
+  runSnapshotQueryBases: {},
   runLogs: {},
   runFetchedLogs: {},
   runLogCursors: {},
@@ -111,7 +180,42 @@ export type AppStoreAction =
     }
   | { type: "pattern_set_saved"; patternSet: PatternSet }
   | { type: "pattern_set_deleted"; patternSetId: string }
-  | { type: "run_snapshot_loaded"; run: RunSummary }
+  | {
+      type: "run_snapshot_loaded";
+      run: RunSummary;
+      /** Query-origin fencing: omit for command-origin snapshots. */
+      requestId?: number;
+      baseEpoch?: number;
+    }
+  | { type: "run_snapshot_query_started"; requestId: number; runId: string }
+  | { type: "run_snapshot_query_failed"; requestId: number }
+  | { type: "batch_query_started"; requestId: number; batchId: string }
+  | { type: "batch_query_failed"; requestId: number }
+  | {
+      type: "batch_loaded";
+      batch: BatchSummary;
+      activate?: boolean;
+      /** Query-origin fencing: omit for command-origin snapshots. */
+      requestId?: number;
+      baseEpochs?: Record<string, number>;
+      baseBatchEpoch?: number;
+    }
+  | {
+      type: "batch_started";
+      batchId: string;
+      runs: RunSummary[];
+      globalConcurrency: number;
+    }
+  | { type: "runs_refresh_started"; requestId: number }
+  | { type: "runs_refresh_failed"; requestId: number }
+  | {
+      type: "runs_refreshed";
+      runs: RunSummary[];
+      /** Monotonic request generation; stale overlapping responses are ignored. */
+      requestId?: number;
+      /** Per-run local epochs captured when the list request started. */
+      baseEpochs?: Record<string, number>;
+    }
   | { type: "run_config_loaded"; runId: string; config: RunConfigSnapshot }
   | {
       type: "run_log_page_loaded";
@@ -121,7 +225,328 @@ export type AppStoreAction =
       /** True when this page was fetched via a cursor (older than the newest page). */
       older?: boolean;
     }
-  | { type: "host_excluded"; runId: string; host: string };
+  | { type: "host_excluded"; runId: string; host: string }
+  | { type: "verification_waiting_started"; runId: string; host: string }
+  | { type: "verification_waiting_cleared"; runId: string }
+  | { type: "verification_outcome_cleared"; runId: string; host: string };
+
+function mergeRunLists(
+  authoritative: readonly RunSummary[],
+  existing: readonly RunSummary[],
+): RunSummary[] {
+  const merged = [...authoritative];
+  for (const existingRun of existing) {
+    if (!merged.some((run) => run.run_id === existingRun.run_id)) {
+      merged.push(existingRun);
+    }
+  }
+  return merged;
+}
+
+function samePendingVerification(
+  left: RunSummary["pending_verification"],
+  right: RunSummary["pending_verification"],
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    left.host === right.host &&
+    left.origin === right.origin &&
+    left.attempt === right.attempt &&
+    left.reason === right.reason
+  );
+}
+
+function sameRunProgress(
+  left: RunSummary["progress"],
+  right: RunSummary["progress"],
+): boolean {
+  return (
+    left.queued === right.queued &&
+    left.in_flight === right.in_flight &&
+    left.done === right.done &&
+    left.failed === right.failed &&
+    left.skipped === right.skipped &&
+    left.excluded === right.excluded &&
+    left.pages_per_second === right.pages_per_second &&
+    left.active_hosts === right.active_hosts
+  );
+}
+
+function sameRunSummary(left: RunSummary, right: RunSummary): boolean {
+  return (
+    left.run_id === right.run_id &&
+    left.batch_id === right.batch_id &&
+    left.site_id === right.site_id &&
+    left.site_name === right.site_name &&
+    left.root_url === right.root_url &&
+    left.registrable_domain === right.registrable_domain &&
+    left.output_dir === right.output_dir &&
+    left.state === right.state &&
+    left.pause_reason === right.pause_reason &&
+    left.error_summary === right.error_summary &&
+    left.created_at === right.created_at &&
+    left.started_at === right.started_at &&
+    left.finished_at === right.finished_at &&
+    sameRunProgress(left.progress, right.progress) &&
+    samePendingVerification(left.pending_verification, right.pending_verification)
+  );
+}
+
+function bumpRunEpoch(
+  epochs: Record<string, number>,
+  runId: string,
+): Record<string, number> {
+  return { ...epochs, [runId]: (epochs[runId] ?? 0) + 1 };
+}
+
+/**
+ * Applies snapshot/list invariants to an incoming authoritative run: terminal
+ * runs never carry pending verification, and excluded hosts never reappear.
+ */
+function sanitizeIncomingRun(
+  run: RunSummary,
+  excludedHosts: readonly string[],
+): RunSummary {
+  if (isTerminalRunState(run.state)) {
+    return run.pending_verification === null
+      ? run
+      : { ...run, pending_verification: null };
+  }
+  if (
+    run.pending_verification !== null &&
+    excludedHosts.includes(run.pending_verification.host)
+  ) {
+    return { ...run, pending_verification: null };
+  }
+  return run;
+}
+
+/**
+ * Merges one list_runs summary into existing state with explicit ordering:
+ * terminal states are final (existing terminal is never reopened and incoming
+ * terminal promotes the run while clearing pending verification), while
+ * non-terminal summaries apply authoritative state, progress, pause/error
+ * fields, output_dir, and pending_verification.
+ */
+function mergeAuthoritativeRun(
+  existing: RunSummary,
+  incoming: RunSummary,
+): RunSummary {
+  if (isTerminalRunState(existing.state)) {
+    if (!isTerminalRunState(incoming.state)) {
+      return existing;
+    }
+    // Both are terminal: accept refreshed terminal metadata, but pending is
+    // still never allowed on a terminal run.
+    return incoming.pending_verification === null
+      ? incoming
+      : { ...incoming, pending_verification: null };
+  }
+  if (isTerminalRunState(incoming.state)) {
+    return incoming.pending_verification === null
+      ? incoming
+      : { ...incoming, pending_verification: null };
+  }
+  return incoming;
+}
+
+/**
+ * Merges authoritative list_runs summaries. Runs whose local epoch advanced
+ * after the request started are left untouched, unknown runs are added with
+ * sanitized summaries, and terminal/excluded pending invariants are enforced.
+ */
+function mergeRefreshedRuns(
+  existing: readonly RunSummary[],
+  refreshed: readonly RunSummary[],
+  excludedHosts: Record<string, string[]>,
+  runEpochs: Record<string, number>,
+  baseEpochs: Record<string, number>,
+): RunSummary[] {
+  let changed = false;
+  const next = existing.map((run) => {
+    const incomingRaw = refreshed.find((candidate) => candidate.run_id === run.run_id);
+    if (!incomingRaw) {
+      return run;
+    }
+    const localEpoch = runEpochs[run.run_id] ?? 0;
+    const baseEpoch = baseEpochs[run.run_id] ?? 0;
+    if (localEpoch > baseEpoch) {
+      // A newer event/snapshot/command state arrived after this list request
+      // started; do not let the older response overwrite it.
+      return run;
+    }
+    const incoming = sanitizeIncomingRun(
+      incomingRaw,
+      excludedHosts[run.run_id] ?? [],
+    );
+    const merged = mergeAuthoritativeRun(run, incoming);
+    if (sameRunSummary(run, merged)) {
+      return run;
+    }
+    changed = true;
+    return merged;
+  });
+  for (const incomingRaw of refreshed) {
+    if (existing.some((run) => run.run_id === incomingRaw.run_id)) {
+      continue;
+    }
+    const localEpoch = runEpochs[incomingRaw.run_id] ?? 0;
+    const baseEpoch = baseEpochs[incomingRaw.run_id] ?? 0;
+    if (localEpoch > baseEpoch) {
+      // An event for this not-yet-known run arrived after the list request
+      // started; do not insert the older summary over that newer state.
+      continue;
+    }
+    changed = true;
+    next.push(
+      sanitizeIncomingRun(incomingRaw, excludedHosts[incomingRaw.run_id] ?? []),
+    );
+  }
+  return changed ? next : (existing as RunSummary[]);
+}
+
+function batchCounts(runs: readonly RunSummary[]): Pick<
+  BatchSummary,
+  | "total_runs"
+  | "active_runs"
+  | "queued_runs"
+  | "completed_runs"
+  | "failed_runs"
+> {
+  return {
+    total_runs: runs.length,
+    active_runs: runs.filter((run) => !isTerminalRunState(run.state)).length,
+    queued_runs: runs.filter((run) => run.state === "queued").length,
+    completed_runs: runs.filter(
+      (run) => run.state === "completed" || run.state === "completed_with_errors",
+    ).length,
+    failed_runs: runs.filter((run) => run.state === "failed").length,
+  };
+}
+
+function buildBatchSummary(
+  batchId: string,
+  runs: readonly RunSummary[],
+  globalConcurrency: number,
+  createdAt: string,
+): BatchSummary {
+  return {
+    batch_id: batchId,
+    created_at: createdAt,
+    global_concurrency: globalConcurrency,
+    ...batchCounts(runs),
+    runs: [...runs],
+  };
+}
+
+function syncBatchesWithRuns(
+  batches: Record<string, BatchSummary>,
+  runs: readonly RunSummary[],
+): Record<string, BatchSummary> {
+  const batchIds = Object.keys(batches);
+  if (batchIds.length === 0) {
+    return batches;
+  }
+  const runsById = new Map(runs.map((run) => [run.run_id, run]));
+  let changed = false;
+  const next: Record<string, BatchSummary> = { ...batches };
+  for (const batchId of batchIds) {
+    const batch = batches[batchId];
+    if (!batch) {
+      continue;
+    }
+    let batchChanged = false;
+    const memberRuns = batch.runs.map((run) => {
+      const updated = runsById.get(run.run_id);
+      if (updated && !sameRunSummary(run, updated)) {
+        batchChanged = true;
+        return updated;
+      }
+      return run;
+    });
+    if (batchChanged) {
+      changed = true;
+      next[batchId] = {
+        ...batch,
+        ...batchCounts(memberRuns),
+        runs: memberRuns,
+      };
+    }
+  }
+  return changed ? next : batches;
+}
+
+function deriveActiveBatchId(
+  batches: Record<string, BatchSummary>,
+  runs: readonly RunSummary[],
+  current: string | null,
+): string | null {
+  if (current) {
+    const cached = batches[current];
+    if (cached) {
+      if (cached.active_runs > 0) {
+        return current;
+      }
+    } else if (
+      runs.some(
+        (run) =>
+          run.batch_id === current && !isTerminalRunState(run.state),
+      )
+    ) {
+      return current;
+    }
+  }
+  const activeRun = runs.find(
+    (run) => !isTerminalRunState(run.state) && run.batch_id.length > 0,
+  );
+  return activeRun ? activeRun.batch_id : null;
+}
+
+function withoutBatchProgress(
+  progress: Record<string, BatchProgressEvent>,
+  batchId: string,
+): Record<string, BatchProgressEvent> {
+  if (!(batchId in progress)) {
+    return progress;
+  }
+  const next = { ...progress };
+  delete next[batchId];
+  return next;
+}
+
+function withoutWaiting(
+  waiting: Record<string, string>,
+  runId: string,
+): Record<string, string> {
+  if (!(runId in waiting)) {
+    return waiting;
+  }
+  const next = { ...waiting };
+  delete next[runId];
+  return next;
+}
+
+function withoutOutcome(
+  outcomes: Record<string, Record<string, VerificationOutcomeRecord>>,
+  runId: string,
+  host: string,
+): Record<string, Record<string, VerificationOutcomeRecord>> {
+  const forRun = outcomes[runId];
+  if (!forRun || !(host in forRun)) {
+    return outcomes;
+  }
+  const rest = { ...forRun };
+  delete rest[host];
+  const next = { ...outcomes };
+  if (Object.keys(rest).length === 0) {
+    delete next[runId];
+  } else {
+    next[runId] = rest;
+  }
+  return next;
+}
 
 function upsertById<T, K extends keyof T>(
   items: T[],
@@ -150,12 +575,7 @@ export function appStoreReducer(
         patternSetsError: null,
       };
     case "snapshot_loaded": {
-      const mergedRuns = [...action.runs];
-      for (const existingRun of state.runs) {
-        if (!mergedRuns.some((run) => run.run_id === existingRun.run_id)) {
-          mergedRuns.push(existingRun);
-        }
-      }
+      const mergedRuns = mergeRunLists(action.runs, state.runs);
       const patternSetsCurrent =
         action.patternSetsBaseRevision === state.patternSetsRevision;
       return {
@@ -173,6 +593,11 @@ export function appStoreReducer(
           ? action.patternSetsError
           : state.patternSetsError,
         runs: mergedRuns,
+        activeBatchId: deriveActiveBatchId(
+          state.batches,
+          mergedRuns,
+          state.activeBatchId,
+        ),
         loading: false,
         error: null,
       };
@@ -190,23 +615,105 @@ export function appStoreReducer(
         ? state
         : { ...state, subscriptionError: null, subscriptionRetained: false };
     case "event_received": {
+      if (
+        (action.event.type === "verification_required" ||
+          action.event.type === "verification_resolved") &&
+        (state.excludedHosts[action.event.run_id] ?? []).includes(
+          action.event.host,
+        )
+      ) {
+        // Exclusion is permanent for the run: late verification hints for the
+        // excluded host must not resurrect a row or banner.
+        return state;
+      }
       const applied = applyAppEvent(state, action.event);
       if (applied === state) {
         return state;
       }
+      let next = applied;
       if (action.event.type === "run_data_changed") {
         const runId = action.event.run_id;
-        const existing = state.runDataSeq[runId] ?? {};
+        const existing = next.runDataSeq[runId] ?? {};
         const nextKinds = { ...existing };
         for (const kind of action.event.kinds) {
           nextKinds[kind] = action.event.seq;
         }
-        return {
-          ...applied,
-          runDataSeq: { ...state.runDataSeq, [runId]: nextKinds },
+        next = {
+          ...next,
+          runDataSeq: { ...next.runDataSeq, [runId]: nextKinds },
         };
       }
-      return applied;
+      if (
+        action.event.type === "verification_required" ||
+        action.event.type === "verification_resolved" ||
+        action.event.type === "run_finished" ||
+        (action.event.type === "run_state_changed" &&
+          action.event.state !== "awaiting_verification")
+      ) {
+        const waiting = withoutWaiting(
+          next.verificationWaiting,
+          action.event.run_id,
+        );
+        if (waiting !== next.verificationWaiting) {
+          next = { ...next, verificationWaiting: waiting };
+        }
+      }
+      if (
+        action.event.type === "run_state_changed" ||
+        action.event.type === "run_progress" ||
+        action.event.type === "run_finished" ||
+        action.event.type === "verification_required" ||
+        action.event.type === "verification_resolved"
+      ) {
+        next = {
+          ...next,
+          runEpochs: bumpRunEpoch(next.runEpochs, action.event.run_id),
+        };
+      }
+      if (action.event.type === "run_finished") {
+        next = {
+          ...next,
+          runFinishedRevision: next.runFinishedRevision + 1,
+        };
+      }
+      if (action.event.type === "batch_progress") {
+        const batchId = action.event.batch_id;
+        const cached = next.batches[batchId];
+        const batches = cached
+          ? {
+              ...next.batches,
+              [batchId]: {
+                ...cached,
+                total_runs: action.event.total_runs,
+                active_runs: action.event.active_runs,
+                queued_runs: action.event.queued_runs,
+                completed_runs: action.event.completed_runs,
+                failed_runs: action.event.failed_runs,
+              },
+            }
+          : next.batches;
+        let activeBatchId = next.activeBatchId;
+        if (action.event.active_runs > 0) {
+          activeBatchId = batchId;
+        } else if (activeBatchId === batchId) {
+          activeBatchId = null;
+        }
+        const batchEpochs = {
+          ...next.batchEpochs,
+          [batchId]: (next.batchEpochs[batchId] ?? 0) + 1,
+        };
+        return { ...next, batches, activeBatchId, batchEpochs };
+      }
+      const batches = syncBatchesWithRuns(next.batches, next.runs);
+      const activeBatchId = deriveActiveBatchId(
+        batches,
+        next.runs,
+        next.activeBatchId,
+      );
+      if (batches !== next.batches || activeBatchId !== next.activeBatchId) {
+        next = { ...next, batches, activeBatchId };
+      }
+      return next;
     }
     case "site_saved":
       return {
@@ -267,11 +774,368 @@ export function appStoreReducer(
         patternSetsError: null,
         patternSetsRevision: state.patternSetsRevision + 1,
       };
-    case "run_snapshot_loaded":
+    case "run_snapshot_query_started": {
       return {
         ...state,
-        runs: upsertById(state.runs, "run_id", action.run),
+        runSnapshotQueryBases: {
+          ...state.runSnapshotQueryBases,
+          [action.requestId]: {
+            runId: action.runId,
+            epoch: state.runEpochs[action.runId] ?? 0,
+          },
+        },
       };
+    }
+    case "run_snapshot_query_failed": {
+      if (!(action.requestId in state.runSnapshotQueryBases)) {
+        return state;
+      }
+      const nextQueryBases = { ...state.runSnapshotQueryBases };
+      delete nextQueryBases[action.requestId];
+      return { ...state, runSnapshotQueryBases: nextQueryBases };
+    }
+    case "run_snapshot_loaded": {
+      const runId = action.run.run_id;
+      const requestId = action.requestId;
+      let nextQueryBases = state.runSnapshotQueryBases;
+      if (requestId !== undefined && requestId in nextQueryBases) {
+        nextQueryBases = { ...nextQueryBases };
+        delete nextQueryBases[requestId];
+      }
+      const queryBase =
+        requestId !== undefined
+          ? state.runSnapshotQueryBases[requestId]
+          : undefined;
+      const expectedEpoch =
+        action.baseEpoch ??
+        (queryBase && queryBase.runId === runId ? queryBase.epoch : undefined);
+      const currentEpoch = state.runEpochs[runId] ?? 0;
+      if (expectedEpoch !== undefined && currentEpoch > expectedEpoch) {
+        // A newer event or command state arrived after this get_run query
+        // started; ignore the stale snapshot instead of overwriting it.
+        return nextQueryBases === state.runSnapshotQueryBases
+          ? state
+          : { ...state, runSnapshotQueryBases: nextQueryBases };
+      }
+      const existingRun = state.runs.find(
+        (candidate) => candidate.run_id === runId,
+      );
+      const excluded = state.excludedHosts[runId] ?? [];
+      let run = sanitizeIncomingRun(action.run, excluded);
+      if (
+        existingRun &&
+        isTerminalRunState(existingRun.state) &&
+        !isTerminalRunState(run.state)
+      ) {
+        // Terminal states are final; never let a stale snapshot reopen a run.
+        run = existingRun;
+      }
+      const previousPendingHost =
+        existingRun?.pending_verification?.host ?? null;
+      const nextPendingHost = run.pending_verification?.host ?? null;
+      let verificationOutcomes = state.verificationOutcomes;
+      if (
+        previousPendingHost !== null &&
+        previousPendingHost !== nextPendingHost
+      ) {
+        // The authoritative snapshot no longer has this pending host (or it
+        // changed), so any failed/resolved status for it is stale.
+        verificationOutcomes = withoutOutcome(
+          verificationOutcomes,
+          runId,
+          previousPendingHost,
+        );
+      }
+      const waitingHost = state.verificationWaiting[runId];
+      const waitingStale =
+        waitingHost !== undefined &&
+        (waitingHost !== nextPendingHost ||
+          run.state !== "awaiting_verification");
+      const snapshotChanged =
+        !existingRun || !sameRunSummary(existingRun, run);
+      const nextRuns = snapshotChanged
+        ? upsertById(state.runs, "run_id", run)
+        : state.runs;
+      const batches = snapshotChanged
+        ? syncBatchesWithRuns(state.batches, nextRuns)
+        : state.batches;
+      const activeBatchId = deriveActiveBatchId(
+        batches,
+        nextRuns,
+        state.activeBatchId,
+      );
+      return {
+        ...state,
+        runs: nextRuns,
+        verificationOutcomes,
+        verificationWaiting: waitingStale
+          ? withoutWaiting(state.verificationWaiting, runId)
+          : state.verificationWaiting,
+        runEpochs: bumpRunEpoch(state.runEpochs, runId),
+        runSnapshotQueryBases: nextQueryBases,
+        batches,
+        activeBatchId,
+      };
+    }
+    case "batch_query_started": {
+      return {
+        ...state,
+        batchQueryBases: {
+          ...state.batchQueryBases,
+          [action.requestId]: {
+            batchId: action.batchId,
+            baseEpochs: state.runEpochs,
+            batchEpoch: state.batchEpochs[action.batchId] ?? 0,
+          },
+        },
+      };
+    }
+    case "batch_query_failed": {
+      if (!(action.requestId in state.batchQueryBases)) {
+        return state;
+      }
+      const nextQueryBases = { ...state.batchQueryBases };
+      delete nextQueryBases[action.requestId];
+      return { ...state, batchQueryBases: nextQueryBases };
+    }
+    case "batch_loaded": {
+      const batch = action.batch;
+      const batchId = batch.batch_id;
+      const requestId = action.requestId;
+      let nextQueryBases = state.batchQueryBases;
+      const queryBase =
+        requestId !== undefined
+          ? state.batchQueryBases[requestId]
+          : undefined;
+      if (requestId !== undefined && requestId in nextQueryBases) {
+        nextQueryBases = { ...nextQueryBases };
+        delete nextQueryBases[requestId];
+      }
+      const appliedGeneration = state.batchRefreshApplied[batchId] ?? 0;
+      if (requestId !== undefined && requestId <= appliedGeneration) {
+        return nextQueryBases === state.batchQueryBases
+          ? state
+          : { ...state, batchQueryBases: nextQueryBases };
+      }
+      const baseEpochs =
+        action.baseEpochs ??
+        (queryBase && queryBase.batchId === batchId
+          ? queryBase.baseEpochs
+          : undefined) ??
+        state.runEpochs;
+      const baseBatchEpoch =
+        action.baseBatchEpoch ??
+        (queryBase && queryBase.batchId === batchId
+          ? queryBase.batchEpoch
+          : undefined);
+      if (
+        baseBatchEpoch !== undefined &&
+        (state.batchEpochs[batchId] ?? 0) > baseBatchEpoch
+      ) {
+        // A newer batch_progress hint arrived after this get_batch query
+        // started; ignore the stale batch snapshot.
+        return nextQueryBases === state.batchQueryBases
+          ? state
+          : { ...state, batchQueryBases: nextQueryBases };
+      }
+      let runs = state.runs;
+      let runEpochs = state.runEpochs;
+      const memberRuns: RunSummary[] = [];
+      const existingBatch = state.batches[batchId];
+      for (const incomingRaw of batch.runs) {
+        const runId = incomingRaw.run_id;
+        const localEpoch = state.runEpochs[runId] ?? 0;
+        const baseEpoch = baseEpochs[runId] ?? 0;
+        if (localEpoch > baseEpoch) {
+          const existingRun =
+            runs.find((candidate) => candidate.run_id === runId) ??
+            existingBatch?.runs.find((candidate) => candidate.run_id === runId);
+          if (existingRun) {
+            memberRuns.push(existingRun);
+          }
+          continue;
+        }
+        const incoming = sanitizeIncomingRun(
+          incomingRaw,
+          state.excludedHosts[runId] ?? [],
+        );
+        const existing = runs.find(
+          (candidate) => candidate.run_id === runId,
+        );
+        if (existing) {
+          const merged = mergeAuthoritativeRun(existing, incoming);
+          if (!sameRunSummary(existing, merged)) {
+            runs = upsertById(runs, "run_id", merged);
+            runEpochs = bumpRunEpoch(runEpochs, runId);
+            memberRuns.push(merged);
+          } else {
+            memberRuns.push(existing);
+          }
+        } else {
+          runs = upsertById(runs, "run_id", incoming);
+          runEpochs = bumpRunEpoch(runEpochs, runId);
+          memberRuns.push(incoming);
+        }
+      }
+      const nextBatch: BatchSummary = {
+        ...batch,
+        ...batchCounts(memberRuns),
+        total_runs: memberRuns.length,
+        runs: memberRuns,
+      };
+      const batches = {
+        ...state.batches,
+        [batchId]: nextBatch,
+      };
+      let activeBatchId = state.activeBatchId;
+      if (action.activate === true || nextBatch.active_runs > 0) {
+        activeBatchId = batchId;
+      } else if (
+        activeBatchId === batchId &&
+        nextBatch.active_runs === 0
+      ) {
+        activeBatchId = null;
+      }
+      if (activeBatchId === null) {
+        activeBatchId = deriveActiveBatchId(batches, runs, null);
+      }
+      const nextApplied =
+        requestId !== undefined && requestId > appliedGeneration
+          ? requestId
+          : appliedGeneration;
+      const batchRefreshApplied =
+        requestId !== undefined
+          ? { ...state.batchRefreshApplied, [batchId]: nextApplied }
+          : state.batchRefreshApplied;
+      return {
+        ...state,
+        runs,
+        runEpochs,
+        batches,
+        activeBatchId,
+        batchProgress: withoutBatchProgress(state.batchProgress, batchId),
+        batchQueryBases: nextQueryBases,
+        batchRefreshApplied,
+      };
+    }
+    case "batch_started": {
+      const nextRuns = [...action.runs];
+      let runs = state.runs;
+      const persistedRuns: RunSummary[] = [];
+      for (const incomingRaw of nextRuns) {
+        const incoming = sanitizeIncomingRun(
+          incomingRaw,
+          state.excludedHosts[incomingRaw.run_id] ?? [],
+        );
+        const existing = runs.find(
+          (candidate) => candidate.run_id === incoming.run_id,
+        );
+        if (existing) {
+          const merged = mergeAuthoritativeRun(existing, incoming);
+          persistedRuns.push(merged);
+          if (!sameRunSummary(existing, merged)) {
+            runs = upsertById(runs, "run_id", merged);
+          }
+        } else {
+          persistedRuns.push(incoming);
+          runs = upsertById(runs, "run_id", incoming);
+        }
+      }
+      const batch = buildBatchSummary(
+        action.batchId,
+        persistedRuns,
+        action.globalConcurrency,
+        persistedRuns[0]?.created_at ?? "",
+      );
+      const batches = {
+        ...state.batches,
+        [batch.batch_id]: batch,
+      };
+      return {
+        ...state,
+        runs,
+        batches,
+        activeBatchId: action.batchId,
+        batchProgress: withoutBatchProgress(
+          state.batchProgress,
+          action.batchId,
+        ),
+        settings: state.settings
+          ? {
+              ...state.settings,
+              global_concurrency: action.globalConcurrency,
+            }
+          : state.settings,
+      };
+    }
+    case "runs_refresh_started": {
+      return {
+        ...state,
+        runsRefreshBaseEpochs: {
+          ...state.runsRefreshBaseEpochs,
+          [action.requestId]: state.runEpochs,
+        },
+      };
+    }
+    case "runs_refresh_failed": {
+      if (!(action.requestId in state.runsRefreshBaseEpochs)) {
+        return state;
+      }
+      const nextBaseEpochs = { ...state.runsRefreshBaseEpochs };
+      delete nextBaseEpochs[action.requestId];
+      return { ...state, runsRefreshBaseEpochs: nextBaseEpochs };
+    }
+    case "runs_refreshed": {
+      const requestId = action.requestId;
+      let nextBaseEpochs = state.runsRefreshBaseEpochs;
+      if (requestId !== undefined && requestId in nextBaseEpochs) {
+        nextBaseEpochs = { ...nextBaseEpochs };
+        delete nextBaseEpochs[requestId];
+      }
+      if (requestId !== undefined && requestId <= state.runsRefreshApplied) {
+        return nextBaseEpochs === state.runsRefreshBaseEpochs
+          ? state
+          : { ...state, runsRefreshBaseEpochs: nextBaseEpochs };
+      }
+      const baseEpochs =
+        action.baseEpochs ??
+        (requestId !== undefined
+          ? state.runsRefreshBaseEpochs[requestId]
+          : undefined) ??
+        state.runEpochs;
+      const runs = mergeRefreshedRuns(
+        state.runs,
+        action.runs,
+        state.excludedHosts,
+        state.runEpochs,
+        baseEpochs,
+      );
+      const nextApplied =
+        requestId !== undefined && requestId > state.runsRefreshApplied
+          ? requestId
+          : state.runsRefreshApplied;
+      if (
+        runs === state.runs &&
+        nextApplied === state.runsRefreshApplied &&
+        nextBaseEpochs === state.runsRefreshBaseEpochs
+      ) {
+        return state;
+      }
+      const batches = syncBatchesWithRuns(state.batches, runs);
+      const activeBatchId = deriveActiveBatchId(
+        batches,
+        runs,
+        state.activeBatchId,
+      );
+      return {
+        ...state,
+        runs,
+        runsRefreshApplied: nextApplied,
+        runsRefreshBaseEpochs: nextBaseEpochs,
+        batches,
+        activeBatchId,
+      };
+    }
     case "run_config_loaded":
       return {
         ...state,
@@ -308,7 +1172,65 @@ export function appStoreReducer(
         }
         return run;
       });
-      return changed ? { ...state, runs } : state;
+      const verificationOutcomes = withoutOutcome(
+        state.verificationOutcomes,
+        action.runId,
+        action.host,
+      );
+      const outcomesChanged = verificationOutcomes !== state.verificationOutcomes;
+      const waitingHost = state.verificationWaiting[action.runId];
+      const waitingChanged = waitingHost === action.host;
+      const excluded = state.excludedHosts[action.runId] ?? [];
+      const hostAlreadyExcluded = excluded.includes(action.host);
+      if (!changed && !outcomesChanged && !waitingChanged && hostAlreadyExcluded) {
+        return state;
+      }
+      const nextRuns = changed ? runs : state.runs;
+      return {
+        ...state,
+        runs: nextRuns,
+        verificationOutcomes,
+        verificationWaiting: waitingChanged
+          ? withoutWaiting(state.verificationWaiting, action.runId)
+          : state.verificationWaiting,
+        excludedHosts: hostAlreadyExcluded
+          ? state.excludedHosts
+          : {
+              ...state.excludedHosts,
+              [action.runId]: [...excluded, action.host],
+            },
+        runEpochs: bumpRunEpoch(state.runEpochs, action.runId),
+        batches: changed
+          ? syncBatchesWithRuns(state.batches, nextRuns)
+          : state.batches,
+      };
+    }
+    case "verification_waiting_started":
+      return {
+        ...state,
+        verificationWaiting: {
+          ...state.verificationWaiting,
+          [action.runId]: action.host,
+        },
+      };
+    case "verification_waiting_cleared": {
+      const verificationWaiting = withoutWaiting(
+        state.verificationWaiting,
+        action.runId,
+      );
+      return verificationWaiting === state.verificationWaiting
+        ? state
+        : { ...state, verificationWaiting };
+    }
+    case "verification_outcome_cleared": {
+      const verificationOutcomes = withoutOutcome(
+        state.verificationOutcomes,
+        action.runId,
+        action.host,
+      );
+      return verificationOutcomes === state.verificationOutcomes
+        ? state
+        : { ...state, verificationOutcomes };
     }
   }
 }
@@ -370,6 +1292,7 @@ interface AppStoreContextValue {
   state: AppStoreState;
   dispatch: React.Dispatch<AppStoreAction>;
   resubscribeEvents: () => Promise<void>;
+  refreshRuns: () => Promise<void>;
 }
 
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
@@ -382,6 +1305,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const nextGenerationRef = useRef(0);
   const acceptedGenerationRef = useRef(0);
   const mountedRef = useRef(true);
+  const refreshGenerationRef = useRef(0);
 
   const subscribe = useCallback(async () => {
     const generation = ++nextGenerationRef.current;
@@ -423,7 +1347,36 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [api]);
 
-  const resubscribeEvents = useCallback(() => subscribe(), [subscribe]);
+  const refreshRuns = useCallback(async () => {
+    const requestId = ++refreshGenerationRef.current;
+    // The reducer captures the epoch baseline in dispatch order, so events
+    // applied before the request cannot be overwritten by its response.
+    dispatch({ type: "runs_refresh_started", requestId });
+    try {
+      const page = await api.listRuns();
+      if (mountedRef.current) {
+        dispatch({
+          type: "runs_refreshed",
+          runs: page.items,
+          requestId,
+        });
+      }
+    } catch {
+      // list_runs is optional until the Stage 4 client lands; keep the
+      // existing snapshot/event state when a refresh fails.
+      if (mountedRef.current) {
+        dispatch({ type: "runs_refresh_failed", requestId });
+      }
+    }
+  }, [api]);
+
+  const resubscribeEvents = useCallback(async () => {
+    await subscribe();
+    // Re-query authoritative run summaries to rebuild pending verification
+    // state after resubscribe; list_runs failures stay non-fatal like the
+    // initial optional Stage 4 load.
+    await refreshRuns();
+  }, [subscribe, refreshRuns]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -477,8 +1430,8 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   }, [api, subscribe]);
 
   const value = useMemo(
-    () => ({ state, dispatch, resubscribeEvents }),
-    [state, resubscribeEvents],
+    () => ({ state, dispatch, resubscribeEvents, refreshRuns }),
+    [state, resubscribeEvents, refreshRuns],
   );
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;
