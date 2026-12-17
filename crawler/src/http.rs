@@ -246,7 +246,7 @@ pub enum AttemptOutcome {
     },
     /// Retryable failure (status, timeout, network, truncated body).
     Retryable(RetryableFailure),
-    /// Challenge or login signal for the later session/verification flow.
+    /// Challenge or login signal consumed by the session verification flow.
     Challenge(ChallengeSignal),
     /// Non-retryable failure.
     Failure(FetchFailure),

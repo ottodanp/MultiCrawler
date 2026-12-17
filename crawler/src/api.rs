@@ -1,8 +1,7 @@
 //! Frozen `Crawler Crate API (v1)` surface and query DTOs.
 //!
-//! Entry points whose behavior arrives in later stages (run resume, pause, and
-//! the remaining Stage 4 concurrency/recovery controls) validate their inputs
-//! and return a typed [`CrawlError::NotImplemented`] until wired.
+//! Types are Tauri-independent and the entry points are wired to the SQLite
+//! store, supervisor, and read-only query paths described in the crate README.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
