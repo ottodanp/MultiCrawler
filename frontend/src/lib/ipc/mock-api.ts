@@ -454,6 +454,7 @@ export class MockApi implements MultiCrawlerApi {
         run.progress = clone(event.progress);
         run.pause_reason = null;
         run.pending_verification = null;
+        run.finished_at ??= FIXTURE_UPDATED_AT;
         return;
       }
       case "verification_required": {

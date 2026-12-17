@@ -17,7 +17,11 @@ import type {
   RunSummary,
   VerificationOutcome,
 } from "@/lib/ipc/types";
-import { describeError, useAppStore } from "@/lib/store/app-store";
+import {
+  describeError,
+  nextRunSnapshotRequestId,
+  useAppStore,
+} from "@/lib/store/app-store";
 
 export interface VerificationOutcomeMeta {
   title: string;
@@ -98,10 +102,21 @@ function VerificationRow({
   const busy = busyAction !== null;
 
   async function resyncRun() {
+    const requestId = nextRunSnapshotRequestId();
+    dispatch({
+      type: "run_snapshot_query_started",
+      requestId,
+      runId: run.run_id,
+    });
     try {
       const latest = await api.getRun(run.run_id);
-      dispatch({ type: "run_snapshot_loaded", run: latest });
+      if (!mountedRef.current) {
+        dispatch({ type: "run_snapshot_query_failed", requestId });
+        return;
+      }
+      dispatch({ type: "run_snapshot_loaded", run: latest, requestId });
     } catch (caught: unknown) {
+      dispatch({ type: "run_snapshot_query_failed", requestId });
       if (mountedRef.current) {
         setCommandError(
           `Verification command completed, but the run could not be refreshed: ${describeError(caught)}`,
@@ -274,7 +289,7 @@ function VerificationRow({
           label="Open browser and verify"
           aria-label="Open browser and verify"
           loading={busyAction === "begin"}
-          disabled={busy || waiting}
+          disabled={busy || waiting || paused}
           onClick={handleOpenBrowser}
         />
         <Button
@@ -284,7 +299,7 @@ function VerificationRow({
           label="I've finished"
           aria-label="I've finished"
           loading={busyAction === "complete"}
-          disabled={busy}
+          disabled={busy || paused}
           onClick={handleFinished}
         />
         <Button
@@ -294,7 +309,7 @@ function VerificationRow({
           label="Skip this host"
           aria-label="Skip this host"
           loading={busyAction === "skip"}
-          disabled={busy}
+          disabled={busy || paused}
           onClick={handleSkip}
         />
         <Button

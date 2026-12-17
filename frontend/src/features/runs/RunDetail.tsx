@@ -21,7 +21,11 @@ import {
   type Route,
   type RunTab,
 } from "@/lib/routing/hash-route";
-import { describeError, useAppStore } from "@/lib/store/app-store";
+import {
+  describeError,
+  nextRunSnapshotRequestId,
+  useAppStore,
+} from "@/lib/store/app-store";
 import { combineLogEntries, isTerminalRunState } from "@/lib/store/event-reducer";
 import { CancelRunDialog } from "./CancelRunDialog";
 import { FilesTab } from "./FilesTab";
@@ -151,19 +155,34 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
 
   useEffect(() => {
     let cancelled = false;
+    let activeSnapshotRequestId: number | null = null;
     (async () => {
       try {
         // Resubscribe (and refresh authoritative run summaries) before the
         // run snapshot so pending_verification from get_run is not overwritten
         // by an older list_runs response.
         await resubscribeEvents();
+        if (cancelled) {
+          return;
+        }
+        const requestId = nextRunSnapshotRequestId();
+        activeSnapshotRequestId = requestId;
+        dispatch({ type: "run_snapshot_query_started", requestId, runId });
         const run = await api.getRun(runId);
         if (cancelled) {
           return;
         }
-        dispatch({ type: "run_snapshot_loaded", run });
+        activeSnapshotRequestId = null;
+        dispatch({ type: "run_snapshot_loaded", run, requestId });
         setLoadError(null);
       } catch (caught: unknown) {
+        if (activeSnapshotRequestId !== null) {
+          dispatch({
+            type: "run_snapshot_query_failed",
+            requestId: activeSnapshotRequestId,
+          });
+          activeSnapshotRequestId = null;
+        }
         if (cancelled) {
           return;
         }
@@ -172,6 +191,13 @@ export function RunDetail({ runId, tab, navigate }: RunDetailProps) {
     })();
     return () => {
       cancelled = true;
+      if (activeSnapshotRequestId !== null) {
+        dispatch({
+          type: "run_snapshot_query_failed",
+          requestId: activeSnapshotRequestId,
+        });
+        activeSnapshotRequestId = null;
+      }
     };
   }, [api, dispatch, resubscribeEvents, runId, reloadToken]);
 

@@ -212,6 +212,12 @@ function CookieImportFieldInner({
   const controlsDisabled =
     disabled || siteId === null || statusUnavailable;
   const saveLabel = status?.cookie_header_present ? "Replace cookie" : "Save cookie";
+  const inputDescription =
+    siteId === null
+      ? "Available after the site is saved; the field never shows a stored value."
+      : statusUnavailable
+        ? "Session status is unavailable; retry loading status before importing or clearing a cookie header."
+        : "Paste the Cookie header value for this site's start host. The field starts empty and clears after saving.";
 
   function handleRetryStatus() {
     if (siteId === null) {
@@ -293,11 +299,7 @@ function CookieImportFieldInner({
         }}
         error={Boolean(error)}
         errorMessage={error ?? undefined}
-        description={
-          controlsDisabled
-            ? "Available after the site is saved; the field never shows a stored value."
-            : "Paste the Cookie header value for this site's start host. The field starts empty and clears after saving."
-        }
+        description={inputDescription}
       />
 
       <Row gap="8" wrap vertical="center">

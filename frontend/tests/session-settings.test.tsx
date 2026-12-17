@@ -354,6 +354,12 @@ describe("Session settings", () => {
       await screen.findByText("Could not load session status"),
     ).toBeTruthy();
     expect(screen.getByText("session db offline")).toBeTruthy();
+    expect(
+      screen.getByText(/Session status is unavailable; retry loading status/),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText(/Available after the site is saved/),
+    ).toBeNull();
     const cookieField = screen.getByLabelText("Cookie header") as HTMLInputElement;
     expect(cookieField.disabled).toBe(true);
     const save = screen.getByRole("button", {

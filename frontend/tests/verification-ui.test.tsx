@@ -452,16 +452,20 @@ describe("Verification UI", () => {
     expect(
       within(dialog).getByText(/Run paused while verification is pending/),
     ).toBeTruthy();
+    for (const name of [
+      "Open browser and verify",
+      "I've finished",
+      "Skip this host",
+      "Pause",
+    ]) {
+      expect(
+        (within(dialog).getByRole("button", { name }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    }
     expect(
-      (within(dialog).getByRole("button", { name: "Pause" }) as HTMLButtonElement)
+      (within(dialog).getByRole("button", { name: "Cancel run" }) as HTMLButtonElement)
         .disabled,
-    ).toBe(true);
-    expect(
-      (
-        within(dialog).getByRole("button", {
-          name: "Open browser and verify",
-        }) as HTMLButtonElement
-      ).disabled,
     ).toBe(false);
 
     const stored = await api.getRun(fixtureRunIds.primary);
@@ -1032,4 +1036,56 @@ describe("Verification UI", () => {
       expect(stored.state).toBe("running");
     },
   );
+
+  it("ignores a stale RunDetail getRun response that resolves after verification_required", async () => {
+    const api = new MockApi();
+    const originalGetRun = api.getRun.bind(api);
+    let resolveInitialGetRun!: (run: RunSummary) => void;
+    let initialGetRun = true;
+    vi.spyOn(api, "getRun").mockImplementation((runId) => {
+      if (initialGetRun) {
+        initialGetRun = false;
+        return new Promise<RunSummary>((resolve) => {
+          resolveInitialGetRun = resolve;
+        });
+      }
+      return originalGetRun(runId);
+    });
+    renderAppAt(api, `#/runs/${fixtureRunIds.primary}/overview`);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Run details" }),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(initialGetRun).toBe(false);
+    });
+
+    act(() => {
+      api.emit({
+        type: "verification_required",
+        run_id: fixtureRunIds.primary,
+        seq: 20,
+        host: defaultPending.host,
+        origin: defaultPending.origin,
+        attempt: defaultPending.attempt,
+        reason: defaultPending.reason,
+      });
+    });
+    expect(
+      await screen.findByText("Verification pending: login.example.test"),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveInitialGetRun({
+        ...structuredClone(fixtureRunSummary),
+        state: "running",
+        pending_verification: null,
+      });
+    });
+    expect(
+      screen.queryByText("Verification pending: login.example.test"),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Verification: 1 pending" }),
+    ).toBeTruthy();
+  });
 });

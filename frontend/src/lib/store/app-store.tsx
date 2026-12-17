@@ -64,6 +64,8 @@ export interface AppStoreState extends EventReducerState {
   runsRefreshApplied: number;
   /** Per-request epoch baselines captured when a list_runs refresh starts. */
   runsRefreshBaseEpochs: Record<number, Record<string, number>>;
+  /** Per-query run epoch baselines captured when a get_run snapshot starts. */
+  runSnapshotQueryBases: Record<number, { runId: string; epoch: number }>;
   /** Bounded live ring of `run_log` event entries (newest 500). */
   runLogs: Record<string, LogEntry[]>;
   /** Entries fetched explicitly through `list_run_logs`, including older pages. */
@@ -72,6 +74,14 @@ export interface AppStoreState extends EventReducerState {
   runLogsLoaded: Record<string, boolean>;
   runConfigs: Record<string, RunConfigSnapshot>;
   runDataSeq: Record<string, Partial<Record<DataKind, number>>>;
+}
+
+let runSnapshotRequestSequence = 0;
+
+/** Monotonic request id used to fence query-origin get_run snapshots. */
+export function nextRunSnapshotRequestId(): number {
+  runSnapshotRequestSequence += 1;
+  return runSnapshotRequestSequence;
 }
 
 export const initialAppStoreState: AppStoreState = {
@@ -96,6 +106,7 @@ export const initialAppStoreState: AppStoreState = {
   runEpochs: {},
   runsRefreshApplied: 0,
   runsRefreshBaseEpochs: {},
+  runSnapshotQueryBases: {},
   runLogs: {},
   runFetchedLogs: {},
   runLogCursors: {},
@@ -135,7 +146,15 @@ export type AppStoreAction =
     }
   | { type: "pattern_set_saved"; patternSet: PatternSet }
   | { type: "pattern_set_deleted"; patternSetId: string }
-  | { type: "run_snapshot_loaded"; run: RunSummary }
+  | {
+      type: "run_snapshot_loaded";
+      run: RunSummary;
+      /** Query-origin fencing: omit for command-origin snapshots. */
+      requestId?: number;
+      baseEpoch?: number;
+    }
+  | { type: "run_snapshot_query_started"; requestId: number; runId: string }
+  | { type: "run_snapshot_query_failed"; requestId: number }
   | { type: "runs_refresh_started"; requestId: number }
   | { type: "runs_refresh_failed"; requestId: number }
   | {
@@ -265,7 +284,14 @@ function mergeAuthoritativeRun(
   incoming: RunSummary,
 ): RunSummary {
   if (isTerminalRunState(existing.state)) {
-    return existing;
+    if (!isTerminalRunState(incoming.state)) {
+      return existing;
+    }
+    // Both are terminal: accept refreshed terminal metadata, but pending is
+    // still never allowed on a terminal run.
+    return incoming.pending_verification === null
+      ? incoming
+      : { ...incoming, pending_verification: null };
   }
   if (isTerminalRunState(incoming.state)) {
     return incoming.pending_verification === null
@@ -313,6 +339,13 @@ function mergeRefreshedRuns(
   });
   for (const incomingRaw of refreshed) {
     if (existing.some((run) => run.run_id === incomingRaw.run_id)) {
+      continue;
+    }
+    const localEpoch = runEpochs[incomingRaw.run_id] ?? 0;
+    const baseEpoch = baseEpochs[incomingRaw.run_id] ?? 0;
+    if (localEpoch > baseEpoch) {
+      // An event for this not-yet-known run arrived after the list request
+      // started; do not insert the older summary over that newer state.
       continue;
     }
     changed = true;
@@ -533,8 +566,49 @@ export function appStoreReducer(
         patternSetsError: null,
         patternSetsRevision: state.patternSetsRevision + 1,
       };
+    case "run_snapshot_query_started": {
+      return {
+        ...state,
+        runSnapshotQueryBases: {
+          ...state.runSnapshotQueryBases,
+          [action.requestId]: {
+            runId: action.runId,
+            epoch: state.runEpochs[action.runId] ?? 0,
+          },
+        },
+      };
+    }
+    case "run_snapshot_query_failed": {
+      if (!(action.requestId in state.runSnapshotQueryBases)) {
+        return state;
+      }
+      const nextQueryBases = { ...state.runSnapshotQueryBases };
+      delete nextQueryBases[action.requestId];
+      return { ...state, runSnapshotQueryBases: nextQueryBases };
+    }
     case "run_snapshot_loaded": {
       const runId = action.run.run_id;
+      const requestId = action.requestId;
+      let nextQueryBases = state.runSnapshotQueryBases;
+      if (requestId !== undefined && requestId in nextQueryBases) {
+        nextQueryBases = { ...nextQueryBases };
+        delete nextQueryBases[requestId];
+      }
+      const queryBase =
+        requestId !== undefined
+          ? state.runSnapshotQueryBases[requestId]
+          : undefined;
+      const expectedEpoch =
+        action.baseEpoch ??
+        (queryBase && queryBase.runId === runId ? queryBase.epoch : undefined);
+      const currentEpoch = state.runEpochs[runId] ?? 0;
+      if (expectedEpoch !== undefined && currentEpoch > expectedEpoch) {
+        // A newer event or command state arrived after this get_run query
+        // started; ignore the stale snapshot instead of overwriting it.
+        return nextQueryBases === state.runSnapshotQueryBases
+          ? state
+          : { ...state, runSnapshotQueryBases: nextQueryBases };
+      }
       const existingRun = state.runs.find(
         (candidate) => candidate.run_id === runId,
       );
@@ -580,6 +654,7 @@ export function appStoreReducer(
           ? withoutWaiting(state.verificationWaiting, runId)
           : state.verificationWaiting,
         runEpochs: bumpRunEpoch(state.runEpochs, runId),
+        runSnapshotQueryBases: nextQueryBases,
       };
     }
     case "runs_refresh_started": {

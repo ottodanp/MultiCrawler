@@ -27,6 +27,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import { API_METHODS, COMMAND_NAMES } from "@/lib/ipc/api";
 import {
+  FIXTURE_UPDATED_AT,
   FIXTURE_XSS_NAME,
   fixtureAppInfo,
   fixtureAppSettings,
@@ -1071,6 +1072,7 @@ describe("MockApi", () => {
     expect(finished.output_dir).toBe("C:\\Runs\\failed");
     expect(finished.pause_reason).toBeNull();
     expect(finished.pending_verification).toBeNull();
+    expect(finished.finished_at).toBe(FIXTURE_UPDATED_AT);
     expect(finished.progress).toEqual(finishedProgress);
     expect(
       (await api.listRuns({ state: "failed" })).items.some(

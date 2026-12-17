@@ -1142,6 +1142,289 @@ describe("AppStore Stage 4 verification state", () => {
         ?.pending_verification?.host,
     ).toBe(otherPending.host);
   });
+
+  it("ignores a query-origin getRun snapshot that resolves after verification_required", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "run_snapshot_query_started",
+      requestId: 1,
+      runId,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: runId,
+        seq: 1,
+        ...pendingLogin,
+      },
+    });
+    const epochAfterEvent = state.runEpochs[runId];
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      requestId: 1,
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "running",
+        pending_verification: null,
+      },
+    });
+    expect(
+      state.runs.find((candidate) => candidate.run_id === runId)
+        ?.pending_verification?.host,
+    ).toBe(pendingLogin.host);
+    expect(state.runEpochs[runId]).toBe(epochAfterEvent);
+    expect(state.runSnapshotQueryBases[1]).toBeUndefined();
+  });
+
+  it("ignores a query-origin getRun snapshot that resolves after verification_resolved(failed)", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: runId,
+        seq: 1,
+        ...pendingLogin,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_query_started",
+      requestId: 2,
+      runId,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_resolved",
+        run_id: runId,
+        seq: 2,
+        host: pendingLogin.host,
+        outcome: "failed",
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "verification_waiting_started",
+      runId,
+      host: pendingLogin.host,
+    });
+    const epochAfterEvents = state.runEpochs[runId];
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      requestId: 2,
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "running",
+        pending_verification: null,
+      },
+    });
+    const run = state.runs.find((candidate) => candidate.run_id === runId);
+    expect(run?.pending_verification?.host).toBe(pendingLogin.host);
+    expect(state.verificationOutcomes[runId]?.[pendingLogin.host]?.outcome).toBe(
+      "failed",
+    );
+    expect(state.verificationWaiting[runId]).toBe(pendingLogin.host);
+    expect(state.runEpochs[runId]).toBe(epochAfterEvents);
+  });
+
+  it("ignores a query-origin getRun snapshot that resolves after run_state_changed", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "run_snapshot_query_started",
+      requestId: 3,
+      runId,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_state_changed",
+        run_id: runId,
+        seq: 5,
+        state: "paused",
+        at: "2026-01-15T12:20:00.000Z",
+        pause_reason: "user",
+        error_summary: null,
+      },
+    });
+    const epochAfterEvent = state.runEpochs[runId];
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      requestId: 3,
+      run: structuredClone(fixtureRunSummary),
+    });
+    const run = state.runs.find((candidate) => candidate.run_id === runId);
+    expect(run?.state).toBe("paused");
+    expect(run?.pause_reason).toBe("user");
+    expect(state.runEpochs[runId]).toBe(epochAfterEvent);
+  });
+
+  it("applies normal query-origin snapshots and cleans up failed query baselines", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "run_snapshot_query_started",
+      requestId: 4,
+      runId,
+    });
+    expect(state.runSnapshotQueryBases[4]).toEqual({ runId, epoch: 0 });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_query_failed",
+      requestId: 4,
+    });
+    expect(state.runSnapshotQueryBases[4]).toBeUndefined();
+
+    state = appStoreReducer(state, {
+      type: "run_snapshot_query_started",
+      requestId: 5,
+      runId,
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      requestId: 5,
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "awaiting_verification",
+        progress: { ...structuredClone(fixtureRunProgress), done: 77 },
+        pending_verification: pendingLogin,
+      },
+    });
+    const run = state.runs.find((candidate) => candidate.run_id === runId);
+    expect(run?.state).toBe("awaiting_verification");
+    expect(run?.progress.done).toBe(77);
+    expect(run?.pending_verification?.host).toBe(pendingLogin.host);
+    expect(state.runSnapshotQueryBases[5]).toBeUndefined();
+    expect(state.runEpochs[runId]).toBe(1);
+  });
+
+  it("keeps command-origin snapshots authoritative without query fencing", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_state_changed",
+        run_id: runId,
+        seq: 5,
+        state: "paused",
+        at: "2026-01-15T12:20:00.000Z",
+        pause_reason: "user",
+        error_summary: null,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "run_snapshot_loaded",
+      run: {
+        ...structuredClone(fixtureRunSummary),
+        state: "completed",
+        output_dir: "C:\\Runs\\command-finished",
+        progress: { ...structuredClone(fixtureRunProgress), done: 88 },
+        pending_verification: pendingLogin,
+      },
+    });
+    const run = state.runs.find((candidate) => candidate.run_id === runId);
+    expect(run?.state).toBe("completed");
+    expect(run?.output_dir).toBe("C:\\Runs\\command-finished");
+    expect(run?.progress.done).toBe(88);
+    expect(run?.pending_verification).toBeNull();
+    expect(state.runEpochs[runId]).toBe(2);
+  });
+
+  it("does not insert a stale list_runs summary over an event for an unknown run", () => {
+    const unknownRunId = "0193f0c0-0000-7000-8000-000000000297";
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "runs_refresh_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "verification_required",
+        run_id: unknownRunId,
+        seq: 1,
+        ...pendingLogin,
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "runs_refreshed",
+      requestId: 1,
+      runs: [
+        {
+          ...structuredClone(fixtureRunSummary),
+          run_id: unknownRunId,
+          state: "running",
+          pending_verification: null,
+        },
+      ],
+    });
+    expect(
+      state.runs.some((candidate) => candidate.run_id === unknownRunId),
+    ).toBe(false);
+
+    state = appStoreReducer(state, {
+      type: "runs_refresh_started",
+      requestId: 2,
+    });
+    state = appStoreReducer(state, {
+      type: "runs_refreshed",
+      requestId: 2,
+      runs: [
+        {
+          ...structuredClone(fixtureRunSummary),
+          run_id: unknownRunId,
+          state: "awaiting_verification",
+          pending_verification: pendingLogin,
+        },
+      ],
+    });
+    expect(
+      state.runs.find((candidate) => candidate.run_id === unknownRunId)
+        ?.pending_verification?.host,
+    ).toBe(pendingLogin.host);
+  });
+
+  it("refreshes terminal metadata from terminal list_runs without allowing pending", () => {
+    const runId = fixtureRunSummary.run_id;
+    let state = stateWithPrimaryRun();
+    state = appStoreReducer(state, {
+      type: "event_received",
+      event: {
+        type: "run_finished",
+        run_id: runId,
+        seq: 7,
+        state: "completed",
+        output_dir: "C:\\Runs\\first",
+        progress: { ...structuredClone(fixtureRunProgress), done: 40 },
+      },
+    });
+    state = appStoreReducer(state, {
+      type: "runs_refresh_started",
+      requestId: 1,
+    });
+    state = appStoreReducer(state, {
+      type: "runs_refreshed",
+      requestId: 1,
+      runs: [
+        {
+          ...structuredClone(fixtureRunSummary),
+          state: "completed_with_errors",
+          output_dir: "C:\\Runs\\final",
+          finished_at: "2026-01-15T12:45:00.000Z",
+          progress: { ...structuredClone(fixtureRunProgress), done: 50 },
+          pending_verification: pendingLogin,
+        },
+      ],
+    });
+    const run = state.runs.find((candidate) => candidate.run_id === runId);
+    expect(run?.state).toBe("completed_with_errors");
+    expect(run?.output_dir).toBe("C:\\Runs\\final");
+    expect(run?.finished_at).toBe("2026-01-15T12:45:00.000Z");
+    expect(run?.progress.done).toBe(50);
+    expect(run?.pending_verification).toBeNull();
+  });
 });
 
 describe("describeError", () => {
