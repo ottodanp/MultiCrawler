@@ -32,6 +32,9 @@ function makeRun(overrides: Partial<RunSummary> = {}): RunSummary {
       excluded: 0,
       pages_per_second: null,
       active_hosts: 0,
+      in_flight_requests: 0,
+      downloaded_bytes: 0,
+      uploaded_bytes: 0,
     },
     pending_verification: null,
     ...overrides,
@@ -122,6 +125,9 @@ describe("event reducer", () => {
       excluded: 0,
       pages_per_second: 4.5,
       active_hosts: 2,
+      in_flight_requests: 0,
+      downloaded_bytes: 0,
+      uploaded_bytes: 0,
     });
     expect(state.runSeq[run.run_id]).toBe(2);
 
@@ -140,6 +146,9 @@ describe("event reducer", () => {
         excluded: 0,
         pages_per_second: null,
         active_hosts: 2,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
       },
     });
     expect(state.runs[0]?.state).toBe("completed");
@@ -147,6 +156,31 @@ describe("event reducer", () => {
     expect(state.runs[0]?.progress.done).toBe(12);
     expect(state.runs[0]?.pending_verification).toBeNull();
     expect(state.runSeq[run.run_id]).toBe(3);
+  });
+
+  it("applies RunProgress telemetry fields and preserves them when an event omits them", () => {
+    const run = makeRun();
+    let state = makeState(run);
+    state = applyAppEvent(
+      state,
+      progress(run.run_id, 1, {
+        in_flight_requests: 4,
+        downloaded_bytes: 4096,
+        uploaded_bytes: 256,
+      }),
+    );
+    expect(state.runs[0]?.progress).toMatchObject({
+      in_flight_requests: 4,
+      downloaded_bytes: 4096,
+      uploaded_bytes: 256,
+    });
+    state = applyAppEvent(state, progress(run.run_id, 2, { done: 9 }));
+    expect(state.runs[0]?.progress).toMatchObject({
+      done: 9,
+      in_flight_requests: 4,
+      downloaded_bytes: 4096,
+      uploaded_bytes: 256,
+    });
   });
 
   it("discards run-scoped events whose seq is not greater than the highest applied seq", () => {

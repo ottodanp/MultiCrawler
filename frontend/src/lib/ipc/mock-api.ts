@@ -209,6 +209,9 @@ function completedRunFixture(): RunSummary {
       excluded: 1,
       pages_per_second: null,
       active_hosts: 2,
+      in_flight_requests: 0,
+      downloaded_bytes: 0,
+      uploaded_bytes: 0,
     },
   };
 }
@@ -382,6 +385,9 @@ export class MockApi implements MultiCrawlerApi {
         excluded: 0,
         pages_per_second: null,
         active_hosts: 1,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
       },
       pending_verification: null,
     };
@@ -490,6 +496,18 @@ export class MockApi implements MultiCrawlerApi {
               ? event.pages_per_second
               : run.progress.pages_per_second,
           active_hosts: event.active_hosts,
+          in_flight_requests:
+            event.in_flight_requests !== undefined
+              ? event.in_flight_requests
+              : run.progress.in_flight_requests,
+          downloaded_bytes:
+            event.downloaded_bytes !== undefined
+              ? event.downloaded_bytes
+              : run.progress.downloaded_bytes,
+          uploaded_bytes:
+            event.uploaded_bytes !== undefined
+              ? event.uploaded_bytes
+              : run.progress.uploaded_bytes,
         };
         return;
       }

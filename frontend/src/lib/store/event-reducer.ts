@@ -230,6 +230,18 @@ export function applyAppEvent<S extends EventReducerState>(
               ? event.pages_per_second
               : run.progress.pages_per_second,
           active_hosts: event.active_hosts,
+          in_flight_requests:
+            event.in_flight_requests !== undefined
+              ? event.in_flight_requests
+              : (run.progress.in_flight_requests ?? 0),
+          downloaded_bytes:
+            event.downloaded_bytes !== undefined
+              ? event.downloaded_bytes
+              : (run.progress.downloaded_bytes ?? 0),
+          uploaded_bytes:
+            event.uploaded_bytes !== undefined
+              ? event.uploaded_bytes
+              : (run.progress.uploaded_bytes ?? 0),
         },
       }));
       return { ...nextBase, runs };

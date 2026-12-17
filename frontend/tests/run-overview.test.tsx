@@ -164,6 +164,9 @@ describe("RunOverview", () => {
           excluded: 5,
           pages_per_second: null,
           active_hosts: 2,
+          in_flight_requests: 0,
+          downloaded_bytes: 0,
+          uploaded_bytes: 0,
         },
       });
     });
@@ -204,6 +207,9 @@ describe("RunOverview", () => {
         excluded: 1,
         pages_per_second: null,
         active_hosts: 2,
+        in_flight_requests: 0,
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
       },
     };
     getRunSpy.mockResolvedValueOnce(completedSnapshot);

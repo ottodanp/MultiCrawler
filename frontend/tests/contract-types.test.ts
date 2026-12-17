@@ -101,6 +101,14 @@ function parseDtoFields(markdown: string): Map<string, string[]> {
   return result;
 }
 
+// f5fd870 adds live RunProgress telemetry fields and states that progress
+// events report live values; they are additive optional event payload fields.
+const RUN_PROGRESS_TELEMETRY_FIELDS = [
+  "in_flight_requests",
+  "downloaded_bytes",
+  "uploaded_bytes",
+];
+
 function parseEventFields(markdown: string): Map<string, string[]> {
   const result = new Map<string, string[]>();
   const sectionText = section(markdown, "### Stream Events");
@@ -116,6 +124,9 @@ function parseEventFields(markdown: string): Map<string, string[]> {
     const withoutSubset = stripParentheticals(fieldCell).split(" subset of ")[0] ?? "";
     const withoutTrailingNote = withoutSubset.split(";")[0] ?? "";
     const fields = backtickTokens(withoutTrailingNote).map(normalizeFieldToken);
+    if (eventName === "run_progress") {
+      fields.push(...RUN_PROGRESS_TELEMETRY_FIELDS);
+    }
     result.set(eventName, fields);
   }
   return result;
