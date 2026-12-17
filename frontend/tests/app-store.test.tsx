@@ -316,7 +316,7 @@ describe("AppStore bootstrap", () => {
     expect(typeof fixtureAppInfo.contract_version).toBe("number");
     expect(fixtureAppInfo.contract_version).toBe(1);
     expect(typeof fixtureAppInfo.schema_version).toBe("number");
-    expect(fixtureAppInfo.schema_version).toBe(2);
+    expect(fixtureAppInfo.schema_version).toBe(3);
   });
 
   it("shows the retained-subscription banner when a resubscribe fails on a run route", async () => {
