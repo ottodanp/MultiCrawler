@@ -11,6 +11,7 @@ import {
   fixtureSubdomainRoot,
 } from "@/lib/ipc/fixtures";
 import { MockApi } from "@/lib/ipc/mock-api";
+import type { SubdomainList } from "@/lib/ipc/types";
 
 async function renderAppAt(api: MockApi, hash: string) {
   window.history.replaceState(null, "", hash);
@@ -349,5 +350,184 @@ describe("Run details tabs and SubdomainsTab", () => {
     expect(hostElement.textContent).toBe(longHost);
     expect(hostElement.getAttribute("title")).toBe(longHost);
     expect(hostElement.getAttribute("style")).toMatch(/ellipsis/);
+  });
+
+  it("keeps one event subscription path on embedded run details and does not resubscribe when returning to overview", async () => {
+    const api = new MockApi();
+    const subscribeSpy = vi.spyOn(api, "subscribeEvents");
+    await renderAppAt(api, `#/runs/${fixtureRunIds.primary}/overview`);
+
+    expect(await screen.findByText("Output folder")).toBeTruthy();
+    const initialSubscribes = subscribeSpy.mock.calls.length;
+    // One store bootstrap subscription plus RunDetail's single resubscribe;
+    // the embedded RunOverview must not add another.
+    expect(initialSubscribes).toBe(2);
+
+    fireEvent.click(screen.getByRole("tab", { name: "subdomains" }));
+    await screen.findByRole("table", { name: "Active subdomains" });
+    expect(subscribeSpy.mock.calls.length).toBe(initialSubscribes);
+
+    fireEvent.click(screen.getByRole("tab", { name: "overview" }));
+    expect(await screen.findByText("Output folder")).toBeTruthy();
+    expect(subscribeSpy.mock.calls.length).toBe(initialSubscribes);
+
+    act(() => {
+      api.emit({
+        type: "run_state_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 100,
+        state: "completed",
+        at: "2026-01-15T12:30:00.000Z",
+        pause_reason: null,
+        error_summary: null,
+      });
+    });
+    expect(await screen.findByText("Completed")).toBeTruthy();
+  });
+
+  it("refetches during a sustained run_data_changed stream around the coalescing cadence", async () => {
+    const api = new MockApi();
+    const listSpy = vi.spyOn(api, "listRunSubdomains");
+    render(
+      <Providers api={api}>
+        <SubdomainsTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(
+      await screen.findByRole("table", { name: "Active subdomains" }),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 50,
+        kinds: ["subdomains"],
+      });
+    });
+    await act(async () => {
+      await wait(230);
+    });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 51,
+        kinds: ["subdomains"],
+      });
+    });
+    await act(async () => {
+      await wait(230);
+    });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 52,
+        kinds: ["subdomains"],
+      });
+    });
+    await act(async () => {
+      await wait(20);
+    });
+
+    // A 250 ms trailing debounce would be reset by every emission above and
+    // would not have refetched yet; the shorter debounce fires in between.
+    expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("discards a stale subdomain list response that resolves after exclusion commits", async () => {
+    const api = new MockApi();
+    let resolveStale!: (data: SubdomainList) => void;
+    const stalePromise = new Promise<SubdomainList>((resolve) => {
+      resolveStale = resolve;
+    });
+    const originalList = api.listRunSubdomains.bind(api);
+    let listCalls = 0;
+    const listSpy = vi
+      .spyOn(api, "listRunSubdomains")
+      .mockImplementation(async (runId: string) => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return structuredClone(fixtureSubdomainList);
+        }
+        if (listCalls === 2) {
+          return stalePromise;
+        }
+        return originalList(runId);
+      });
+    render(
+      <Providers api={api}>
+        <SubdomainsTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(
+      await screen.findByRole("table", { name: "Active subdomains" }),
+    ).toBeTruthy();
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 50,
+        kinds: ["subdomains"],
+      });
+    });
+    await waitFor(
+      () => {
+        expect(listSpy).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 1500 },
+    );
+
+    const blogRow = within(
+      screen.getByRole("table", { name: "Active subdomains" }),
+    )
+      .getByText(fixtureSubdomainBlog.host)
+      .closest("tr");
+    fireEvent.click(within(blogRow!).getByRole("button", { name: "Exclude" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm exclude" }),
+    );
+    await waitFor(() => {
+      expect(
+        within(
+          screen.getByRole("table", { name: "Active subdomains" }),
+        ).queryByText(fixtureSubdomainBlog.host),
+      ).toBeNull();
+    });
+    expect(
+      within(screen.getByRole("table", { name: "Excluded subdomains" })).getByText(
+        fixtureSubdomainBlog.host,
+      ),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveStale(structuredClone(fixtureSubdomainList));
+      await Promise.resolve();
+    });
+
+    const activeAfter = screen.getByRole("table", {
+      name: "Active subdomains",
+    });
+    const excludedAfter = screen.getByRole("table", {
+      name: "Excluded subdomains",
+    });
+    expect(within(activeAfter).queryByText(fixtureSubdomainBlog.host)).toBeNull();
+    expect(
+      within(excludedAfter).getByText(fixtureSubdomainBlog.host),
+    ).toBeTruthy();
+    expect(
+      within(excludedAfter).getByText(fixtureSubdomainExcluded.host),
+    ).toBeTruthy();
   });
 });

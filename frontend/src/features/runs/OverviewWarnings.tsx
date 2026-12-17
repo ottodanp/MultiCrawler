@@ -59,6 +59,9 @@ export function OverviewWarnings({ run, config }: OverviewWarningsProps) {
     }
   }
 
+  // Known contract limitation: only aggregate skipped/failed progress counts
+  // are exposed, not per-reason manifest counts (robots skips, challenge
+  // blocks, or pattern-filtered URLs).
   if (run.progress.skipped > 0) {
     warnings.push({
       key: "skipped",

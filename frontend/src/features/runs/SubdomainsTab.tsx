@@ -16,7 +16,9 @@ import { describeError, useAppStore } from "@/lib/store/app-store";
 import { isTerminalRunState } from "@/lib/store/event-reducer";
 import { ExcludeSubdomainDialog } from "./ExcludeSubdomainDialog";
 
-const REFETCH_DEBOUNCE_MS = 250;
+// Strictly shorter than the contract's 250 ms event coalescing window so a
+// sustained run_data_changed stream cannot starve refetches.
+const REFETCH_DEBOUNCE_MS = 120;
 
 const tableWrapperStyle: CSSProperties = {
   overflowX: "auto",
@@ -141,6 +143,11 @@ export function SubdomainsTab({ runId }: SubdomainsTabProps) {
   }, [api, dataSeq, runId]);
 
   function handleExcluded(record: SubdomainRecord) {
+    // Invalidate any list request that started before exclude_subdomain
+    // committed so its response cannot move the host back to Active. Its
+    // finally block also skips clearing loading, so clear it here.
+    requestIdRef.current += 1;
+    setLoading(false);
     setData((current) => {
       if (!current) {
         return current;

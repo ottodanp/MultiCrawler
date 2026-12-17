@@ -187,7 +187,12 @@ export function RunOverview({
 
   useEffect(() => {
     let cancelled = false;
-    resubscribeEvents();
+    // Embedded RunOverview lives inside RunDetail, which owns event
+    // resubscription for run routes. Resubscribing here too would replace the
+    // store's event channel twice on mount.
+    if (!embedded) {
+      resubscribeEvents();
+    }
 
     async function load() {
       const [runResult, configResult, logResult] = await Promise.allSettled([
@@ -229,7 +234,7 @@ export function RunOverview({
     return () => {
       cancelled = true;
     };
-  }, [api, dispatch, resubscribeEvents, runId, reloadToken]);
+  }, [api, dispatch, embedded, resubscribeEvents, runId, reloadToken]);
 
   const run = state.runs.find((candidate) => candidate.run_id === runId) ?? null;
   const config = state.runConfigs[runId] ?? null;

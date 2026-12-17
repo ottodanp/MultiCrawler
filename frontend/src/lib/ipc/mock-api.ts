@@ -161,6 +161,9 @@ export class MockApi implements MultiCrawlerApi {
   private settings: AppSettings = clone(fixtureAppSettings);
   private sites: SiteSummary[] = clone([fixtureSiteDocs, fixtureSiteXss]);
   private patternSets: PatternSet[] = clone([fixturePatternSet]);
+  // fixtureRunSummary stays running for Stage 2 views; active-run/domain
+  // checks below ignore this seeded run so Stage 1 start/delete flows on the
+  // fixture sites remain usable. Command-created runs still enforce them.
   private runs: RunSummary[] = clone([fixtureRunSummary, completedRunFixture()]);
   private batches = new Map<string, BatchSummary>([
     [fixtureBatchSummary.batch_id, clone(fixtureBatchSummary)],
@@ -438,6 +441,8 @@ export class MockApi implements MultiCrawlerApi {
       this.failure("not_found", `Site not found: ${input.site_id}`, "site_id");
     }
     const siteId = existing ? existing.site_id : this.nextMockId();
+    // Fixture-only approximation (last two labels); production derives the
+    // registrable domain with the public suffix list.
     const normalizedHost = host.replace(/\.$/, "");
     const labels = normalizedHost.split(".");
     const domain =

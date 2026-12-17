@@ -22,7 +22,9 @@ import { isTerminalRunState } from "@/lib/store/event-reducer";
 import { LinkClassificationTabs } from "./LinkClassificationTabs";
 
 const SEARCH_DEBOUNCE_MS = 250;
-const REFETCH_DEBOUNCE_MS = 250;
+// Strictly shorter than the contract's 250 ms event coalescing window so a
+// sustained run_data_changed stream cannot starve refetches.
+const REFETCH_DEBOUNCE_MS = 120;
 
 const tableWrapperStyle: CSSProperties = {
   overflowX: "auto",
@@ -65,11 +67,11 @@ function emptyStateCopy(
   hasSearch: boolean,
   isTerminal: boolean,
 ): string {
-  if (classification === "excluded") {
-    return "No excluded links recorded. Excluding a subdomain moves link edges from or to that host into links/excluded.csv; committed raw and mirror files stay on disk and are labeled excluded.";
-  }
   if (hasSearch) {
     return `No ${classification} links match the current search.`;
+  }
+  if (classification === "excluded") {
+    return "No excluded links recorded. Excluding a subdomain moves link edges from or to that host into links/excluded.csv; committed raw and mirror files stay on disk and are labeled excluded.";
   }
   if (isTerminal) {
     return `This run finished without recorded ${classification} links. URL include/exclude patterns or robots.txt rules may have skipped pages, so zero links does not always mean zero pages were reachable.`;

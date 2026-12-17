@@ -79,7 +79,7 @@ describe("LinksTab", () => {
     ).toBeTruthy();
     expect(within(internalTable).getByText("Reference")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("tab", { name: "External" }));
+    fireEvent.click(screen.getByRole("button", { name: "External" }));
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "external",
@@ -102,7 +102,7 @@ describe("LinksTab", () => {
       }),
     ).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Excluded" }));
+    fireEvent.click(screen.getByRole("button", { name: "Excluded" }));
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "excluded",
@@ -169,7 +169,7 @@ describe("LinksTab", () => {
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "External" }));
+    fireEvent.click(screen.getByRole("button", { name: "External" }));
     await waitFor(() => {
       expect(listSpy).toHaveBeenLastCalledWith(fixtureRunIds.primary, {
         classification: "external",
@@ -292,7 +292,7 @@ describe("LinksTab", () => {
     const listSpy = vi
       .spyOn(api, "listRunLinks")
       .mockResolvedValue({ items: [], next_cursor: null });
-    fireEvent.click(screen.getByRole("tab", { name: "Excluded" }));
+    fireEvent.click(screen.getByRole("button", { name: "Excluded" }));
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
         classification: "excluded",
@@ -306,7 +306,7 @@ describe("LinksTab", () => {
     ).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Internal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Internal" }));
     await waitFor(() => {
       expect(listSpy).toHaveBeenLastCalledWith(fixtureRunIds.primary, {
         classification: "internal",
@@ -364,5 +364,148 @@ describe("LinksTab", () => {
       (window as unknown as Record<string, unknown>).__links_xss,
     ).toBeUndefined();
     expect(screen.getAllByLabelText("No anchor text").length).toBeGreaterThan(0);
+  });
+
+  it("exposes Link classification as a toggle group with aria-pressed state", async () => {
+    const api = new MockApi();
+    render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    await screen.findByRole("table", { name: "Internal links" });
+
+    const group = screen.getByRole("group", { name: "Link classification" });
+    expect(within(group).queryByRole("tab")).toBeNull();
+    expect(
+      within(group)
+        .getByRole("button", { name: "Internal" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      within(group)
+        .getByRole("button", { name: "External" })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(
+      within(group)
+        .getByRole("button", { name: "Excluded" })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+
+    fireEvent.click(within(group).getByRole("button", { name: "External" }));
+    await waitFor(() => {
+      expect(
+        within(group)
+          .getByRole("button", { name: "External" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+    expect(
+      within(group)
+        .getByRole("button", { name: "Internal" })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+  });
+
+  it("shows search-miss copy instead of the no-excluded-links copy for an empty Excluded search", async () => {
+    const api = new MockApi();
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockResolvedValue({ items: [], next_cursor: null });
+    render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(await screen.findByText("No Internal links")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Excluded" }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
+        classification: "excluded",
+      });
+    });
+    expect(
+      await screen.findByText(/No excluded links recorded\./),
+    ).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Search links"), {
+      target: { value: "missing-host" },
+    });
+    await waitFor(
+      () => {
+        expect(listSpy).toHaveBeenLastCalledWith(fixtureRunIds.primary, {
+          classification: "excluded",
+          search: "missing-host",
+        });
+      },
+      { timeout: 1500 },
+    );
+    expect(
+      await screen.findByText("No excluded links match the current search."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No excluded links recorded\./)).toBeNull();
+  });
+
+  it("refetches during a sustained run_data_changed stream around the coalescing cadence", async () => {
+    const api = new MockApi();
+    const listSpy = vi.spyOn(api, "listRunLinks");
+    render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(
+      await screen.findByRole("table", { name: "Internal links" }),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 50,
+        kinds: ["links"],
+      });
+    });
+    await act(async () => {
+      await wait(230);
+    });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 51,
+        kinds: ["links"],
+      });
+    });
+    await act(async () => {
+      await wait(230);
+    });
+    act(() => {
+      api.emit({
+        type: "run_data_changed",
+        run_id: fixtureRunIds.primary,
+        seq: 52,
+        kinds: ["links"],
+      });
+    });
+    await act(async () => {
+      await wait(20);
+    });
+
+    // A 250 ms trailing debounce would be reset by every emission above and
+    // would not have refetched yet; the shorter debounce fires in between.
+    expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(
+      await screen.findByRole("table", { name: "Internal links" }),
+    ).toBeTruthy();
   });
 });
