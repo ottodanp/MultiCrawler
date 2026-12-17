@@ -15,8 +15,9 @@ use multicrawler_crawler::store::Store;
 use multicrawler_crawler::store::queries::{OriginVerificationState, SessionMetadata};
 use multicrawler_crawler::{
     CrawlError, CrawlHandle, CrawlRun, CrawlRunSpec, JsMode, LinkClassification, LinkQuery,
-    MatchQuery, PauseReason, PendingVerification, RequestGate, RunEvent, RunReader, RunSecrets,
-    RunSnapshot, RunState, TestHookAction, VerificationOutcome, install_test_hook,
+    MatchQuery, Pattern, PatternKind, PatternSet, PauseReason, PendingVerification, RequestGate,
+    RunEvent, RunReader, RunSecrets, RunSnapshot, RunState, TestHookAction, VerificationOutcome,
+    install_test_hook,
 };
 use rusqlite::OpenFlags;
 use session_gateway::{FakePage, FakeSessionError, SessionGateway};
@@ -1318,6 +1319,18 @@ async fn pause_with_reason_app_close_updates_snapshot_manifest_events_and_errors
     let run_dir = temp.run_dir("run");
     let (handle, mut rx) = start_run(&run_dir, spec.clone(), RunSecrets::default()).await;
     wait_for_host_path(&fixture, host, "/", 1, Duration::from_secs(5)).await;
+    let error = handle
+        .pause_with_reason(PauseReason::StorageError)
+        .await
+        .expect_err("public pause_with_reason rejects internal storage_error reason");
+    assert!(matches!(
+        error,
+        CrawlError::InvalidConfig { ref field, .. } if field == "pause_reason"
+    ));
+    assert_eq!(
+        handle.snapshot().await.expect("still running").state,
+        RunState::Running
+    );
     let paused = tokio::time::timeout(
         Duration::from_secs(5),
         handle.pause_with_reason(PauseReason::AppClose),
@@ -1362,6 +1375,14 @@ async fn pause_with_reason_app_close_updates_snapshot_manifest_events_and_errors
             }
         ));
     }
+    let error = handle
+        .pause_with_reason(PauseReason::StorageError)
+        .await
+        .expect_err("storage_error pause reason stays rejected even when paused");
+    assert!(matches!(
+        error,
+        CrawlError::InvalidConfig { ref field, .. } if field == "pause_reason"
+    ));
     fixture.set_page(host, "/", "<html><body>resumed</body></html>");
     let (resumed, _resume_rx) = resume_run(&run_dir, spec, RunSecrets::default())
         .await
@@ -2147,6 +2168,224 @@ async fn upgrading_v5_database_to_v6_preserves_pending_verification() {
         .expect("columns");
     assert!(columns.iter().any(|name| name == "pending_trigger_url_key"));
     assert!(columns.iter().any(|name| name == "pending_trigger_url"));
+}
+
+#[tokio::test]
+async fn direct_set_pending_verification_clears_stale_trigger_columns() {
+    let temp = TempDir::new("stage4-rec-clear-trigger");
+    let run_dir = temp.run_dir("run");
+    let spec = spec_for("https://clear-trigger.example.test/");
+    let store = Store::open_in_run_dir(&run_dir).expect("store");
+    store
+        .initialize_run(multicrawler_crawler::store::queries::NewRun {
+            run_id: spec.run_id.clone().expect("run id"),
+            site_id: spec.site_id.clone(),
+            batch_id: spec.batch_id.clone(),
+            original_root_url: spec.root_url.clone(),
+            config: spec.snapshot().expect("snapshot"),
+            created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+        })
+        .await
+        .expect("initialize");
+    let first = PendingVerification {
+        host: "clear-trigger.example.test".to_owned(),
+        origin: "https://clear-trigger.example.test".to_owned(),
+        attempt: 1,
+        reason: multicrawler_crawler::VerificationReason::Challenge,
+    };
+    let second = PendingVerification {
+        host: "clear-trigger.example.test".to_owned(),
+        origin: "https://clear-trigger.example.test".to_owned(),
+        attempt: 2,
+        reason: multicrawler_crawler::VerificationReason::Login,
+    };
+    store
+        .set_pending_verification(Some(first))
+        .await
+        .expect("set initial pending");
+    store
+        .write(|connection| {
+            connection
+                .execute(
+                    "UPDATE run
+                     SET pending_trigger_url_key = 'stale-trigger-key',
+                         pending_trigger_url = 'https://clear-trigger.example.test/stale'
+                     WHERE id = 1",
+                    [],
+                )
+                .map_err(|error| CrawlError::Storage {
+                    path: None,
+                    message: error.to_string(),
+                })?;
+            Ok(())
+        })
+        .await
+        .expect("seed stale trigger binding");
+    let seeded = store.load_run().expect("seeded run");
+    assert_eq!(
+        seeded.pending_trigger_url_key.as_deref(),
+        Some("stale-trigger-key")
+    );
+    assert_eq!(
+        seeded.pending_trigger_url.as_deref(),
+        Some("https://clear-trigger.example.test/stale")
+    );
+
+    store
+        .set_pending_verification(Some(second.clone()))
+        .await
+        .expect("replace pending without trigger");
+    let cleared = store.load_run().expect("cleared run");
+    assert_eq!(cleared.pending_verification, Some(second));
+    assert_eq!(cleared.pending_trigger_url_key, None);
+    assert_eq!(cleared.pending_trigger_url, None);
+}
+
+#[tokio::test]
+async fn run_reader_opens_legacy_pre_v6_database_without_migrating() {
+    let fixture = FixtureServer::start().await;
+    let domain = "rec-legacyreader.test";
+    let host = format!("root.{domain}");
+    let blocked_host = format!("blocked.{domain}");
+    let root = base_url(&fixture, &host, "/");
+    let blocked_url = base_url(&fixture, &blocked_host, "/start");
+    fixture.set_page(
+        &host,
+        "/",
+        &format!(
+            r#"<html><body><p>legacy-token marker</p><a href="{blocked_url}">blocked</a></body></html>"#
+        ),
+    );
+    fixture.set_route(&blocked_host, "/start", challenge_route());
+    let gateway = Arc::new(SessionGateway::new("FakeChrome/159.0.0"));
+    register_gateway(domain, &gateway);
+    let mut spec = spec_for(&root);
+    spec.per_site_concurrency = 1;
+    spec.js_mode = JsMode::Never;
+    spec.save_raw_responses = true;
+    spec.pattern_sets = vec![PatternSet {
+        pattern_set_id: "01900000-0000-7000-8000-000000000b31".to_owned(),
+        name: "Legacy".to_owned(),
+        patterns: vec![Pattern {
+            kind: PatternKind::Literal,
+            pattern: "legacy-token".to_owned(),
+            case_sensitive: false,
+        }],
+        created_at: "2026-12-16T00:00:00.000Z".to_owned(),
+        updated_at: "2026-12-16T00:00:00.000Z".to_owned(),
+    }];
+    let temp = TempDir::new("stage4-rec-legacy-reader");
+    let run_dir = temp.run_dir("run");
+    let (handle, mut rx) = start_run(&run_dir, spec, RunSecrets::default()).await;
+    let mut events = Vec::new();
+    let pending = wait_for_required(&mut rx, &mut events, Duration::from_secs(5)).await;
+    let paused = handle.pause().await.expect("pause legacy fixture run");
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pending_verification, Some(pending.clone()));
+    // Drop the live handle/store so the raw downgrade below has exclusive use
+    // of the database file.
+    drop(handle);
+    drop(rx);
+
+    let db_path = run_dir.join("run.db");
+    {
+        let connection = rusqlite::Connection::open(&db_path).expect("open raw database");
+        let (trigger_key, trigger_url): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT pending_trigger_url_key, pending_trigger_url FROM run WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("v6 trigger binding");
+        assert!(trigger_key.is_some());
+        assert!(trigger_url.is_some());
+        connection
+            .execute_batch(
+                "ALTER TABLE run DROP COLUMN pending_trigger_url_key;
+                 ALTER TABLE run DROP COLUMN pending_trigger_url;
+                 PRAGMA user_version = 5;",
+            )
+            .expect("downgrade to v5 shape");
+    }
+
+    let assert_legacy_reader = |expected_version: i64| {
+        let bytes_before = fs::read(&db_path).expect("database bytes before reader");
+        let files_before = relative_files(&run_dir);
+        let reader = RunReader::open(&run_dir).expect("RunReader opens legacy run.db");
+        let snapshot = reader.snapshot().expect("legacy snapshot");
+        assert_eq!(snapshot, paused);
+        assert_eq!(snapshot.pending_verification, Some(pending.clone()));
+        assert_eq!(reader.config().expect("legacy config").root_url, root);
+        let subdomains = reader.subdomains().expect("legacy subdomains");
+        assert!(!subdomains.active.is_empty());
+        let links = reader
+            .links(LinkQuery::new(LinkClassification::Internal))
+            .expect("legacy links");
+        assert!(!links.items.is_empty());
+        let matches = reader
+            .matches(MatchQuery::default())
+            .expect("legacy matches");
+        assert!(!matches.items.is_empty());
+        let files = reader.files(None).expect("legacy files");
+        assert!(files.total_files >= 1);
+        let logs = reader.logs(None, 1000).expect("legacy logs");
+        assert!(!logs.items.is_empty());
+
+        let connection =
+            rusqlite::Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("read-only legacy database");
+        let stored = multicrawler_crawler::store::queries::load_run(&connection)
+            .expect("load legacy stored run");
+        assert_eq!(stored.pending_verification, Some(pending.clone()));
+        assert_eq!(stored.pending_trigger_url_key, None);
+        assert_eq!(stored.pending_trigger_url, None);
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("legacy user_version");
+        assert_eq!(version, expected_version);
+        let mut statement = connection
+            .prepare("PRAGMA table_info(run)")
+            .expect("legacy run table_info");
+        let columns: Vec<String> = statement
+            .query_map([], |row| row.get(1))
+            .expect("legacy columns")
+            .map(|row| row.expect("column row"))
+            .collect();
+        assert!(!columns.iter().any(|name| name == "pending_trigger_url_key"));
+        assert!(!columns.iter().any(|name| name == "pending_trigger_url"));
+        drop(statement);
+        drop(connection);
+        drop(reader);
+
+        assert_eq!(
+            fs::read(&db_path).expect("database bytes after reader"),
+            bytes_before,
+            "RunReader must not modify the database file"
+        );
+        let mut files_after = relative_files(&run_dir);
+        // Opening a WAL-mode database read-only may let SQLite create empty
+        // shared-memory/WAL sidecars, but it must never create migration files,
+        // manifests, outputs, or rewrite the database itself.
+        files_after.retain(|path| path != "run.db-shm" && path != "run.db-wal");
+        assert_eq!(
+            files_after, files_before,
+            "RunReader must not create non-WAL files or migrate the run directory"
+        );
+    };
+
+    assert_legacy_reader(5);
+
+    {
+        let connection = rusqlite::Connection::open(&db_path).expect("open raw database");
+        connection
+            .execute_batch(
+                "DROP TABLE origin_verification;
+                 DROP TABLE session_state;
+                 PRAGMA user_version = 4;",
+            )
+            .expect("downgrade to v4 shape");
+    }
+    assert_legacy_reader(4);
 }
 
 #[tokio::test]

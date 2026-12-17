@@ -369,12 +369,21 @@ impl CrawlHandle {
     /// Pause an active run with an explicit pause reason and return its
     /// updated snapshot.
     ///
-    /// Active queued/running/awaiting-verification runs are accepted; paused,
-    /// interrupted, and terminal runs return `InvalidStateTransition`.
+    /// Only `PauseReason::User` and `PauseReason::AppClose` are accepted from
+    /// callers; `PauseReason::StorageError` is reserved for pauses triggered by
+    /// internal storage failures and is rejected with `InvalidConfig`.
+    /// Active queued/running/awaiting-verification runs are otherwise accepted;
+    /// paused, interrupted, and terminal runs return `InvalidStateTransition`.
     pub async fn pause_with_reason(
         &self,
         reason: crate::events::PauseReason,
     ) -> Result<RunSnapshot, CrawlError> {
+        if matches!(reason, crate::events::PauseReason::StorageError) {
+            return Err(CrawlError::InvalidConfig {
+                field: "pause_reason".to_owned(),
+                message: "storage_error is reserved for internal storage failures".to_owned(),
+            });
+        }
         let snapshot = self.inner.store.snapshot()?;
         match snapshot.state {
             crate::RunState::Queued | crate::RunState::Running => {}

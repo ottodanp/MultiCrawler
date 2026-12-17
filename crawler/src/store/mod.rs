@@ -803,6 +803,8 @@ impl Store {
     }
 
     /// Persist or clear the run's pending verification record.
+    ///
+    /// Clears any previously stored verification retry trigger binding.
     pub async fn set_pending_verification(
         &self,
         pending: Option<crate::events::PendingVerification>,

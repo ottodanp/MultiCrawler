@@ -432,38 +432,55 @@ pub fn url_key_for(canonical_url: &str) -> String {
 }
 
 /// Load the singleton run row.
+///
+/// Read-only callers such as `RunReader` may open legacy pre-v6 databases
+/// whose `run` table does not yet have the pending-trigger columns. Missing
+/// columns project as `NULL` without writing or migrating the database.
 pub fn load_run(conn: &Connection) -> Result<StoredRun, CrawlError> {
+    let trigger_key = if super::schema::column_exists(conn, "run", "pending_trigger_url_key")
+        .map_err(storage_error)?
+    {
+        "pending_trigger_url_key"
+    } else {
+        "NULL AS pending_trigger_url_key"
+    };
+    let trigger_url = if super::schema::column_exists(conn, "run", "pending_trigger_url")
+        .map_err(storage_error)?
+    {
+        "pending_trigger_url"
+    } else {
+        "NULL AS pending_trigger_url"
+    };
+    let query = format!(
+        "SELECT run_id, site_id, batch_id, root_url, registrable_domain, scope, state,
+                pause_reason, error_summary, config_json, created_at, started_at,
+                finished_at, export_generation, pending_verification_json, browser_version,
+                {trigger_key}, {trigger_url}
+         FROM run WHERE id = 1"
+    );
     let row = conn
-        .query_row(
-            "SELECT run_id, site_id, batch_id, root_url, registrable_domain, scope, state,
-                    pause_reason, error_summary, config_json, created_at, started_at,
-                    finished_at, export_generation, pending_verification_json, browser_version,
-                    pending_trigger_url_key, pending_trigger_url
-             FROM run WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                    row.get::<_, Option<String>>(12)?,
-                    row.get::<_, i64>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, Option<String>>(16)?,
-                    row.get::<_, Option<String>>(17)?,
-                ))
-            },
-        )
+        .query_row(&query, [], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+            ))
+        })
         .optional()
         .map_err(storage_error)?;
     let Some((
@@ -2250,29 +2267,14 @@ pub fn upsert_origin_verification(
 }
 
 /// Persist or clear the run's pending verification record.
+///
+/// This direct helper does not bind a retry trigger, so any previously stored
+/// trigger key/URL is cleared to avoid stale retry ownership.
 pub fn set_pending_verification(
     conn: &Connection,
     pending: Option<&PendingVerification>,
 ) -> Result<(), CrawlError> {
-    if pending.is_none() {
-        return set_pending_verification_with_trigger(conn, None, None, None);
-    }
-    let payload = pending
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| corrupt(format!("failed to serialize pending verification: {error}")))?;
-    let changed = conn
-        .execute(
-            "UPDATE run SET pending_verification_json = ?1 WHERE id = 1",
-            params![payload],
-        )
-        .map_err(storage_error)?;
-    if changed != 1 {
-        return Err(CrawlError::NotFound {
-            message: "run row is missing from run.db".to_owned(),
-        });
-    }
-    Ok(())
+    set_pending_verification_with_trigger(conn, pending, None, None)
 }
 
 /// Persist or clear the pending verification record together with the
