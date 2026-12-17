@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use multicrawler_crawler::api::{ExclusionReason, LinkKind, LinkRow};
+use multicrawler_crawler::api::{ExclusionReason, LinkKind, LinkPage, LinkRow};
 use multicrawler_crawler::events::{LogLevel, RunState};
 use multicrawler_crawler::outputs::RunManifest;
 use multicrawler_crawler::outputs::csv::{EXCLUDED_LINK_CSV_HEADER, LINK_CSV_HEADER};
@@ -9,7 +10,9 @@ use multicrawler_crawler::store::queries::{
     AttemptRecord, CommitOutcome, FinalPageAccount, NewRun, PageCommitData,
 };
 use multicrawler_crawler::store::{Store, UrlCompletion};
-use multicrawler_crawler::{CrawlError, CrawlRunSpec, RunConfigSnapshot, Scope};
+use multicrawler_crawler::{
+    CrawlError, CrawlRunSpec, LinkClassification, LinkQuery, RunConfigSnapshot, Scope,
+};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -813,6 +816,118 @@ async fn record_attempt_is_fenced_on_lease_and_in_flight_state() {
         })
         .expect("attempt counts after late write");
     assert_eq!(after_late, (1, 1));
+}
+
+#[tokio::test]
+async fn link_pagination_handles_more_than_one_thousand_rows_at_max_and_smaller_limits() {
+    let temp = TempDir::new("store-link-pagination");
+    let run_dir = temp.run_dir();
+    let store = initialized_store(&run_dir, "https://example.com/").await;
+    let total = 1205_usize;
+    for index in 0..total {
+        store
+            .insert_link(LinkRow {
+                source_url: "https://example.com/".to_owned(),
+                target_url: format!("https://example.com/page/{index:04}"),
+                anchor_text: format!("Link {index}"),
+                kind: LinkKind::Link,
+                source_host: "example.com".to_owned(),
+                target_host: "example.com".to_owned(),
+                source_depth: 0,
+                exclusion_reason: None,
+            })
+            .await
+            .expect("insert link");
+    }
+    let expected_targets: Vec<String> = (0..total)
+        .map(|index| format!("https://example.com/page/{index:04}"))
+        .collect();
+    let targets = |page: &LinkPage| -> Vec<String> {
+        page.items
+            .iter()
+            .map(|row| row.target_url.clone())
+            .collect()
+    };
+
+    let first = store
+        .query_links(LinkQuery {
+            classification: LinkClassification::Internal,
+            search: None,
+            cursor: None,
+            limit: 1000,
+        })
+        .expect("first max-limit page");
+    assert_eq!(first.items.len(), 1000);
+    assert!(
+        first.next_cursor.is_some(),
+        "a full 1000-row page with remaining rows must expose a next cursor"
+    );
+    assert_eq!(targets(&first), expected_targets[..1000]);
+    let first_unique: HashSet<&str> = first
+        .items
+        .iter()
+        .map(|row| row.target_url.as_str())
+        .collect();
+    assert_eq!(first_unique.len(), 1000);
+
+    let second = store
+        .query_links(LinkQuery {
+            classification: LinkClassification::Internal,
+            search: None,
+            cursor: first.next_cursor.clone(),
+            limit: 1000,
+        })
+        .expect("second max-limit page");
+    assert_eq!(second.items.len(), total - 1000);
+    assert!(second.next_cursor.is_none());
+    assert_eq!(targets(&second), expected_targets[1000..]);
+
+    let mut combined = targets(&first);
+    combined.extend(targets(&second));
+    assert_eq!(combined, expected_targets);
+    let combined_unique: HashSet<&str> = combined.iter().map(String::as_str).collect();
+    assert_eq!(
+        combined_unique.len(),
+        total,
+        "no duplicate link rows across pages"
+    );
+
+    let mut cursor = None;
+    let mut paged = Vec::new();
+    let mut pages = 0_usize;
+    loop {
+        let page = store
+            .query_links(LinkQuery {
+                classification: LinkClassification::Internal,
+                search: None,
+                cursor: cursor.clone(),
+                limit: 123,
+            })
+            .expect("smaller-limit page");
+        assert!(page.items.len() <= 123);
+        pages += 1;
+        paged.extend(targets(&page));
+        match page.next_cursor {
+            Some(next) => {
+                assert_ne!(Some(next.clone()), cursor, "cursor must advance");
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(pages, total.div_ceil(123));
+    assert_eq!(paged, expected_targets);
+
+    let after_end = store
+        .query_links(LinkQuery {
+            classification: LinkClassification::Internal,
+            search: None,
+            cursor: Some("999999999".to_owned()),
+            limit: 1000,
+        })
+        .expect("cursor beyond last row");
+    assert!(after_end.items.is_empty());
+    assert!(after_end.next_cursor.is_none());
 }
 
 #[tokio::test]
