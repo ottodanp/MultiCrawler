@@ -171,7 +171,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 user_version,
                 multicrawler_crawler::store::schema::SCHEMA_VERSION
             );
-            assert_eq!(user_version, 3);
+            assert_eq!(user_version, 4);
 
             let mut statement = connection.prepare("PRAGMA table_list").map_err(db_err)?;
             let tables = statement
@@ -237,7 +237,7 @@ async fn opening_new_database_applies_pragmas_strict_schema_and_is_idempotent() 
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(user_version, 3);
+    assert_eq!(user_version, 4);
     let logs = reopened.list_logs(None, 10).expect("logs");
     assert_eq!(logs.items.len(), 1);
     assert_eq!(logs.items[0].message, "persisted marker");
@@ -282,8 +282,14 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
         let connection = rusqlite::Connection::open(run_dir.join("run.db")).expect("open v1");
         connection
             .execute_batch(
-                "DROP TABLE excluded_hosts;
+                "DROP TABLE matches;
+                 DROP TABLE scan_results;
+                 DROP TABLE mirror_paths;
+                 DROP TABLE excluded_hosts;
                  DROP TABLE robots_cache;
+                 ALTER TABLE artifacts DROP COLUMN content_type;
+                 ALTER TABLE urls DROP COLUMN raw_skipped;
+                 ALTER TABLE urls DROP COLUMN css_depth;
                  ALTER TABLE urls DROP COLUMN excluded_at;
                  ALTER TABLE urls DROP COLUMN redirect_hops;
                  PRAGMA user_version = 1;",
@@ -299,7 +305,7 @@ async fn upgrading_a_v1_database_adds_stage2_schema_and_preserves_rows() {
                 .map_err(db_err)
         })
         .expect("user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let run = upgraded.load_run().expect("run preserved");
     assert_eq!(run.run_id, "01900000-0000-7000-8000-000000000101");
     let logs = upgraded.list_logs(None, 10).expect("logs preserved");

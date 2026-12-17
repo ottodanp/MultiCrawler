@@ -456,7 +456,12 @@ impl CrawlHandle {
         emit_data_changed(
             &self.inner.store,
             &self.inner.emitter,
-            vec![DataKind::Subdomains, DataKind::Links],
+            vec![
+                DataKind::Subdomains,
+                DataKind::Links,
+                DataKind::Matches,
+                DataKind::Files,
+            ],
         )
         .await?;
         Ok(outcome.record)
@@ -523,8 +528,7 @@ impl CrawlHandle {
 
     /// Query flag matches and scan coverage.
     pub async fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
-        let _ = query;
-        Err(stub("CrawlHandle::matches"))
+        self.inner.store.query_matches(query)
     }
 
     /// List committed files under `saved/` or `mirror/`.
@@ -612,8 +616,8 @@ impl RunReader {
 
     /// Query persisted flag matches and scan coverage.
     pub fn matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
-        let _ = query;
-        Err(stub("RunReader::matches"))
+        let connection = open_read_connection(&self.db_path)?;
+        queries::query_matches(&connection, &query)
     }
 
     /// List committed files under `saved/` or `mirror/`.

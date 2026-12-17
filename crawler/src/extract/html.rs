@@ -24,6 +24,128 @@ pub struct RawDocument {
     pub assets: Vec<String>,
 }
 
+/// Extract visible text in document order, skipping script/style/noscript/
+/// template/SVG/head subtrees and hidden elements. Inline elements concatenate
+/// without separators so text split across inline tags matches as rendered.
+#[must_use]
+pub fn html_visible_text(html: &str) -> String {
+    let document = Html::parse_document(html);
+    let mut output = String::new();
+    let mut last_block = None;
+    for node in document.tree.nodes() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let mut skip = false;
+        let mut block_id = None;
+        let mut ancestor = node.parent();
+        while let Some(parent) = ancestor {
+            if let Some(element) = parent.value().as_element() {
+                let name = element.name();
+                if matches!(
+                    name,
+                    "script"
+                        | "style"
+                        | "noscript"
+                        | "template"
+                        | "svg"
+                        | "head"
+                        | "title"
+                        | "textarea"
+                ) {
+                    skip = true;
+                    break;
+                }
+                if is_hidden_element(element) {
+                    skip = true;
+                    break;
+                }
+                if block_id.is_none() && is_block_tag(name) {
+                    block_id = Some(parent.id());
+                }
+            }
+            ancestor = parent.parent();
+        }
+        if skip {
+            continue;
+        }
+        if block_id != last_block {
+            output.push('\n');
+            last_block = block_id;
+        }
+        output.push_str(text);
+    }
+    output
+}
+
+fn is_hidden_element(element: &scraper::node::Element) -> bool {
+    if element.attr("hidden").is_some() {
+        return true;
+    }
+    if element
+        .attr("aria-hidden")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = element.attr("style") {
+        let compact = style
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    false
+}
+
+#[must_use]
+pub fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
 /// Parse an HTML document and extract links, base href, and asset references.
 #[must_use]
 pub fn extract_document(html: &str) -> RawDocument {

@@ -5,15 +5,16 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::api::{
-    ExclusionReason, LinkClassification, LinkKind, LinkPage, LinkQuery, LinkRow, SubdomainList,
-    SubdomainRecord,
+    ExclusionReason, LinkClassification, LinkKind, LinkPage, LinkQuery, LinkRow, MatchPage,
+    MatchQuery, MatchRow, ScanCoverage, SubdomainList, SubdomainRecord,
 };
-use crate::config::RunConfigSnapshot;
+use crate::config::{PatternKind, RunConfigSnapshot};
 use crate::error::CrawlError;
 use crate::events::{
     LogEntry, LogLevel, LogPage, PauseReason, PendingVerification, RunProgress, RunSnapshot,
     RunState,
 };
+use crate::flags::ScanOutcome;
 use crate::url_scope::{Scope, ScopeInfo, host_in_scope, scope_host_key};
 use crate::{RunId, Timestamp};
 
@@ -180,6 +181,23 @@ pub struct DiscoveredItem {
     pub redirect_hops: u32,
 }
 
+/// Scan coverage row recorded once per scanned page URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanInsert {
+    /// Page URL whose representation was scanned.
+    pub url: String,
+    /// Host of the scanned page.
+    pub host: String,
+    /// Scan outcome.
+    pub outcome: ScanOutcome,
+    /// Whether a per-pattern or per-page cap truncated matches.
+    pub truncated: bool,
+    /// Encoding selected while decoding an HTTP body, if any.
+    pub encoding: Option<String>,
+    /// Whether decoding produced replacement characters.
+    pub replacement_chars: bool,
+}
+
 /// Fenced page commit input: completion fields, link edges, and discovered URLs.
 #[derive(Debug, Clone)]
 pub struct PageCommitData {
@@ -197,6 +215,14 @@ pub struct PageCommitData {
     pub discovered: Vec<DiscoveredItem>,
     /// Configured page cap (0 means unlimited).
     pub max_pages: u32,
+    /// Flag match rows for this page (raw values stay in SQLite and JSONL).
+    pub matches: Vec<MatchRow>,
+    /// Scan coverage row for this page, when flag scanning ran.
+    pub scan: Option<ScanInsert>,
+    /// Whether raw saving was skipped because no HTTP response existed.
+    pub raw_skipped: bool,
+    /// Pending artifact IDs to mark committed inside the fenced transaction.
+    pub completed_artifacts: Vec<String>,
     /// Commit timestamp.
     pub now: Timestamp,
 }
@@ -760,6 +786,7 @@ pub fn commit_page_result(
             "UPDATE urls
              SET state = 'done', lease_token = NULL, lease_expires_at = NULL,
                  http_status = ?1, content_type = ?2, body_size = ?3, final_url = ?4,
+                 raw_skipped = ?9,
                  error = NULL, next_attempt_at = NULL, completed_at = ?5, updated_at = ?5
              WHERE url_key = ?6 AND state = 'in_flight' AND lease_token = ?7 AND host = ?8",
             params![
@@ -771,6 +798,7 @@ pub fn commit_page_result(
                 data.url_key,
                 data.lease_token,
                 data.host,
+                if data.raw_skipped { 1_i64 } else { 0_i64 },
             ],
         )
         .map_err(storage_error)?;
@@ -781,6 +809,49 @@ pub fn commit_page_result(
             inserted_links: 0,
             inserted_urls: 0,
         });
+    }
+
+    for artifact_id in &data.completed_artifacts {
+        let changed = transaction
+            .execute(
+                "UPDATE artifacts
+                 SET state = 'committed', committed_at = ?1
+                 WHERE artifact_id = ?2 AND url_key = ?3 AND state = 'pending'",
+                params![data.now, artifact_id, data.url_key],
+            )
+            .map_err(storage_error)?;
+        if changed != 1 {
+            return Err(CrawlError::Storage {
+                path: None,
+                message: format!(
+                    "pending artifact {artifact_id} is not owned by URL {} at commit",
+                    data.url_key
+                ),
+            });
+        }
+    }
+
+    for row in &data.matches {
+        insert_match_row(&transaction, &data.url_key, row)?;
+    }
+    if let Some(scan) = &data.scan {
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO scan_results (
+                    url_key, url, host, outcome, truncated, encoding, replacement_chars, scanned_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    data.url_key,
+                    scan.url,
+                    scan.host,
+                    scan.outcome.as_str(),
+                    if scan.truncated { 1_i64 } else { 0_i64 },
+                    scan.encoding,
+                    if scan.replacement_chars { 1_i64 } else { 0_i64 },
+                    data.now,
+                ],
+            )
+            .map_err(storage_error)?;
     }
 
     let mut inserted_links = 0_u64;
@@ -2001,6 +2072,251 @@ pub fn upsert_robots_cache(conn: &Connection, cached: &CachedRobots) -> Result<(
     )
     .map_err(storage_error)?;
     Ok(())
+}
+
+fn insert_match_row(conn: &Connection, url_key: &str, row: &MatchRow) -> Result<(), CrawlError> {
+    conn.execute(
+        "INSERT INTO matches (
+            url_key, pattern_set, pattern, kind, url, host, match_text, context
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            url_key,
+            row.pattern_set,
+            row.pattern,
+            row.kind.as_str(),
+            row.url,
+            row.host,
+            row.r#match,
+            row.context,
+        ],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+fn match_row_from_values(
+    pattern_set: String,
+    pattern: String,
+    kind: String,
+    url: String,
+    host: String,
+    match_text: String,
+    context: String,
+) -> Result<MatchRow, CrawlError> {
+    let kind =
+        PatternKind::parse(&kind).ok_or_else(|| corrupt(format!("unknown match kind {kind}")))?;
+    Ok(MatchRow {
+        pattern_set,
+        pattern,
+        kind,
+        url,
+        host,
+        r#match: match_text,
+        context,
+    })
+}
+
+/// Cursor-page active flag matches with filters, search, and scan coverage.
+pub fn query_matches(conn: &Connection, query: &MatchQuery) -> Result<MatchPage, CrawlError> {
+    with_read_snapshot(conn, |conn| query_matches_snapshot(conn, query))
+}
+
+fn query_matches_snapshot(conn: &Connection, query: &MatchQuery) -> Result<MatchPage, CrawlError> {
+    const BATCH_SIZE: i64 = 256;
+    let limit = if query.limit == 0 {
+        100
+    } else {
+        query.limit.min(1000)
+    };
+    let after_id: i64 = match query.cursor.as_deref() {
+        Some(value) => value
+            .parse::<i64>()
+            .map_err(|_| CrawlError::InvalidConfig {
+                field: "cursor".to_owned(),
+                message: "invalid match cursor".to_owned(),
+            })?,
+        None => 0,
+    };
+    let search = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
+    let coverage = load_scan_coverage(conn)?;
+    let mut items = Vec::new();
+    let mut last_returned_id = None;
+    let mut has_more = false;
+    let mut batch_after = after_id;
+    'pages: loop {
+        let rows = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT m.id, m.pattern_set, m.pattern, m.kind, m.url, m.host,
+                            m.match_text, m.context
+                     FROM matches m
+                     WHERE m.id > ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM excluded_hosts e WHERE e.host = m.host
+                       )
+                     ORDER BY m.id ASC
+                     LIMIT ?2",
+                )
+                .map_err(storage_error)?;
+            let mapped = statement
+                .query_map(params![batch_after, BATCH_SIZE], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })
+                .map_err(storage_error)?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(storage_error)?);
+            }
+            rows
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for (id, pattern_set, pattern, kind, url, host, match_text, context) in rows {
+            batch_after = id;
+            let row =
+                match_row_from_values(pattern_set, pattern, kind, url, host, match_text, context)?;
+            if let Some(filter) = query.pattern_set.as_deref()
+                && row.pattern_set != filter
+            {
+                continue;
+            }
+            if let Some(search) = &search {
+                let matches = row.pattern_set.to_lowercase().contains(search)
+                    || row.pattern.to_lowercase().contains(search)
+                    || row.url.to_lowercase().contains(search)
+                    || row.host.to_lowercase().contains(search)
+                    || row.r#match.to_lowercase().contains(search)
+                    || row.context.to_lowercase().contains(search);
+                if !matches {
+                    continue;
+                }
+            }
+            if items.len() == limit {
+                has_more = true;
+                break 'pages;
+            }
+            last_returned_id = Some(id);
+            items.push(row);
+        }
+    }
+    let next_cursor = if has_more {
+        last_returned_id.map(|id| id.to_string())
+    } else {
+        None
+    };
+    Ok(MatchPage {
+        items,
+        next_cursor,
+        coverage,
+    })
+}
+
+/// Load every active match row in discovery order for the JSONL export.
+///
+/// The exporter already holds a read transaction; this helper does not open
+/// a nested snapshot transaction.
+pub fn load_active_matches(conn: &Connection) -> Result<Vec<MatchRow>, CrawlError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT m.pattern_set, m.pattern, m.kind, m.url, m.host,
+                    m.match_text, m.context
+             FROM matches m
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM excluded_hosts e WHERE e.host = m.host
+             )
+             ORDER BY m.id ASC",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(storage_error)?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let (pattern_set, pattern, kind, url, host, match_text, context) =
+            row.map_err(storage_error)?;
+        matches.push(match_row_from_values(
+            pattern_set,
+            pattern,
+            kind,
+            url,
+            host,
+            match_text,
+            context,
+        )?);
+    }
+    Ok(matches)
+}
+
+/// Aggregate scan coverage counters for active hosts.
+pub fn load_scan_coverage(conn: &Connection) -> Result<ScanCoverage, CrawlError> {
+    let counts = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN s.outcome IN ('scanned', 'partial') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN s.outcome = 'partial' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN s.outcome = 'non_text' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN s.outcome = 'failed' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN s.truncated = 1 THEN 1 ELSE 0 END), 0)
+             FROM scan_results s
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM excluded_hosts e WHERE e.host = s.host
+             )",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .map_err(storage_error)?;
+    Ok(ScanCoverage {
+        pages_scanned: counts.0.max(0) as u64,
+        pages_partial: counts.1.max(0) as u64,
+        non_text_skipped: counts.2.max(0) as u64,
+        scan_failed: counts.3.max(0) as u64,
+        matches_truncated: counts.4.max(0) as u64,
+    })
+}
+
+/// Count pages skipped for raw saving because no HTTP response existed.
+pub fn count_raw_skipped(conn: &Connection) -> Result<u64, CrawlError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM urls WHERE raw_skipped = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    Ok(count.max(0) as u64)
 }
 
 pub(crate) fn storage_error(error: rusqlite::Error) -> CrawlError {

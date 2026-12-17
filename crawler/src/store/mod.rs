@@ -10,7 +10,9 @@ use std::thread::JoinHandle;
 use rusqlite::{Connection, OpenFlags};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::{LinkPage, LinkQuery, LinkRow, SubdomainList, SubdomainRecord};
+use crate::api::{
+    LinkPage, LinkQuery, LinkRow, MatchPage, MatchQuery, SubdomainList, SubdomainRecord,
+};
 use crate::clock::now_timestamp;
 use crate::config::{RunConfigSnapshot, RunSecrets};
 use crate::error::CrawlError;
@@ -19,8 +21,8 @@ use crate::events::{LogLevel, LogPage, PauseReason, RunSnapshot, RunState};
 pub use queries::{
     ArtifactFile, ArtifactPath, AttemptRecord, CachedRobots, ClaimedUrl, CommitOutcome,
     CommitPageResult, DiscoveredItem, DiscoveryDisposition, ExcludeHostOutcome, NewRun,
-    PageCommitData, RobotsOutcome, StoredRun, UrlCompletion, UrlKind, load_run, load_run_snapshot,
-    max_event_seq, run_progress,
+    PageCommitData, RobotsOutcome, ScanInsert, StoredRun, UrlCompletion, UrlKind, load_run,
+    load_run_snapshot, max_event_seq, run_progress,
 };
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -375,6 +377,11 @@ impl Store {
     /// Cursor-page classified links with search.
     pub fn query_links(&self, query: LinkQuery) -> Result<LinkPage, CrawlError> {
         self.read(move |connection| queries::query_links(connection, &query))
+    }
+
+    /// Cursor-page active flag matches with filters, search, and scan coverage.
+    pub fn query_matches(&self, query: MatchQuery) -> Result<MatchPage, CrawlError> {
+        self.read(move |connection| queries::query_matches(connection, &query))
     }
 
     /// Load active and excluded subdomain records.

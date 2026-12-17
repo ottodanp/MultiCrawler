@@ -10,12 +10,13 @@ use tokio::sync::{Mutex, mpsc, watch};
 use url::Url;
 use uuid::Uuid;
 
-use crate::api::{CrawlHandle, HandleInner, LinkKind, LinkRow};
+use crate::api::{CrawlHandle, HandleInner, LinkKind, LinkRow, MatchRow};
 use crate::clock::{now_timestamp, timestamp_after};
 use crate::config::{CrawlRunSpec, RunSecrets};
 use crate::error::CrawlError;
 use crate::events::{DataKind, LogEntry, LogLevel, PauseReason, RunEvent, RunProgress, RunState};
 use crate::extract::{ExtractedPage, extract_page};
+use crate::flags::{CompiledPatternSets, ScanOutcome};
 use crate::frontier::{FrontierPolicy, Precheck};
 use crate::gate::{RequestGate, RequestPermit};
 use crate::http::{
@@ -26,7 +27,7 @@ use crate::robots::{RobotsLoader, RobotsRules, origin_key};
 use crate::run_dir;
 use crate::store::queries::{
     AttemptRecord, CommitOutcome, DiscoveredItem, DiscoveryDisposition, NewRun, PageCommitData,
-    UrlCompletion, UrlKind,
+    ScanInsert, UrlCompletion, UrlKind,
 };
 use crate::store::{ClaimedUrl, Store};
 use crate::url_scope::{ScopeInfo, canonicalize_url, is_in_scope, scope_host_key};
@@ -242,6 +243,7 @@ pub(crate) async fn start_run(
     let config = spec.snapshot()?;
     let filters = FrontierPolicy::new(&spec)?;
     filters.validate_seed(&config.root_url)?;
+    let compiled_flags = CompiledPatternSets::compile(&spec.pattern_sets)?;
     run_dir::validate_run_dir(run_dir)?;
     run_dir::create_run_layout(run_dir)?;
 
@@ -293,12 +295,14 @@ pub(crate) async fn start_run(
     let task_run_dir = run_dir.to_path_buf();
     let task_spec = spec;
     let task_secrets = secrets;
+    let task_compiled_flags = compiled_flags;
     tokio::spawn(async move {
         let result = run_with_fallback(
             task_store,
             task_run_dir,
             task_spec,
             task_secrets,
+            task_compiled_flags,
             gate,
             emitter,
             control,
@@ -312,16 +316,28 @@ pub(crate) async fn start_run(
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with_fallback(
     store: Store,
     run_dir: PathBuf,
     spec: CrawlRunSpec,
     secrets: RunSecrets,
+    compiled_flags: CompiledPatternSets,
     gate: Arc<RequestGate>,
     emitter: Arc<EventEmitter>,
     control: Arc<RunControl>,
 ) -> Result<(), CrawlError> {
-    let result = run_supervisor(&store, &run_dir, &spec, &secrets, &gate, &emitter, &control).await;
+    let result = run_supervisor(
+        &store,
+        &run_dir,
+        &spec,
+        &secrets,
+        &compiled_flags,
+        &gate,
+        &emitter,
+        &control,
+    )
+    .await;
     if let Err(error) = &result {
         let needs_fallback = match store.load_run() {
             Ok(run) => matches!(
@@ -406,6 +422,14 @@ enum WaitOutcome {
 enum ProcessOutcome {
     Continue,
     Cancelled,
+}
+
+#[derive(Default)]
+struct CommitExtras {
+    matches: Vec<MatchRow>,
+    scan: Option<ScanInsert>,
+    raw_skipped: bool,
+    completed_artifacts: Vec<String>,
 }
 
 fn control_state(control: &RunControl, host: &str) -> Option<WaitOutcome> {
@@ -573,6 +597,7 @@ struct RunContext<'a> {
     spec: &'a CrawlRunSpec,
     scope_info: &'a ScopeInfo,
     filters: &'a FrontierPolicy,
+    compiled_flags: &'a CompiledPatternSets,
     fetcher: &'a HttpSession,
     robots: Option<&'a RobotsLoader>,
     gate: &'a RequestGate,
@@ -816,8 +841,11 @@ impl<'a> RunContext<'a> {
         completion: UrlCompletion,
         links: Vec<LinkRow>,
         discovered: Vec<DiscoveredItem>,
+        extras: CommitExtras,
         success_message: Option<String>,
     ) -> Result<ProcessOutcome, CrawlError> {
+        let had_matches = !extras.matches.is_empty() || extras.scan.is_some();
+        let had_files = !extras.completed_artifacts.is_empty();
         let commit = self
             .store
             .commit_page_result(PageCommitData {
@@ -828,6 +856,10 @@ impl<'a> RunContext<'a> {
                 links,
                 discovered,
                 max_pages: self.filters.max_pages(),
+                matches: extras.matches,
+                scan: extras.scan,
+                raw_skipped: extras.raw_skipped,
+                completed_artifacts: extras.completed_artifacts,
                 now: now_timestamp(),
             })
             .await?;
@@ -836,13 +868,19 @@ impl<'a> RunContext<'a> {
                 if let Some(message) = success_message {
                     emit_log(self.store, self.emitter, LogLevel::Info, message).await?;
                 }
+                let mut kinds = Vec::new();
                 if commit.inserted_links > 0 || commit.inserted_urls > 0 {
-                    emit_data_changed(
-                        self.store,
-                        self.emitter,
-                        vec![DataKind::Subdomains, DataKind::Links],
-                    )
-                    .await?;
+                    kinds.push(DataKind::Subdomains);
+                    kinds.push(DataKind::Links);
+                }
+                if had_matches {
+                    kinds.push(DataKind::Matches);
+                }
+                if had_files {
+                    kinds.push(DataKind::Files);
+                }
+                if !kinds.is_empty() {
+                    emit_data_changed(self.store, self.emitter, kinds).await?;
                 }
                 Ok(ProcessOutcome::Continue)
             }
@@ -1004,8 +1042,11 @@ impl<'a> RunContext<'a> {
                     if is_html_content_type(response.content_type.as_deref())
                         && !response.body.is_empty()
                     {
-                        let body = String::from_utf8_lossy(&response.body);
-                        let extracted = extract_page(&body, &response.url);
+                        let decoded = crate::flags::decode_body(
+                            response.content_type.as_deref(),
+                            &response.body,
+                        );
+                        let extracted = extract_page(&decoded.text, &response.url);
                         match self
                             .build_discoveries(
                                 &claim,
@@ -1027,16 +1068,92 @@ impl<'a> RunContext<'a> {
                             }
                         }
                     }
+                    let mut extras = CommitExtras::default();
+                    let mut match_count = 0_usize;
+                    if !self.compiled_flags.is_empty() {
+                        let scan = crate::flags::scan_http_page(
+                            self.compiled_flags,
+                            &source_url,
+                            &current_host,
+                            response.content_type.as_deref(),
+                            &response.body,
+                        );
+                        if let Some(outcome) = scan.outcome {
+                            let encoding = scan.encoding.clone();
+                            let truncated = scan.truncated;
+                            let replacement_chars = scan.replacement_chars;
+                            match_count = scan.matches.len();
+                            if replacement_chars {
+                                emit_log(
+                                    self.store,
+                                    self.emitter,
+                                    LogLevel::Debug,
+                                    format!(
+                                        "Decoded {source_url} with replacement characters ({})",
+                                        encoding.as_deref().unwrap_or("unknown")
+                                    ),
+                                )
+                                .await?;
+                            }
+                            match outcome {
+                                ScanOutcome::NonText => {
+                                    emit_log(
+                                        self.store,
+                                        self.emitter,
+                                        LogLevel::Debug,
+                                        format!(
+                                            "Skipped flag scan for {source_url}: non-text content"
+                                        ),
+                                    )
+                                    .await?;
+                                }
+                                _ => {
+                                    emit_log(
+                                        self.store,
+                                        self.emitter,
+                                        LogLevel::Debug,
+                                        format!(
+                                            "Scanned {source_url}: {match_count} match(es){}{}",
+                                            if outcome == ScanOutcome::Partial {
+                                                " (partial scan)"
+                                            } else {
+                                                ""
+                                            },
+                                            if truncated { " (truncated)" } else { "" }
+                                        ),
+                                    )
+                                    .await?;
+                                }
+                            }
+                            extras.matches = scan.matches;
+                            extras.scan = Some(ScanInsert {
+                                url: source_url.clone(),
+                                host: current_host.clone(),
+                                outcome,
+                                truncated,
+                                encoding,
+                                replacement_chars,
+                            });
+                        }
+                    }
                     let message = format!(
-                        "Fetched {} -> HTTP {} ({} bytes, {} links, {} new URLs)",
+                        "Fetched {} -> HTTP {} ({} bytes, {} links, {} new URLs, {} matches)",
                         response.url,
                         response.status,
                         response.body_size(),
                         links.len(),
-                        discovered.len()
+                        discovered.len(),
+                        match_count
                     );
                     return self
-                        .commit_response(&claim, completion, links, discovered, Some(message))
+                        .commit_response(
+                            &claim,
+                            completion,
+                            links,
+                            discovered,
+                            extras,
+                            Some(message),
+                        )
                         .await;
                 }
                 AttemptOutcome::Redirect { status, target } => {
@@ -1103,7 +1220,14 @@ impl<'a> RunContext<'a> {
                         let mut links = std::mem::take(&mut redirect_links);
                         links.push(redirect_link);
                         return self
-                            .commit_response(&claim, completion, links, Vec::new(), Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                Vec::new(),
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     if self.control.is_host_excluded(&target_host)
@@ -1130,7 +1254,14 @@ impl<'a> RunContext<'a> {
                         let mut links = std::mem::take(&mut redirect_links);
                         links.push(redirect_link);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     if let Precheck::Skip(reason) =
@@ -1154,7 +1285,14 @@ impl<'a> RunContext<'a> {
                         let message = format!("Redirect target {target_url} skipped: {reason}");
                         let links = std::mem::take(&mut redirect_links);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     let target_rules = match self
@@ -1196,6 +1334,7 @@ impl<'a> RunContext<'a> {
                                     completion,
                                     links,
                                     discovered,
+                                    CommitExtras::default(),
                                     Some(message),
                                 )
                                 .await;
@@ -1224,7 +1363,14 @@ impl<'a> RunContext<'a> {
                         );
                         let links = std::mem::take(&mut redirect_links);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     let followed_hops = claim.redirect_hops.saturating_add(redirects_followed);
@@ -1281,7 +1427,14 @@ impl<'a> RunContext<'a> {
                         let mut links = std::mem::take(&mut redirect_links);
                         links.push(redirect_link);
                         return self
-                            .commit_response(&claim, completion, links, discovered, Some(message))
+                            .commit_response(
+                                &claim,
+                                completion,
+                                links,
+                                discovered,
+                                CommitExtras::default(),
+                                Some(message),
+                            )
                             .await;
                     }
                     redirect_links.push(redirect_link);
@@ -1486,11 +1639,13 @@ impl<'a> RunContext<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     store: &Store,
     run_dir: &Path,
     spec: &CrawlRunSpec,
     secrets: &RunSecrets,
+    compiled_flags: &CompiledPatternSets,
     gate: &Arc<RequestGate>,
     emitter: &EventEmitter,
     control: &RunControl,
@@ -1501,6 +1656,24 @@ async fn run_supervisor(
         .await?;
     emit_state_changed(store, emitter, RunState::Running, None, None, &started_at).await?;
     emit_log(store, emitter, LogLevel::Info, "Run started").await?;
+    if !compiled_flags.is_empty() {
+        let summaries = compiled_flags
+            .summaries()
+            .into_iter()
+            .map(|(name, count)| format!("{name} ({count} patterns)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        emit_log(
+            store,
+            emitter,
+            LogLevel::Info,
+            format!(
+                "Flag scanning configured: {} pattern sets ({summaries})",
+                compiled_flags.set_count()
+            ),
+        )
+        .await?;
+    }
     let running_progress = store.snapshot()?.progress;
     let progress_at = now_timestamp();
     emit_progress(
@@ -1541,6 +1714,7 @@ async fn run_supervisor(
         spec,
         scope_info: &scope_info,
         filters: &filters,
+        compiled_flags,
         fetcher: &fetcher,
         robots: robots.as_ref(),
         gate,

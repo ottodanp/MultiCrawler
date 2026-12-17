@@ -3,5 +3,5 @@
 pub mod html;
 pub mod links;
 
-pub use html::{RawDocument, RawLink, extract_document};
+pub use html::{RawDocument, RawLink, extract_document, html_visible_text};
 pub use links::{AssetRef, ExtractedLink, ExtractedPage, extract_page};
