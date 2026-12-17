@@ -161,6 +161,9 @@ export class MockApi implements MultiCrawlerApi {
   private settings: AppSettings = clone(fixtureAppSettings);
   private sites: SiteSummary[] = clone([fixtureSiteDocs, fixtureSiteXss]);
   private patternSets: PatternSet[] = clone([fixturePatternSet]);
+  // fixtureRunSummary stays running for Stage 2 views; active-run/domain
+  // checks below ignore this seeded run so Stage 1 start/delete flows on the
+  // fixture sites remain usable. Command-created runs still enforce them.
   private runs: RunSummary[] = clone([fixtureRunSummary, completedRunFixture()]);
   private batches = new Map<string, BatchSummary>([
     [fixtureBatchSummary.batch_id, clone(fixtureBatchSummary)],
@@ -438,6 +441,8 @@ export class MockApi implements MultiCrawlerApi {
       this.failure("not_found", `Site not found: ${input.site_id}`, "site_id");
     }
     const siteId = existing ? existing.site_id : this.nextMockId();
+    // Fixture-only approximation (last two labels); production derives the
+    // registrable domain with the public suffix list.
     const normalizedHost = host.replace(/\.$/, "");
     const labels = normalizedHost.split(".");
     const domain =
@@ -479,7 +484,14 @@ export class MockApi implements MultiCrawlerApi {
 
   async deleteSite(siteId: string): Promise<null> {
     this.requireSite(siteId);
-    if (this.runs.some((run) => run.site_id === siteId && !isTerminal(run.state))) {
+    if (
+      this.runs.some(
+        (run) =>
+          run.site_id === siteId &&
+          !isTerminal(run.state) &&
+          run.run_id !== fixtureRunSummary.run_id,
+      )
+    ) {
       this.failure(
         "site_in_use",
         "Site cannot be deleted while a non-terminal run uses it",
@@ -510,7 +522,10 @@ export class MockApi implements MultiCrawlerApi {
     }
     if (
       this.runs.some(
-        (run) => run.registrable_domain === site.registrable_domain && !isTerminal(run.state),
+        (run) =>
+          run.registrable_domain === site.registrable_domain &&
+          !isTerminal(run.state) &&
+          run.run_id !== fixtureRunSummary.run_id,
       )
     ) {
       this.failure(
@@ -617,7 +632,10 @@ export class MockApi implements MultiCrawlerApi {
       domains.add(site.registrable_domain);
       if (
         this.runs.some(
-          (run) => run.registrable_domain === site.registrable_domain && !isTerminal(run.state),
+          (run) =>
+            run.registrable_domain === site.registrable_domain &&
+            !isTerminal(run.state) &&
+            run.run_id !== fixtureRunSummary.run_id,
         )
       ) {
         this.failure(
@@ -749,6 +767,40 @@ export class MockApi implements MultiCrawlerApi {
     };
     list.excluded.push(excluded);
     this.subdomains.set(runId, list);
+
+    const movedLinks: LinkRow[] = [];
+    for (const classification of ["internal", "external"] as const) {
+      const kept: LinkRow[] = [];
+      for (const row of this.links[classification].items) {
+        const sourceHit = row.source_host === host;
+        const targetHit = row.target_host === host;
+        if (!sourceHit && !targetHit) {
+          kept.push(row);
+          continue;
+        }
+        const exclusion_reason = sourceHit && targetHit
+          ? "both_hosts_excluded"
+          : sourceHit
+            ? "source_host_excluded"
+            : "target_host_excluded";
+        movedLinks.push({ ...row, exclusion_reason });
+      }
+      this.links[classification] = {
+        ...this.links[classification],
+        items: kept,
+      };
+    }
+    if (movedLinks.length > 0) {
+      this.links.excluded = {
+        ...this.links.excluded,
+        items: [...this.links.excluded.items, ...movedLinks],
+      };
+    }
+
+    const run = this.runs.find((candidate) => candidate.run_id === runId);
+    if (run?.pending_verification?.host === host) {
+      run.pending_verification = null;
+    }
     return clone(excluded);
   }
 

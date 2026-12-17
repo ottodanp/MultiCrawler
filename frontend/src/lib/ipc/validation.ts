@@ -30,6 +30,7 @@ export interface SiteFormValues {
   max_pages: string;
   url_include_patterns: string;
   url_exclude_patterns: string;
+  respect_robots_txt: boolean;
 }
 
 export type SiteFormErrors = Partial<Record<SiteFieldKey, string>>;

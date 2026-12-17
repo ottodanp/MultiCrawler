@@ -1,9 +1,10 @@
 "use client";
 
-import { Button, Column, Feedback, Input, Row, Text, Textarea } from "@once-ui-system/core";
+import { Button, Column, Feedback, Input, Row, Text } from "@once-ui-system/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ViewShell } from "@/components/view-shell";
 import { RunLauncher } from "@/features/runs/RunLauncher";
+import { CrawlSettingsSection } from "./CrawlSettingsSection";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { SiteSummary, StartRunResult } from "@/lib/ipc/types";
 import {
@@ -15,12 +16,7 @@ import {
 } from "@/lib/ipc/validation";
 import { routeToHash, type Route } from "@/lib/routing/hash-route";
 import { describeError, useAppStore } from "@/lib/store/app-store";
-import {
-  CRAWL_FIELD_HELP,
-  scopeSentence,
-  siteFormValuesFromSite,
-  siteInputFromForm,
-} from "./crawl-fields";
+import { siteFormValuesFromSite, siteInputFromForm } from "./crawl-fields";
 
 function defaultNavigate(route: Route) {
   if (typeof window !== "undefined") {
@@ -106,6 +102,12 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
       delete next[field];
       return next;
     });
+    setFormError(null);
+    setSaveMessage(null);
+  }
+
+  function updateRobots(checked: boolean) {
+    setValues((current) => ({ ...current, respect_robots_txt: checked }));
     setFormError(null);
     setSaveMessage(null);
   }
@@ -221,131 +223,24 @@ export function SiteEditor({ siteId = null, navigate }: SiteEditorProps) {
       title={siteId ? "Edit site" : "New site"}
       description="Configure the site URL and crawl limits for future runs."
     >
-      {baseSite ? (
-        <Column fillWidth background="page" border radius="m" padding="12" gap="4">
-          <Text textVariant="label-strong-s">Crawl scope</Text>
-          <Text textVariant="body-default-s" onBackground="brand-medium">
-            {baseSite.registrable_domain}
-          </Text>
-          <Text textVariant="body-default-s">{scopeSentence()}</Text>
-        </Column>
-      ) : null}
+      <Input
+        id="site-name"
+        label="Site name"
+        value={values.name}
+        disabled={saving}
+        onChange={(event) => updateField("name", event.target.value)}
+        error={Boolean(errors.name)}
+        errorMessage={errors.name}
+      />
 
-      <Column fillWidth gap="16">
-        <Input
-          id="site-name"
-          label="Site name"
-          value={values.name}
-          onChange={(event) => updateField("name", event.target.value)}
-          error={Boolean(errors.name)}
-          errorMessage={errors.name}
-        />
-
-        <Input
-          id="site-root_url"
-          label="Root URL"
-          placeholder="https://site.example.test/"
-          value={values.root_url}
-          onChange={(event) => updateField("root_url", event.target.value)}
-          error={Boolean(errors.root_url)}
-          errorMessage={errors.root_url}
-          description={CRAWL_FIELD_HELP.root_url}
-        />
-
-        <Row gap="16" wrap fillWidth>
-          <Column flex={1} minWidth="12rem">
-            <Input
-              id="site-per_site_concurrency"
-              label="Per-site concurrency"
-              inputMode="numeric"
-              value={values.per_site_concurrency}
-              onChange={(event) =>
-                updateField("per_site_concurrency", event.target.value)
-              }
-              error={Boolean(errors.per_site_concurrency)}
-              errorMessage={errors.per_site_concurrency}
-              description={CRAWL_FIELD_HELP.per_site_concurrency}
-            />
-          </Column>
-          <Column flex={1} minWidth="12rem">
-            <Input
-              id="site-request_delay_ms"
-              label="Request delay (ms)"
-              inputMode="numeric"
-              value={values.request_delay_ms}
-              onChange={(event) =>
-                updateField("request_delay_ms", event.target.value)
-              }
-              error={Boolean(errors.request_delay_ms)}
-              errorMessage={errors.request_delay_ms}
-              description={CRAWL_FIELD_HELP.request_delay_ms}
-            />
-          </Column>
-        </Row>
-
-        <Row gap="16" wrap fillWidth>
-          <Column flex={1} minWidth="12rem" gap="4">
-            <Input
-              id="site-max_depth"
-              label="Maximum depth"
-              inputMode="numeric"
-              value={values.max_depth}
-              onChange={(event) => updateField("max_depth", event.target.value)}
-              error={Boolean(errors.max_depth)}
-              errorMessage={errors.max_depth}
-              description={CRAWL_FIELD_HELP.max_depth}
-            />
-            {values.max_depth.trim() === "0" ? (
-              <Text textVariant="body-default-xs" onBackground="warning-medium">
-                0 means unlimited depth.
-              </Text>
-            ) : null}
-          </Column>
-          <Column flex={1} minWidth="12rem" gap="4">
-            <Input
-              id="site-max_pages"
-              label="Maximum pages"
-              inputMode="numeric"
-              value={values.max_pages}
-              onChange={(event) => updateField("max_pages", event.target.value)}
-              error={Boolean(errors.max_pages)}
-              errorMessage={errors.max_pages}
-              description={CRAWL_FIELD_HELP.max_pages}
-            />
-            {values.max_pages.trim() === "0" ? (
-              <Text textVariant="body-default-xs" onBackground="warning-medium">
-                0 means unlimited pages.
-              </Text>
-            ) : null}
-          </Column>
-        </Row>
-
-        <Textarea
-          id="site-url_include_patterns"
-          label="URL include patterns"
-          value={values.url_include_patterns}
-          onChange={(event) =>
-            updateField("url_include_patterns", event.target.value)
-          }
-          error={Boolean(errors.url_include_patterns)}
-          errorMessage={errors.url_include_patterns}
-          description={CRAWL_FIELD_HELP.url_include_patterns}
-          lines={{ min: 2, max: 6 }}
-        />
-
-        <Textarea
-          id="site-url_exclude_patterns"
-          label="URL exclude patterns"
-          value={values.url_exclude_patterns}
-          onChange={(event) =>
-            updateField("url_exclude_patterns", event.target.value)
-          }
-          error={Boolean(errors.url_exclude_patterns)}
-          errorMessage={errors.url_exclude_patterns}
-          description={CRAWL_FIELD_HELP.url_exclude_patterns}
-          lines={{ min: 2, max: 6 }}
-        />
-      </Column>
+      <CrawlSettingsSection
+        values={values}
+        errors={errors}
+        savedSite={baseSite}
+        disabled={saving}
+        onFieldChange={updateField}
+        onRobotsChange={updateRobots}
+      />
 
       {formError ? (
         <Feedback

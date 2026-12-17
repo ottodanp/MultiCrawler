@@ -24,8 +24,8 @@ npm.cmd install
 - `src/app/layout.tsx` imports Once UI styles, loads bundled local fonts from `src/fonts/` with `next/font/local`, renders `ThemeInit`, and wraps the app in `Providers`.
 - `once-ui.config.ts` defines the `ops` theme preset with `solid: "color"`.
 - `src/components/app-shell.tsx` is the single hash-routed operations shell. `src/lib/routing/hash-route.ts` parses and builds `#/`, `#/sites`, `#/sites/new`, `#/sites/<id>`, `#/batches/<id>`, `#/runs/<id>/<tab>`, `#/history`, `#/patterns`, and `#/settings`; unknown hashes fall back to the Dashboard.
-- `src/features/sites/` contains the saved site list, site editor (crawl limits, URL patterns, validation, save-before-start), delete confirmation dialog, and crawl field helpers.
-- `src/features/runs/` contains the single-run launcher and live run overview; `src/features/logs/LogPanel.tsx` renders the bounded, paged, follow-tail run log.
+- `src/features/sites/` contains the saved site list, site editor (crawl limits, URL patterns, robots.txt toggle, validation, save-before-start), delete confirmation dialog, and crawl field helpers.
+- `src/features/runs/` contains the single-run launcher, live run overview with effective-setting warnings, tabbed Run Details shell, subdomain exclusion dialog, cancel-run dialog, and the paginated Links explorer; `src/features/logs/LogPanel.tsx` renders the bounded, paged, follow-tail run log.
 - `src/lib/ipc/types.ts` mirrors the stage contract's DTO Reference (v1), command requests, and stream events with snake_case wire names.
 - `src/lib/ipc/api.ts` defines `MultiCrawlerApi`; `src/lib/ipc/tauri-api.ts` is the only module importing `@tauri-apps/api/core`; `src/lib/ipc/mock-api.ts` is the deterministic in-memory adapter used in browser development and tests.
 - `src/lib/ipc/fixtures.ts` holds typed fixtures and the deterministic stream event sequence used by the contract-parity tests.
