@@ -21,6 +21,17 @@ fn main() {
             "delete_pattern_set",
             "list_run_matches",
             "list_run_files",
+            "start_batch",
+            "get_batch",
+            "pause_run",
+            "resume_run",
+            "begin_verification",
+            "complete_verification",
+            "skip_verification",
+            "set_cookie_header",
+            "clear_cookie_header",
+            "get_session_status",
+            "list_runs",
         ]),
     ))
     .expect("failed to run tauri-build");

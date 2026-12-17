@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +69,7 @@ struct TestRoute {
     content_type: String,
     body: String,
     location: Option<String>,
+    headers: Vec<(String, String)>,
     delay: Option<Duration>,
 }
 
@@ -75,6 +77,62 @@ struct TestRoute {
 struct RecordedRequest {
     host: String,
     path: String,
+    headers: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct ConcurrencyTracker {
+    current: AtomicUsize,
+    max: AtomicUsize,
+    per_host: Mutex<HashMap<String, (usize, usize)>>,
+}
+
+impl ConcurrencyTracker {
+    fn enter(self: &Arc<Self>, host: String) -> RequestGuard {
+        let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max.fetch_max(current, Ordering::SeqCst);
+        if let Ok(mut map) = self.per_host.lock() {
+            let entry = map.entry(host.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            if entry.0 > entry.1 {
+                entry.1 = entry.0;
+            }
+        }
+        RequestGuard {
+            tracker: Arc::clone(self),
+            host,
+        }
+    }
+
+    fn leave(&self, host: &str) {
+        self.current.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut map) = self.per_host.lock()
+            && let Some(entry) = map.get_mut(host)
+        {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+
+    fn reset_peaks(&self) {
+        let current = self.current.load(Ordering::SeqCst);
+        self.max.store(current, Ordering::SeqCst);
+        if let Ok(mut map) = self.per_host.lock() {
+            for entry in map.values_mut() {
+                entry.1 = entry.0;
+            }
+        }
+    }
+}
+
+struct RequestGuard {
+    tracker: Arc<ConcurrencyTracker>,
+    host: String,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.tracker.leave(&self.host);
+    }
 }
 
 /// Minimal HTTP/1.1 fixture server for client tests.
@@ -84,6 +142,7 @@ pub struct TestServer {
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     delays: Arc<Mutex<HashMap<String, Duration>>>,
     routes: Arc<Mutex<HashMap<(String, String), TestRoute>>>,
+    concurrency: Arc<ConcurrencyTracker>,
     accept_task: JoinHandle<()>,
 }
 
@@ -102,9 +161,11 @@ impl TestServer {
         let delays = Arc::new(Mutex::new(HashMap::new()));
         let routes: Arc<Mutex<HashMap<(String, String), TestRoute>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let concurrency = Arc::new(ConcurrencyTracker::default());
         let accept_requests = Arc::clone(&requests);
         let accept_delays = Arc::clone(&delays);
         let accept_routes = Arc::clone(&routes);
+        let accept_concurrency = Arc::clone(&concurrency);
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -114,6 +175,7 @@ impl TestServer {
                 let requests = Arc::clone(&accept_requests);
                 let delays = Arc::clone(&accept_delays);
                 let routes = Arc::clone(&accept_routes);
+                let concurrency = Arc::clone(&accept_concurrency);
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 16 * 1024];
                     let read = match socket.read(&mut buffer).await {
@@ -122,25 +184,34 @@ impl TestServer {
                     };
                     let request = String::from_utf8_lossy(&buffer[..read]);
                     let mut host = String::new();
-                    for line in request.lines().skip(1) {
+                    let mut headers = HashMap::new();
+                    let mut request_line = true;
+                    for line in request.lines() {
                         if line.is_empty() {
                             break;
                         }
-                        if let Some((name, value)) = line.split_once(':')
-                            && name.trim().eq_ignore_ascii_case("host")
-                        {
-                            let raw = value.trim().to_ascii_lowercase();
-                            host = raw
-                                .strip_prefix('[')
-                                .and_then(|rest| {
-                                    rest.split(']').next().map(|inner| format!("[{inner}]"))
-                                })
-                                .unwrap_or_else(|| {
-                                    raw.split(':').next().unwrap_or_default().to_owned()
-                                });
-                            break;
+                        if request_line {
+                            request_line = false;
+                            continue;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            let name = name.trim().to_ascii_lowercase();
+                            let value = value.trim().to_owned();
+                            if name == "host" && host.is_empty() {
+                                let raw = value.to_ascii_lowercase();
+                                host = raw
+                                    .strip_prefix('[')
+                                    .and_then(|rest| {
+                                        rest.split(']').next().map(|inner| format!("[{inner}]"))
+                                    })
+                                    .unwrap_or_else(|| {
+                                        raw.split(':').next().unwrap_or_default().to_owned()
+                                    });
+                            }
+                            headers.insert(name, value);
                         }
                     }
+                    let _guard = concurrency.enter(host.clone());
                     let path = request
                         .lines()
                         .next()
@@ -151,6 +222,7 @@ impl TestServer {
                         log.push(RecordedRequest {
                             host: host.clone(),
                             path: path.clone(),
+                            headers,
                         });
                     }
                     let route = routes
@@ -170,6 +242,9 @@ impl TestServer {
                         );
                         if let Some(location) = route.location {
                             headers.push_str(&format!("Location: {location}\r\n"));
+                        }
+                        for (name, value) in &route.headers {
+                            headers.push_str(&format!("{name}: {value}\r\n"));
                         }
                         headers.push_str("Connection: close\r\n\r\n");
                         let response = format!("{headers}{}", route.body);
@@ -204,6 +279,7 @@ impl TestServer {
             requests,
             delays,
             routes,
+            concurrency,
             accept_task,
         }
     }
@@ -232,6 +308,7 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: body.to_owned(),
                 location: None,
+                headers: Vec::new(),
                 delay: None,
             },
         );
@@ -246,6 +323,7 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: body.to_owned(),
                 location: None,
+                headers: Vec::new(),
                 delay: Some(delay),
             },
         );
@@ -260,6 +338,47 @@ impl TestServer {
                 content_type: "text/html; charset=utf-8".to_owned(),
                 body: String::new(),
                 location: Some(location.to_owned()),
+                headers: Vec::new(),
+                delay: None,
+            },
+        );
+    }
+
+    pub fn set_status_page(&self, host: &str, path: &str, status: u16, body: &str) {
+        self.set_route(
+            host,
+            path,
+            TestRoute {
+                status,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                body: body.to_owned(),
+                location: None,
+                headers: Vec::new(),
+                delay: None,
+            },
+        );
+    }
+
+    pub fn set_response(
+        &self,
+        host: &str,
+        path: &str,
+        status: u16,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) {
+        self.set_route(
+            host,
+            path,
+            TestRoute {
+                status,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                body: body.to_owned(),
+                location: None,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
                 delay: None,
             },
         );
@@ -290,6 +409,36 @@ impl TestServer {
             .filter(|request| request.host == host)
             .map(|request| request.path.clone())
             .collect()
+    }
+
+    pub fn header_values(&self, host: &str, header: &str) -> Vec<String> {
+        let host = host.to_ascii_lowercase();
+        let header = header.to_ascii_lowercase();
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .iter()
+            .filter(|request| request.host == host)
+            .filter_map(|request| request.headers.get(&header).cloned())
+            .collect()
+    }
+
+    pub fn max_concurrent_requests(&self) -> usize {
+        self.concurrency.max.load(Ordering::SeqCst)
+    }
+
+    pub fn max_concurrent_for_host(&self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        self.concurrency
+            .per_host
+            .lock()
+            .expect("per-host concurrency lock")
+            .get(&host)
+            .map_or(0, |entry| entry.1)
+    }
+
+    pub fn reset_concurrency_peaks(&self) {
+        self.concurrency.reset_peaks();
     }
 }
 

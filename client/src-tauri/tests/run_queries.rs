@@ -50,10 +50,11 @@ async fn setup_manager(temp: &TempDir) -> RunManager {
     })
     .await
     .expect("set settings");
-    RunManager::new(
+    RunManager::new_with_local_data(
         db,
         RequestGate::new(8),
         Arc::new(SystemFolderOpener) as Arc<dyn FolderOpener>,
+        temp.join("local-app-data"),
     )
 }
 

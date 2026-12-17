@@ -8,7 +8,7 @@ use multicrawler_client_lib::db::schema::SCHEMA_VERSION;
 use multicrawler_client_lib::db::{
     AppDb, AppSettings, NewRunRecord, Pattern, PatternKind, PatternSetInput, SiteInput,
 };
-use multicrawler_crawler::{JsMode, RunSnapshot, RunState};
+use multicrawler_crawler::{CrawlRunSpec, JsMode, RunSnapshot, RunState};
 use rusqlite::Connection;
 use support::{TempDir, site_input};
 use uuid::Uuid;
@@ -55,7 +55,7 @@ async fn migrations_create_schema_are_idempotent_and_upgrade_v0_fixture() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     let mut tables: Vec<String> = connection
         .prepare(
             "SELECT name FROM sqlite_master
@@ -88,6 +88,19 @@ async fn migrations_create_schema_are_idempotent_and_upgrade_v0_fixture() {
         )
         .expect("count strict tables");
     assert_eq!(strict_table_count, 6);
+    let mut statement = connection
+        .prepare("PRAGMA table_info(runs)")
+        .expect("prepare runs table_info");
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query runs columns")
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        columns.contains(&"last_event_seq".to_owned()),
+        "v3 runs table must include last_event_seq: {columns:?}"
+    );
+    drop(statement);
     drop(connection);
 
     {
@@ -128,7 +141,7 @@ async fn migrations_create_schema_are_idempotent_and_upgrade_v0_fixture() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let kept: String = connection
         .query_row("SELECT payload FROM legacy_nodes", [], |row| row.get(0))
         .expect("legacy table preserved");
@@ -583,5 +596,136 @@ async fn app_database_schema_and_file_never_store_secret_canary() {
             .windows(canary.len())
             .any(|window| window == canary.as_bytes()),
         "raw SQLite bytes must not contain a secret canary"
+    );
+}
+
+#[tokio::test]
+async fn migration_v2_to_v3_adds_last_event_seq_default_zero_and_preserves_data() {
+    let temp = TempDir::new("v2-to-v3");
+    let db_path = temp.join("app.db");
+    let output_root = temp.join("v2-output");
+    let run_dir = temp.join("v2-run-dir");
+    let site_id;
+    let run_id = "01900000-0000-7000-8000-000000000771".to_owned();
+    let batch_id = "01900000-0000-7000-8000-000000000772".to_owned();
+    {
+        let db = AppDb::open(&db_path).expect("create v3 then downgrade fixture");
+        db.set_app_settings(AppSettings {
+            output_root: output_root.to_string_lossy().into_owned(),
+            global_concurrency: 12,
+        })
+        .await
+        .expect("seed settings");
+        let site = db
+            .save_site(site_input("Preserved V2", "https://v2.example.test/"))
+            .await
+            .expect("seed site");
+        site_id = site.site_id;
+        let config = CrawlRunSpec {
+            root_url: "https://v2.example.test/".to_owned(),
+            ..CrawlRunSpec::default()
+        }
+        .snapshot()
+        .expect("config");
+        db.insert_run_with_batch(NewRunRecord {
+            run_id: run_id.clone(),
+            batch_id,
+            site_id: site_id.clone(),
+            site_name: site.name,
+            root_url: config.root_url.clone(),
+            registrable_domain: config.registrable_domain.clone(),
+            output_dir: run_dir.to_string_lossy().into_owned(),
+            config,
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            batch_global_concurrency: 12,
+            update_global_concurrency: None,
+        })
+        .await
+        .expect("seed run");
+    }
+
+    // Turn the file into a genuine schema-v2 shape without last_event_seq.
+    {
+        let connection = Connection::open(&db_path).expect("open raw fixture");
+        connection
+            .execute_batch(
+                "ALTER TABLE runs DROP COLUMN last_event_seq;
+                 PRAGMA user_version = 2;",
+            )
+            .expect("downgrade fixture to v2 shape");
+        let mut statement = connection
+            .prepare("PRAGMA table_info(runs)")
+            .expect("prepare runs columns");
+        let columns: Vec<String> = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query runs columns")
+            .map(Result::unwrap)
+            .collect();
+        assert!(!columns.contains(&"last_event_seq".to_owned()));
+    }
+
+    let db = AppDb::open(&db_path).expect("upgrade v2 fixture to v3");
+    let settings = db.get_app_settings().await.expect("settings preserved");
+    assert_eq!(settings.global_concurrency, 12);
+    assert_eq!(
+        settings.output_root,
+        output_root.to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        db.get_site(&site_id)
+            .await
+            .expect("site read")
+            .expect("site preserved")
+            .name,
+        "Preserved V2"
+    );
+    let stored_run = db
+        .get_run(&run_id)
+        .await
+        .expect("run read")
+        .expect("run preserved");
+    assert_eq!(stored_run.state, RunState::Queued);
+    assert_eq!(stored_run.output_dir, run_dir.to_string_lossy());
+    assert_eq!(
+        stored_run.last_event_seq, 0,
+        "new v3 column must default existing rows to zero"
+    );
+
+    let connection = Connection::open(&db_path).expect("open upgraded raw db");
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, 3);
+    let mut statement = connection
+        .prepare("PRAGMA table_info(runs)")
+        .expect("prepare runs columns");
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query runs columns")
+        .map(Result::unwrap)
+        .collect();
+    assert!(columns.contains(&"last_event_seq".to_owned()));
+    let table_sql: String = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runs'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read runs table sql");
+    assert!(table_sql.contains("STRICT"));
+    drop(statement);
+    drop(connection);
+
+    // Reopening an already-v3 database is idempotent and keeps the fence value.
+    drop(db);
+    let reopened = AppDb::open(&db_path).expect("reopen v3");
+    assert_eq!(
+        reopened
+            .get_run(&run_id)
+            .await
+            .expect("run read")
+            .expect("run preserved")
+            .last_event_seq,
+        0
     );
 }

@@ -11,14 +11,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use multicrawler_crawler::{PauseReason, RunProgress, RunSnapshot, RunState};
+use multicrawler_crawler::{
+    PauseReason, PendingVerification, RunProgress, RunSnapshot, RunState, VerificationOutcome,
+};
 use rusqlite::Connection;
 
 use crate::error::CmdError;
 
 pub use multicrawler_crawler::{Pattern, PatternKind, PatternSet};
 pub use pattern_sets::PatternSetInput;
-pub use runs::{NewRunRecord, StoredRun};
+pub use runs::{BatchCounts, NewBatchRecord, NewRunRecord, RunListQuery, StoredBatch, StoredRun};
 pub use settings::AppSettings;
 pub use sites::{ResolvedRunSnapshot, SiteInput, SiteSummary};
 
@@ -288,9 +290,119 @@ impl AppDb {
             .await
     }
 
-    /// Insert a batch, its queued run row, and batch membership atomically.
+    /// Insert a batch, its queued run rows, and batch membership atomically.
     pub async fn insert_run_with_batch(&self, record: NewRunRecord) -> Result<(), CmdError> {
         self.call(move |connection| runs::insert_run_with_batch(connection, &record))
+            .await
+    }
+
+    /// Insert a multi-run batch and all queued run rows atomically.
+    pub async fn insert_batch(&self, record: NewBatchRecord) -> Result<(), CmdError> {
+        self.call(move |connection| runs::insert_batch_with_runs(connection, &record))
+            .await
+    }
+
+    /// Remove a batch and all of its runs created by a failed start attempt.
+    pub async fn rollback_started_batch(
+        &self,
+        batch_id: &str,
+        restore_global_concurrency: Option<u32>,
+    ) -> Result<(), CmdError> {
+        let batch_id = batch_id.to_owned();
+        self.call(move |connection| {
+            runs::rollback_started_batch(connection, &batch_id, restore_global_concurrency)
+        })
+        .await
+    }
+
+    /// Load one batch with its member runs in launch order.
+    pub async fn get_batch(&self, batch_id: &str) -> Result<Option<StoredBatch>, CmdError> {
+        let batch_id = batch_id.to_owned();
+        self.call(move |connection| runs::get_batch(connection, &batch_id))
+            .await
+    }
+
+    /// Compute batch member counts from the app database.
+    pub async fn batch_counts(&self, batch_id: &str) -> Result<Option<BatchCounts>, CmdError> {
+        let batch_id = batch_id.to_owned();
+        self.call(move |connection| runs::batch_counts(connection, &batch_id))
+            .await
+    }
+
+    /// Look up the batch that owns a run.
+    pub async fn run_batch_id(&self, run_id: &str) -> Result<Option<String>, CmdError> {
+        let run_id = run_id.to_owned();
+        self.call(move |connection| runs::run_batch_id(connection, &run_id))
+            .await
+    }
+
+    /// Load every non-terminal run row in creation order.
+    pub(crate) fn list_non_terminal_runs_blocking(&self) -> Result<Vec<StoredRun>, CmdError> {
+        self.call_blocking(|connection| runs::list_non_terminal_runs(connection))
+    }
+
+    /// Persist a reconciled startup row without overwriting terminal rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconcile_run_blocking(
+        &self,
+        run_id: &str,
+        state: RunState,
+        pause_reason: Option<PauseReason>,
+        error_summary: Option<&str>,
+        progress: &RunProgress,
+        pending_verification: Option<&PendingVerification>,
+        at: &str,
+        mark_started: bool,
+        mark_finished: bool,
+    ) -> Result<(), CmdError> {
+        let run_id = run_id.to_owned();
+        let error_summary = error_summary.map(str::to_owned);
+        let progress = progress.clone();
+        let pending_verification = pending_verification.cloned();
+        let at = at.to_owned();
+        self.call_blocking(move |connection| {
+            runs::reconcile_run(
+                connection,
+                &run_id,
+                state,
+                pause_reason,
+                error_summary.as_deref(),
+                &progress,
+                pending_verification.as_ref(),
+                &at,
+                mark_started,
+                mark_finished,
+            )
+        })
+    }
+
+    /// Explicitly transition a paused or interrupted run to running on resume.
+    pub async fn mark_run_resumed(&self, run_id: &str, at: &str) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let at = at.to_owned();
+        self.call(move |connection| runs::mark_run_resumed(connection, &run_id, &at, false))
+            .await
+    }
+
+    /// Resume a fresh-store run: the new crawler store restarts event seq at 1,
+    /// so reset the app-DB event fence to 0 in the same transition. This is
+    /// the documented exception to monotonic direct client transitions.
+    pub async fn mark_run_resumed_fresh(&self, run_id: &str, at: &str) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let at = at.to_owned();
+        self.call(move |connection| runs::mark_run_resumed(connection, &run_id, &at, true))
+            .await
+    }
+
+    /// Restore a paused/interrupted app-DB row after a failed resume attempt.
+    pub async fn restore_run_after_failed_resume(&self, stored: StoredRun) -> Result<(), CmdError> {
+        self.call(move |connection| runs::restore_run_after_failed_resume(connection, &stored))
+            .await
+    }
+
+    /// Cursor-page run history newest-first with optional state and host filters.
+    pub async fn list_runs(&self, query: RunListQuery) -> Result<Vec<StoredRun>, CmdError> {
+        self.call(move |connection| runs::list_runs_page(connection, &query))
             .await
     }
 
@@ -318,15 +430,16 @@ impl AppDb {
             .await
     }
 
-    /// Mirror a run state transition into the app database.
+    /// Mirror a run state transition into the app database using `seq` fencing.
     pub async fn update_run_state_from_event(
         &self,
         run_id: &str,
+        seq: u64,
         state: RunState,
         pause_reason: Option<PauseReason>,
         error_summary: Option<&str>,
         at: &str,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
         let error_summary = error_summary.map(str::to_owned);
         let at = at.to_owned();
@@ -334,6 +447,7 @@ impl AppDb {
             runs::update_run_state_from_event(
                 connection,
                 &run_id,
+                seq,
                 state,
                 pause_reason,
                 error_summary.as_deref(),
@@ -343,29 +457,75 @@ impl AppDb {
         .await
     }
 
-    /// Mirror coalesced run progress into the app database.
+    /// Mirror coalesced run progress into the app database using `seq` fencing.
     pub async fn update_run_progress(
         &self,
         run_id: &str,
+        seq: u64,
         progress: RunProgress,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
-        self.call(move |connection| runs::update_run_progress(connection, &run_id, &progress))
+        self.call(move |connection| runs::update_run_progress(connection, &run_id, seq, &progress))
             .await
     }
 
-    /// Mirror a terminal run-finished event into the app database.
+    /// Mirror a verification-required event with `seq` fencing.
+    pub async fn update_run_verification_required(
+        &self,
+        run_id: &str,
+        seq: u64,
+        pending: PendingVerification,
+    ) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        self.call(move |connection| {
+            runs::update_run_verification_required(connection, &run_id, seq, &pending)
+        })
+        .await
+    }
+
+    /// Mirror a verification-resolved event with `seq` fencing.
+    pub async fn update_run_verification_resolved(
+        &self,
+        run_id: &str,
+        seq: u64,
+        host: &str,
+        outcome: VerificationOutcome,
+    ) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let host = host.to_owned();
+        self.call(move |connection| {
+            runs::update_run_verification_resolved(connection, &run_id, seq, &host, outcome)
+        })
+        .await
+    }
+
+    /// Directly clear a pending verification record for one excluded host.
+    pub async fn clear_pending_verification_for_host(
+        &self,
+        run_id: &str,
+        host: &str,
+    ) -> Result<bool, CmdError> {
+        let run_id = run_id.to_owned();
+        let host = host.to_owned();
+        self.call(move |connection| {
+            runs::clear_pending_verification_for_host(connection, &run_id, &host)
+        })
+        .await
+    }
+
+    /// Mirror a terminal run-finished event into the app database using `seq` fencing.
     pub async fn finish_run_from_event(
         &self,
         run_id: &str,
+        seq: u64,
         state: RunState,
         progress: RunProgress,
         at: &str,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let run_id = run_id.to_owned();
         let at = at.to_owned();
         self.call(move |connection| {
-            runs::finish_run_from_event(connection, &run_id, state, &progress, &at)
+            runs::finish_run_from_event(connection, &run_id, seq, state, &progress, &at)
         })
         .await
     }

@@ -3,35 +3,16 @@
 use std::path::Path;
 
 use multicrawler_crawler::{
-    CrawlHandle, FileListing, LinkClassification, LinkPage, LinkQuery, MatchPage, MatchQuery,
-    RunReader, SubdomainList, SubdomainRecord,
+    FileListing, LinkClassification, LinkPage, LinkQuery, MatchPage, MatchQuery, RunReader,
+    SubdomainList, SubdomainRecord,
 };
 
-use crate::clock::now_timestamp;
 use crate::db::StoredRun;
 use crate::error::CmdError;
 
-use super::{RunManager, run_not_found};
+use super::RunManager;
 
 impl RunManager {
-    fn active_handle(&self, run_id: &str) -> Option<CrawlHandle> {
-        let active = self
-            .inner
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.get(run_id).map(|run| run.handle.clone())
-    }
-
-    async fn stored_run_or_not_found(&self, run_id: &str) -> Result<StoredRun, CmdError> {
-        let run_id = run_id.trim();
-        self.inner
-            .db
-            .get_run(run_id)
-            .await?
-            .ok_or_else(|| run_not_found(run_id))
-    }
-
     fn reader_for(stored: &StoredRun) -> Result<RunReader, CmdError> {
         RunReader::open(Path::new(&stored.output_dir))
             .map_err(|error| CmdError::from(error).with_field("run_id"))
@@ -140,6 +121,7 @@ impl RunManager {
         run_id: &str,
         host: &str,
     ) -> Result<SubdomainRecord, CmdError> {
+        let _lifecycle_guard = self.inner.start_lock.lock().await;
         let stored = self.stored_run_or_not_found(run_id).await?;
         let run_id = stored.run_id.trim();
         let Some(handle) = self.active_handle(run_id) else {
@@ -152,35 +134,20 @@ impl RunManager {
                 field: Some("run_id".to_owned()),
             });
         };
-        handle.exclude_subdomain(host).await.map_err(CmdError::from)
-    }
-
-    /// Cancel an active run, persist its terminal snapshot, and return the summary.
-    pub async fn cancel_run(
-        &self,
-        run_id: &str,
-    ) -> Result<super::run_handle::RunSummary, CmdError> {
-        let stored = self.stored_run_or_not_found(run_id).await?;
-        let run_id = stored.run_id.trim();
-        let Some(handle) = self.active_handle(run_id) else {
-            return Err(CmdError {
-                code: "invalid_state_transition".to_owned(),
-                message: format!(
-                    "cannot cancel a run: run has no active handle (stored state {})",
-                    stored.state.as_str()
-                ),
-                field: Some("run_id".to_owned()),
-            });
-        };
-        let snapshot = handle
-            .cancel()
+        let record = handle
+            .exclude_subdomain(host)
             .await
-            .map_err(|error| CmdError::from(error).with_field("run_id"))?;
-        let finished_at = now_timestamp();
+            .map_err(CmdError::from)?;
+        // The crawler supervisor has already acknowledged closing any visible
+        // verification browser; clear the app-DB pending record for this host
+        // synchronously so the follow-up command sees a closed verification
+        // flow without waiting for event-pump delivery. Lifecycle locking
+        // prevents a concurrent verification snapshot sync from restoring it.
         self.inner
             .db
-            .sync_run_snapshot(run_id, snapshot, &finished_at)
+            .clear_pending_verification_for_host(run_id, host)
             .await?;
-        self.get_run(run_id).await
+        self.notify_batch_progress(run_id);
+        Ok(record)
     }
 }

@@ -171,6 +171,17 @@ fn capabilities_grant_only_core_and_manifest_commands_on_main_window() {
         "delete_pattern_set",
         "list_run_matches",
         "list_run_files",
+        "start_batch",
+        "get_batch",
+        "pause_run",
+        "resume_run",
+        "begin_verification",
+        "complete_verification",
+        "skip_verification",
+        "set_cookie_header",
+        "clear_cookie_header",
+        "get_session_status",
+        "list_runs",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -268,7 +279,7 @@ fn get_app_info_returns_contract_versions_and_snake_case_fields() {
 
     assert!(!info.app_version.trim().is_empty());
     assert_eq!(info.contract_version, 1);
-    assert_eq!(info.schema_version, 2);
+    assert_eq!(info.schema_version, 3);
 
     let serialized = serde_json::to_value(&info).expect("AppInfo serializes");
     assert_eq!(
@@ -276,7 +287,75 @@ fn get_app_info_returns_contract_versions_and_snake_case_fields() {
         json!({
             "app_version": info.app_version,
             "contract_version": 1,
-            "schema_version": 2,
+            "schema_version": 3,
+        })
+    );
+}
+
+#[test]
+fn command_request_and_response_dtos_serialize_snake_case_optional_fields() {
+    use multicrawler_client_lib::manager::history::RunPage;
+    use multicrawler_client_lib::manager::{StartBatchRequest, StartRunRequest};
+    use multicrawler_client_lib::secrets::SessionStatus;
+
+    let batch: StartBatchRequest =
+        serde_json::from_value(json!({"site_ids": ["a", "b"]})).expect("optional batch fields");
+    assert_eq!(batch.site_ids, vec!["a", "b"]);
+    assert_eq!(batch.global_concurrency, None);
+    assert_eq!(batch.output_root, None);
+    assert_eq!(
+        serde_json::to_value(StartBatchRequest {
+            site_ids: vec!["a".to_owned()],
+            global_concurrency: None,
+            output_root: None,
+        })
+        .expect("batch request JSON"),
+        json!({
+            "site_ids": ["a"],
+            "global_concurrency": null,
+            "output_root": null,
+        })
+    );
+
+    let run: StartRunRequest =
+        serde_json::from_value(json!({"site_id": "site"})).expect("optional run fields");
+    assert_eq!(run.site_id, "site");
+    assert_eq!(run.per_site_concurrency, None);
+    assert_eq!(run.global_concurrency, None);
+    assert_eq!(run.output_root, None);
+    assert_eq!(
+        serde_json::to_value(StartRunRequest {
+            site_id: "site".to_owned(),
+            ..StartRunRequest::default()
+        })
+        .expect("run request JSON"),
+        json!({
+            "site_id": "site",
+            "per_site_concurrency": null,
+            "global_concurrency": null,
+            "output_root": null,
+        })
+    );
+
+    assert_eq!(
+        serde_json::to_value(RunPage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+        .expect("RunPage JSON"),
+        json!({"items": [], "next_cursor": null})
+    );
+    assert_eq!(
+        serde_json::to_value(SessionStatus {
+            cookie_header_present: false,
+            cookie_header_length: 0,
+            profile_exists: false,
+        })
+        .expect("SessionStatus JSON"),
+        json!({
+            "cookie_header_present": false,
+            "cookie_header_length": 0,
+            "profile_exists": false,
         })
     );
 }
