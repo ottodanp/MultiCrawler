@@ -11,7 +11,7 @@ This directory records verification evidence for every stage. It is part of the 
 | [stage-2.md](stage-2.md) | Completed — gate passed with recorded gaps (clicked-UI E2E/live UI smoke, Stage 4 follow-ups) |
 | [stage-3.md](stage-3.md) | Completed — gate passed with recorded gaps (clicked-UI E2E/live UI smoke, Stage 4/5 carryovers) |
 | [stage-4.md](stage-4.md) | Completed — gate passed with recorded gaps (clicked-UI/live verification, Edge real tests, KI-21/22 residuals) |
-| [stage-5.md](stage-5.md) | Not started |
+| [stage-5.md](stage-5.md) | Completed — gate passed with recorded gaps (clicked-UI/WebView2 console/clean-VM offline/signing/manual accessibility) |
 | [TEMPLATE.md](TEMPLATE.md) | Template for updating a stage record |
 
 ## Recording Rules
