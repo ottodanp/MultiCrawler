@@ -42,7 +42,7 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler U10 merged to `main` `48c0798` (215 tests + 3 ignored). U11 returned `b4f903d` (pause/resume/cancel, durable retry parking, crash/storage recovery, concurrency, test hooks, 234 tests + 3 ignored real-browser passed); independent review running. After acceptance: merge crawler U11, sync client, rerun all client tests/strengthen paused-resume assertions, merge client, Stage 4 gate.
+- crawler U10 merged to `main` `48c0798` (215 tests + 3 ignored). U11 returned `b4f903d` (pause/resume/cancel, durable retry parking, crash/storage recovery, concurrency, test hooks, 234 tests + 3 ignored real-browser passed); independent review running. Client low hardening returned `dc186e4` (88/93 pass, 5 blocked only U11 stubs). After U11 acceptance: merge crawler U11, sync client, rerun all client tests/strengthen paused-resume assertions, merge client, Stage 4 gate.
 - client U6 fixes accepted (`b1aa545`); client U7 review found no critical/high/medium; accepted at `00a9301` (81/86 pass, 5 blocked only crawler U11 pause/resume stubs); sync U11 + rerun tests and optional low hardening after crawler merge.
 - frontend U7 merged to `main` `10729a6` (`1ab2e64`, 21 files/213 tests, delta review clean). U8 review fixes `55b958f` (26 files/257 tests) accepted on delta review; frontend Stage 4 U7+U8 merged to `main` `db80b6d`. Frontend Stage 4 complete; Stage 5 U9 remains.
 
