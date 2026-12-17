@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use multicrawler_client_lib::db::{AppDb, AppSettings};
+use multicrawler_client_lib::db::{AppDb, AppSettings, NewRunRecord};
 use multicrawler_client_lib::error::CmdError;
 use multicrawler_client_lib::manager::run_handle::{RunSummary, StartRunRequest};
 use multicrawler_client_lib::manager::{FolderOpener, RunManager};
 use multicrawler_crawler::http::register_test_host_override;
-use multicrawler_crawler::{RequestGate, RunState};
+use multicrawler_crawler::{CrawlRunSpec, PauseReason, RequestGate, RunState};
 use support::{EventCapture, TempDir, TestServer, site_input};
 
 #[derive(Default)]
@@ -360,14 +360,28 @@ async fn queries_on_missing_run_directory_return_typed_not_found_without_deletin
     let run_id = started.run.run_id.clone();
     let finished = wait_for_terminal(&manager, &run_id).await;
     assert_eq!(finished.state, RunState::Completed);
-    // Give the monitor task a moment to drop its active handle.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    fs::remove_dir_all(&finished.output_dir).expect("remove run dir");
+    // Windows keeps run.db locked until the monitor task drops its handle.
+    let dir_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::remove_dir_all(&finished.output_dir) {
+            Ok(()) => break,
+            Err(_) if tokio::time::Instant::now() < dir_deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("remove run dir: {error}"),
+        }
+    }
 
-    let subdomains_error = manager
-        .list_run_subdomains(&run_id)
-        .await
-        .expect_err("missing run dir");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let subdomains_error = loop {
+        match manager.list_run_subdomains(&run_id).await {
+            Ok(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(_) => panic!("missing run directory still queried through active handle"),
+            Err(error) => break error,
+        }
+    };
     assert_eq!(subdomains_error.code, "not_found");
     assert_eq!(subdomains_error.field.as_deref(), Some("run_id"));
     let links_error = manager
@@ -388,6 +402,125 @@ async fn queries_on_missing_run_directory_return_typed_not_found_without_deletin
         .await
         .expect_err("unknown run");
     assert_eq!(unknown.code, "not_found");
+}
+
+#[tokio::test]
+async fn inactive_paused_and_interrupted_runs_are_rejected_with_typed_state_error() {
+    let temp = TempDir::new("inactive-states");
+    let (manager, _db_path) = setup_manager(&temp).await;
+    let site = manager
+        .db()
+        .save_site(site_input("Paused site", "https://paused.example.test/"))
+        .await
+        .expect("save site");
+    let spec = CrawlRunSpec {
+        root_url: "https://paused.example.test/".to_owned(),
+        ..CrawlRunSpec::default()
+    };
+    let config = spec.snapshot().expect("snapshot");
+    for (index, state) in [(1_u32, RunState::Paused), (2, RunState::Interrupted)] {
+        let run_id = format!("01900000-0000-7000-8000-00000000090{index}");
+        let batch_id = format!("01900000-0000-7000-8000-00000000091{index}");
+        let run_dir = temp.join(&format!("paused-{index}"));
+        fs::create_dir_all(&run_dir).expect("run dir");
+        manager
+            .db()
+            .insert_run_with_batch(NewRunRecord {
+                run_id: run_id.clone(),
+                batch_id,
+                site_id: site.site_id.clone(),
+                site_name: site.name.clone(),
+                root_url: config.root_url.clone(),
+                registrable_domain: config.registrable_domain.clone(),
+                output_dir: run_dir.to_string_lossy().into_owned(),
+                config: config.clone(),
+                created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+                batch_global_concurrency: 8,
+                update_global_concurrency: None,
+            })
+            .await
+            .expect("insert run");
+        manager
+            .db()
+            .update_run_state_from_event(
+                &run_id,
+                state,
+                if state == RunState::Paused {
+                    Some(PauseReason::StorageError)
+                } else {
+                    None
+                },
+                Some("not active"),
+                "2026-12-17T00:00:01.000Z",
+            )
+            .await
+            .expect("set inactive state");
+        let cancel_error = manager
+            .cancel_run(&run_id)
+            .await
+            .expect_err("inactive cancel rejected until Stage 4 recovery");
+        assert_eq!(cancel_error.code, "invalid_state_transition");
+        assert!(
+            cancel_error.message.contains("no active handle"),
+            "{}",
+            cancel_error.message
+        );
+        let exclude_error = manager
+            .exclude_subdomain(&run_id, "blog.paused.example.test")
+            .await
+            .expect_err("inactive exclusion rejected until Stage 4 recovery");
+        assert_eq!(exclude_error.code, "invalid_state_transition");
+    }
+}
+
+#[tokio::test]
+async fn delete_site_rejects_active_run_and_succeeds_after_terminal() {
+    let server = TestServer::start().await;
+    let port = server.addr().port();
+    let host = "delete-active.test";
+    override_hosts(&server, &[host]);
+    let root = format!("http://{host}:{port}/");
+    server.set_page_with_delay(host, "/", "<html>slow</html>", Duration::from_millis(500));
+    let temp = TempDir::new("delete-active");
+    let (manager, _db_path) = setup_manager(&temp).await;
+    let site = manager
+        .db()
+        .save_site(site_input("Active delete fixture", &root))
+        .await
+        .expect("save site");
+    let started = manager
+        .start_run(StartRunRequest {
+            site_id: site.site_id.clone(),
+            ..StartRunRequest::default()
+        })
+        .await
+        .expect("start run");
+    let rejected = manager
+        .delete_site(&site.site_id)
+        .await
+        .expect_err("active site cannot be deleted");
+    assert_eq!(rejected.code, "site_in_use");
+    let finished = wait_for_terminal(&manager, &started.run.run_id).await;
+    assert_eq!(finished.state, RunState::Completed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match manager.delete_site(&site.site_id).await {
+            Ok(()) => break,
+            Err(error) if error.code == "site_in_use" && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(other) => panic!("delete after terminal failed: {other:?}"),
+        }
+    }
+    assert!(
+        manager
+            .db()
+            .get_run(&started.run.run_id)
+            .await
+            .expect("history")
+            .is_some(),
+        "deleting a site preserves run history"
+    );
 }
 
 #[tokio::test]
@@ -491,7 +624,6 @@ async fn inactive_exclusion_is_rejected_with_typed_state_error() {
     let run_id = started.run.run_id.clone();
     let finished = wait_for_terminal(&manager, &run_id).await;
     assert_eq!(finished.state, RunState::Completed);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let error = manager
         .exclude_subdomain(&run_id, "blog.inactive-excl.test")
         .await

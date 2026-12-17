@@ -259,7 +259,8 @@ pub(crate) fn update_run_state_from_event(
                                 THEN COALESCE(finished_at, ?5) ELSE finished_at END
          WHERE run_id = ?1
            AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
-           AND NOT (state IN ('paused', 'interrupted') AND ?2 IN ('running', 'queued'))",
+           AND NOT (state IN ('paused', 'interrupted')
+                    AND ?2 IN ('running', 'queued', 'awaiting_verification'))",
         params![
             run_id,
             state.as_str(),
@@ -282,7 +283,8 @@ pub(crate) fn update_run_progress(
              queued = ?2, in_flight = ?3, done = ?4, failed = ?5, skipped = ?6,
              excluded = ?7, pages_per_second = ?8, active_hosts = ?9
          WHERE run_id = ?1
-           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')",
+           AND state NOT IN ('cancelled', 'completed', 'completed_with_errors', 'failed')
+           AND state NOT IN ('paused', 'interrupted')",
         params![
             run_id,
             storage_count(progress.queued),

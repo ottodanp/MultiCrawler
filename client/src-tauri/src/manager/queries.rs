@@ -100,7 +100,7 @@ impl RunManager {
             return Err(CmdError {
                 code: "invalid_state_transition".to_owned(),
                 message: format!(
-                    "cannot exclude a subdomain while the run is not active (stored state {})",
+                    "cannot exclude a subdomain: run has no active handle (stored state {})",
                     stored.state.as_str()
                 ),
                 field: Some("run_id".to_owned()),
@@ -120,7 +120,7 @@ impl RunManager {
             return Err(CmdError {
                 code: "invalid_state_transition".to_owned(),
                 message: format!(
-                    "cannot cancel a run that is not active (stored state {})",
+                    "cannot cancel a run: run has no active handle (stored state {})",
                     stored.state.as_str()
                 ),
                 field: Some("run_id".to_owned()),
