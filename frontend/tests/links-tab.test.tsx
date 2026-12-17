@@ -448,6 +448,82 @@ describe("LinksTab", () => {
     expect(screen.queryByText(/No excluded links recorded\./)).toBeNull();
   });
 
+  it("does not let a stale load-more response clear a newer pending load-more state", async () => {
+    const api = new MockApi();
+    let resolveStale!: (page: LinkPage) => void;
+    let resolveNewer!: (page: LinkPage) => void;
+    const stalePromise = new Promise<LinkPage>((resolve) => {
+      resolveStale = resolve;
+    });
+    const newerPromise = new Promise<LinkPage>((resolve) => {
+      resolveNewer = resolve;
+    });
+    const newerExternalRow = linkRow({
+      target_url: "https://external.example.test/newer",
+      target_host: "external.example.test",
+      anchor_text: "Newer external",
+    });
+    const listSpy = vi
+      .spyOn(api, "listRunLinks")
+      .mockImplementation(
+        async (_runId: string, query: LinkQuery): Promise<LinkPage> => {
+          if (query.cursor === "cursor-1") {
+            return stalePromise;
+          }
+          if (query.cursor === "cursor-2") {
+            return newerPromise;
+          }
+          if (query.classification === "external") {
+            return { items: [externalRow], next_cursor: "cursor-2" };
+          }
+          return { items: [rowA], next_cursor: "cursor-1" };
+        },
+      );
+    render(
+      <Providers api={api}>
+        <LinksTab runId={fixtureRunIds.primary} />
+      </Providers>,
+    );
+    expect(await screen.findByText("Page A")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
+        classification: "internal",
+        cursor: "cursor-1",
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "External" }));
+    expect(await screen.findByText("External docs")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
+        classification: "external",
+        cursor: "cursor-2",
+      });
+    });
+    expect(
+      (screen.getByRole("button", { name: "Load more" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      resolveStale({ items: [rowC], next_cursor: null });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Page C")).toBeNull();
+    });
+    expect(
+      (screen.getByRole("button", { name: "Load more" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      resolveNewer({ items: [newerExternalRow], next_cursor: null });
+    });
+    expect(await screen.findByText("Newer external")).toBeTruthy();
+  });
+
   it("refetches during a sustained run_data_changed stream around the coalescing cadence", async () => {
     const api = new MockApi();
     const listSpy = vi.spyOn(api, "listRunLinks");

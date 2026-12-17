@@ -9,7 +9,7 @@ import {
   Tag,
   Text,
 } from "@once-ui-system/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ViewShell } from "@/components/view-shell";
 import { useMultiCrawlerApi } from "@/lib/ipc/api-context";
 import type { PatternSet } from "@/lib/ipc/types";
@@ -20,12 +20,14 @@ interface DeletePatternSetDialogProps {
   patternSet: PatternSet;
   open: boolean;
   onClose: () => void;
+  onDeleted?: () => void;
 }
 
 function DeletePatternSetDialog({
   patternSet,
   open,
   onClose,
+  onDeleted,
 }: DeletePatternSetDialogProps) {
   const api = useMultiCrawlerApi();
   const { dispatch } = useAppStore();
@@ -52,6 +54,7 @@ function DeletePatternSetDialog({
         type: "pattern_set_deleted",
         patternSetId: patternSet.pattern_set_id,
       });
+      onDeleted?.();
       onClose();
     } catch (caught: unknown) {
       setError(describeError(caught));
@@ -117,20 +120,40 @@ export function PatternSetList() {
   const [editorMode, setEditorMode] = useState<EditorMode>(null);
   const [deleteTarget, setDeleteTarget] = useState<PatternSet | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const listGenerationRef = useRef(0);
+  const revisionRef = useRef(state.patternSetsRevision);
+
+  useEffect(() => {
+    revisionRef.current = state.patternSetsRevision;
+  }, [state.patternSetsRevision]);
 
   useEffect(() => {
     let cancelled = false;
+    const generation = ++listGenerationRef.current;
+    const baseRevision = revisionRef.current;
     (async () => {
       try {
         const sets = await api.listPatternSets();
-        if (cancelled) {
+        if (cancelled || generation !== listGenerationRef.current) {
           return;
         }
-        dispatch({ type: "pattern_sets_loaded", patternSets: sets });
+        if (revisionRef.current !== baseRevision) {
+          setLoading(false);
+          return;
+        }
+        dispatch({
+          type: "pattern_sets_loaded",
+          patternSets: sets,
+          baseRevision,
+        });
         setLoadError(null);
         setLoading(false);
       } catch (caught: unknown) {
-        if (cancelled) {
+        if (cancelled || generation !== listGenerationRef.current) {
+          return;
+        }
+        if (revisionRef.current !== baseRevision) {
+          setLoading(false);
           return;
         }
         setLoadError(describeError(caught));
@@ -143,9 +166,14 @@ export function PatternSetList() {
   }, [api, dispatch, reloadToken]);
 
   function handleSaved(saved: PatternSet) {
+    listGenerationRef.current += 1;
     dispatch({ type: "pattern_set_saved", patternSet: saved });
     setEditorMode(null);
     setStatusMessage(`Pattern set "${saved.name}" saved.`);
+  }
+
+  function handleDeleted() {
+    listGenerationRef.current += 1;
   }
 
   function retry() {
@@ -311,6 +339,7 @@ export function PatternSetList() {
           patternSet={deleteTarget}
           open
           onClose={() => setDeleteTarget(null)}
+          onDeleted={handleDeleted}
         />
       ) : null}
     </ViewShell>

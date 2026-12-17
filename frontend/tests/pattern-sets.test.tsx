@@ -1,13 +1,19 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
-import { mapPatternSetBackendError } from "@/features/patterns/PatternSetEditor";
+import {
+  DUPLICATE_ROW_ERROR,
+  mapPatternSetBackendError,
+} from "@/features/patterns/PatternSetEditor";
 import { REGEX_INLINE_CASE_HELP } from "@/features/patterns/PatternRow";
 import { RunOverview } from "@/features/runs/RunOverview";
+import { PatternSetSelector } from "@/features/sites/PatternSetSelector";
 import { SiteEditor } from "@/features/sites/SiteEditor";
 import {
   FIXTURE_XSS_NAME,
+  fixturePatternLiteral,
+  fixturePatternRegex,
   fixturePatternSet,
   fixturePatternSetIds,
   fixtureRunIds,
@@ -117,6 +123,126 @@ describe("Pattern sets", () => {
     ).toBeTruthy();
   });
 
+  it("edits an existing pattern set and sends its existing pattern_set_id", async () => {
+    const api = new MockApi();
+    const saveSpy = vi.spyOn(api, "savePatternSet");
+    renderAppAt(api, "#/patterns");
+
+    const row = await screen.findByRole("group", {
+      name: fixturePatternSet.name,
+    });
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    expect(
+      await screen.findByRole("heading", { name: "Edit pattern set" }),
+    ).toBeTruthy();
+    expect((screen.getByLabelText("Set name") as HTMLInputElement).value).toBe(
+      fixturePatternSet.name,
+    );
+    expect(
+      (
+        within(patternRow(1)).getByLabelText("Pattern text") as HTMLInputElement
+      ).value,
+    ).toBe(fixturePatternLiteral.pattern);
+    expect(
+      (
+        within(patternRow(2)).getByLabelText("Pattern text") as HTMLInputElement
+      ).value,
+    ).toBe(fixturePatternRegex.pattern);
+
+    fireEvent.change(screen.getByLabelText("Set name"), {
+      target: { value: "Sensitive markers updated" },
+    });
+    fireEvent.change(within(patternRow(1)).getByLabelText("Pattern text"), {
+      target: { value: "api_key_v2" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save pattern set" }),
+    );
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(saveSpy.mock.calls[0]?.[0]).toEqual({
+      pattern_set_id: fixturePatternSet.pattern_set_id,
+      name: "Sensitive markers updated",
+      patterns: [
+        { kind: "literal", pattern: "api_key_v2", case_sensitive: false },
+        {
+          kind: "regex",
+          pattern: fixturePatternRegex.pattern,
+          case_sensitive: false,
+        },
+      ],
+    });
+    expect(
+      await screen.findByRole("group", { name: "Sensitive markers updated" }),
+    ).toBeTruthy();
+  });
+
+  it("ignores a stale mount list response after a local save", async () => {
+    const api = new MockApi();
+    let resolveStale!: (sets: PatternSet[]) => void;
+    const stalePromise = new Promise<PatternSet[]>((resolve) => {
+      resolveStale = resolve;
+    });
+    let callCount = 0;
+    vi.spyOn(api, "listPatternSets").mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve([fixturePatternSet]);
+      }
+      return stalePromise;
+    });
+    renderAppAt(api, "#/patterns");
+    await screen.findByRole("group", { name: fixturePatternSet.name });
+
+    await openNewPatternSet();
+    fireEvent.change(screen.getByLabelText("Set name"), {
+      target: { value: "Fresh set" },
+    });
+    fireEvent.change(within(patternRow(1)).getByLabelText("Pattern text"), {
+      target: { value: "fresh-pattern" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save pattern set" }),
+    );
+    expect(
+      await screen.findByRole("group", { name: "Fresh set" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveStale([fixturePatternSet]);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(
+      screen.getByRole("group", { name: "Fresh set" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("group", { name: fixturePatternSet.name }),
+    ).toBeTruthy();
+  });
+
+  it("recovers from a pattern list load failure with Retry", async () => {
+    const api = new MockApi();
+    const listSpy = vi
+      .spyOn(api, "listPatternSets")
+      .mockRejectedValue(new Error("pattern list offline"));
+    renderAppAt(api, "#/patterns");
+
+    expect(await screen.findByText("pattern list offline")).toBeTruthy();
+    expect(screen.getByText("Could not load pattern sets")).toBeTruthy();
+    expect(
+      screen.queryByRole("group", { name: fixturePatternSet.name }),
+    ).toBeNull();
+
+    listSpy.mockResolvedValue([fixturePatternSet]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("group", { name: fixturePatternSet.name }),
+    ).toBeTruthy();
+    expect(screen.queryByText("pattern list offline")).toBeNull();
+  });
+
   it("cancels back to the list without calling save_pattern_set", async () => {
     const api = new MockApi();
     const saveSpy = vi.spyOn(api, "savePatternSet");
@@ -193,11 +319,17 @@ describe("Pattern sets", () => {
     expect(screen.queryByText(/unsupported look-around/)).toBeNull();
   });
 
-  it("maps explicit patterns[index] and patterns field errors onto rows", () => {
+  it("maps explicit patterns[index].pattern and patterns field errors onto rows", () => {
     const rows = [
       { id: "a", kind: "literal" as const, pattern: "alpha", case_sensitive: false },
       { id: "b", kind: "regex" as const, pattern: "(?=x)", case_sensitive: false },
     ];
+    expect(
+      mapPatternSetBackendError(
+        { code: "invalid_regex", message: "bad row", field: "patterns[1].pattern" },
+        rows,
+      ),
+    ).toEqual({ rows: { b: "bad row" }, formError: null });
     expect(
       mapPatternSetBackendError(
         { code: "invalid_regex", message: "bad row", field: "patterns[1]" },
@@ -222,6 +354,128 @@ describe("Pattern sets", () => {
         rows,
       ),
     ).toEqual({ rows: {}, formError: "disk full" });
+  });
+
+  it("keeps ambiguous multi-regex errors at patterns level without guessing a row", () => {
+    const rows = [
+      {
+        id: "r1",
+        kind: "regex" as const,
+        pattern: "(?=a)",
+        case_sensitive: false,
+      },
+      {
+        id: "r2",
+        kind: "regex" as const,
+        pattern: "(?=b)",
+        case_sensitive: false,
+      },
+    ];
+    expect(
+      mapPatternSetBackendError(
+        {
+          code: "invalid_regex",
+          message: "Regex syntax is invalid",
+          field: "patterns",
+        },
+        rows,
+      ),
+    ).toEqual({
+      rows: {},
+      patterns: "Regex syntax is invalid",
+      formError: null,
+    });
+  });
+
+  it("attaches a patterns[1].pattern backend error to the indexed row", async () => {
+    const api = new MockApi();
+    vi.spyOn(api, "savePatternSet").mockRejectedValueOnce({
+      code: "invalid_regex",
+      message: "Invalid regex on row 2",
+      field: "patterns[1].pattern",
+    });
+    renderAppAt(api, "#/patterns");
+    await screen.findByRole("group", { name: fixturePatternSet.name });
+    await openNewPatternSet();
+
+    fireEvent.change(screen.getByLabelText("Set name"), {
+      target: { value: "Indexed error" },
+    });
+    fireEvent.change(within(patternRow(1)).getByLabelText("Pattern text"), {
+      target: { value: "ok" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add pattern" }));
+    fireEvent.click(
+      within(
+        within(patternRow(2)).getByRole("group", { name: "Pattern 2 kind" }),
+      ).getByRole("button", { name: "Regex" }),
+    );
+    fireEvent.change(within(patternRow(2)).getByLabelText("Pattern text"), {
+      target: { value: "(?=bad)" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save pattern set" }),
+    );
+
+    expect(
+      await within(patternRow(2)).findByText("Invalid regex on row 2"),
+    ).toBeTruthy();
+    expect(
+      within(patternRow(1)).queryByText("Invalid regex on row 2"),
+    ).toBeNull();
+    expect(
+      (
+        within(patternRow(2)).getByLabelText("Pattern text") as HTMLInputElement
+      ).value,
+    ).toBe("(?=bad)");
+  });
+
+  it("clears a stale duplicate error on a sibling row when the earlier duplicate is edited or removed", async () => {
+    const api = new MockApi();
+    renderAppAt(api, "#/patterns");
+    await screen.findByRole("group", { name: fixturePatternSet.name });
+    await openNewPatternSet();
+
+    fireEvent.change(screen.getByLabelText("Set name"), {
+      target: { value: "Duplicate clear" },
+    });
+    fireEvent.change(within(patternRow(1)).getByLabelText("Pattern text"), {
+      target: { value: "same" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add pattern" }));
+    fireEvent.change(within(patternRow(2)).getByLabelText("Pattern text"), {
+      target: { value: "same" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save pattern set" }),
+    );
+    expect(
+      await within(patternRow(2)).findByText(DUPLICATE_ROW_ERROR),
+    ).toBeTruthy();
+
+    fireEvent.change(within(patternRow(1)).getByLabelText("Pattern text"), {
+      target: { value: "different" },
+    });
+    expect(
+      within(patternRow(2)).queryByText(DUPLICATE_ROW_ERROR),
+    ).toBeNull();
+
+    fireEvent.change(within(patternRow(1)).getByLabelText("Pattern text"), {
+      target: { value: "same" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save pattern set" }),
+    );
+    expect(
+      await within(patternRow(2)).findByText(DUPLICATE_ROW_ERROR),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove pattern 1" }));
+    expect(screen.queryByText(DUPLICATE_ROW_ERROR)).toBeNull();
+    expect(
+      (within(patternRow(1)).getByLabelText("Pattern text") as HTMLInputElement)
+        .value,
+    ).toBe("same");
   });
 
   it("rejects empty name, zero patterns, empty pattern text, and duplicate rows before calling the API", async () => {
@@ -373,6 +627,102 @@ describe("Pattern sets", () => {
     expect(
       (window as unknown as Record<string, unknown>).__multicrawler_xss,
     ).toBeUndefined();
+  });
+});
+
+describe("PatternSetSelector resilience", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
+  function renderSelector(
+    api: MockApi,
+    selectedIds: string[] = [],
+    onChange = vi.fn(),
+  ) {
+    render(
+      <Providers api={api}>
+        <PatternSetSelector selectedIds={selectedIds} onChange={onChange} />
+      </Providers>,
+    );
+    return { onChange };
+  }
+
+  it("shows a loading state until the pattern-set list resolves", async () => {
+    const api = new MockApi();
+    let resolveSets!: (sets: PatternSet[]) => void;
+    const pending = new Promise<PatternSet[]>((resolve) => {
+      resolveSets = resolve;
+    });
+    vi.spyOn(api, "listPatternSets").mockImplementation(() => pending);
+    renderSelector(api);
+
+    expect(screen.getByText("Loading pattern sets…")).toBeTruthy();
+    expect(
+      screen.queryByText(/No pattern sets saved yet/),
+    ).toBeNull();
+
+    await act(async () => {
+      resolveSets([fixturePatternSet]);
+    });
+    const group = await screen.findByRole("group", { name: "Pattern sets" });
+    expect(
+      await within(group).findByRole("button", {
+        name: fixturePatternSet.name,
+      }),
+    ).toBeTruthy();
+  });
+
+  it("shows a load failure instead of an authoritative empty list and recovers on Retry", async () => {
+    const api = new MockApi();
+    const listSpy = vi
+      .spyOn(api, "listPatternSets")
+      .mockRejectedValue(new Error("pattern backend offline"));
+    renderSelector(api);
+
+    expect(
+      await screen.findByText("Could not load pattern sets"),
+    ).toBeTruthy();
+    expect(screen.getByText("pattern backend offline")).toBeTruthy();
+    expect(
+      screen.queryByText(/No pattern sets saved yet/),
+    ).toBeNull();
+
+    listSpy.mockResolvedValue([fixturePatternSet]);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry pattern sets" }),
+    );
+    const group = await screen.findByRole("group", { name: "Pattern sets" });
+    expect(
+      await within(group).findByRole("button", {
+        name: fixturePatternSet.name,
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByText("pattern backend offline")).toBeNull();
+  });
+
+  it("shows unresolved selected IDs explicitly instead of claiming none are selected", async () => {
+    const api = new MockApi();
+    renderSelector(api, [
+      fixturePatternSetIds.sensitive,
+      "missing-pattern-set-id",
+    ]);
+
+    const group = await screen.findByRole("group", { name: "Pattern sets" });
+    const chip = await within(group).findByRole("button", {
+      name: fixturePatternSet.name,
+    });
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      screen.getByText(
+        `Selected pattern sets: ${fixturePatternSet.name}, missing-pattern-set-id`,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/Pattern set IDs not found in the saved library:/)
+        .textContent,
+    ).toContain("missing-pattern-set-id");
+    expect(screen.queryByText(/No pattern sets selected/)).toBeNull();
   });
 });
 

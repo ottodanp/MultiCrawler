@@ -198,6 +198,65 @@ describe("FilesTab", () => {
     ).toBeTruthy();
   });
 
+  it("retries a failed output settings load and recovers Open folder actions", async () => {
+    const api = new MockApi();
+    const configSpy = vi
+      .spyOn(api, "getRunConfig")
+      .mockRejectedValueOnce({
+        code: "storage_error",
+        message: "config unavailable",
+        field: null,
+      })
+      .mockResolvedValue({
+        ...fixtureRunConfigSnapshot,
+        save_raw_responses: true,
+        mirror_site: true,
+      });
+    renderFiles(api);
+
+    expect(
+      await screen.findByText(
+        /Could not load output settings: config unavailable/,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Open saved folder" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Open mirror folder" }),
+    ).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry output settings" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Open saved folder" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Open mirror folder" }),
+    ).toBeTruthy();
+    expect(configSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a file listing error with Retry recovery", async () => {
+    const api = new MockApi();
+    const listSpy = vi
+      .spyOn(api, "listRunFiles")
+      .mockRejectedValueOnce({
+        code: "storage_error",
+        message: "file listing unavailable",
+        field: null,
+      });
+    renderFiles(api);
+
+    expect(await screen.findByText("file listing unavailable")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("table", { name: "Files in run folder" }),
+    ).toBeTruthy();
+    expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("shows output config load failure without open-folder actions and reports openRunFolder errors", async () => {
     const api = new MockApi();
     vi.spyOn(api, "getRunConfig").mockRejectedValueOnce({

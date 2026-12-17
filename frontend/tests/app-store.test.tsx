@@ -469,6 +469,7 @@ describe("AppStore Stage 3 actions", () => {
     let state = appStoreReducer(initialAppStoreState, {
       type: "pattern_sets_loaded",
       patternSets: [fixturePatternSet],
+      baseRevision: 0,
     });
     expect(state.patternSets).toEqual([fixturePatternSet]);
 
@@ -498,6 +499,44 @@ describe("AppStore Stage 3 actions", () => {
       patternSetId: added.pattern_set_id,
     });
     expect(state.patternSets).toEqual([updated]);
+  });
+
+  it("ignores stale pattern-set list responses and failures after a local mutation", () => {
+    let state = appStoreReducer(initialAppStoreState, {
+      type: "pattern_sets_loaded",
+      patternSets: [fixturePatternSet],
+      baseRevision: 0,
+    });
+    state = appStoreReducer(state, {
+      type: "pattern_set_saved",
+      patternSet: { ...fixturePatternSet, name: "Fresh set" },
+    });
+    const revision = state.patternSetsRevision;
+    expect(revision).toBeGreaterThan(0);
+
+    const staleLoad = appStoreReducer(state, {
+      type: "pattern_sets_loaded",
+      patternSets: [fixturePatternSet],
+      baseRevision: 0,
+    });
+    expect(staleLoad).toBe(state);
+    expect(staleLoad.patternSets[0]?.name).toBe("Fresh set");
+
+    const staleFailure = appStoreReducer(state, {
+      type: "pattern_sets_load_failed",
+      message: "old request failed",
+      baseRevision: 0,
+    });
+    expect(staleFailure).toBe(state);
+    expect(staleFailure.patternSetsError).toBeNull();
+
+    const freshLoad = appStoreReducer(staleLoad, {
+      type: "pattern_sets_loaded",
+      patternSets: [{ ...fixturePatternSet, name: "After reload" }],
+      baseRevision: revision,
+    });
+    expect(freshLoad.patternSets[0]?.name).toBe("After reload");
+    expect(freshLoad.patternSetsLoading).toBe(false);
   });
 
   it("records run_data_changed seq per kind and ignores stale events", () => {

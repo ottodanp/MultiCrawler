@@ -88,6 +88,7 @@ export function FilesTab({ runId }: FilesTabProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
+  const [configReloadToken, setConfigReloadToken] = useState(0);
   const [reloadToken, setReloadToken] = useState(0);
   const [pendingFolder, setPendingFolder] = useState<"saved" | "mirror" | null>(
     null,
@@ -121,7 +122,12 @@ export function FilesTab({ runId }: FilesTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, config, dispatch, runId]);
+  }, [api, config, configReloadToken, dispatch, runId]);
+
+  function retryConfig() {
+    setConfigError(null);
+    setConfigReloadToken((current) => current + 1);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -292,9 +298,18 @@ export function FilesTab({ runId }: FilesTabProps) {
       </Row>
 
       {configError ? (
-        <Text textVariant="body-default-xs" onBackground="warning-medium">
-          Could not load output settings: {configError}
-        </Text>
+        <Row gap="8" wrap vertical="center">
+          <Text textVariant="body-default-xs" onBackground="warning-medium">
+            Could not load output settings: {configError}
+          </Text>
+          <Button
+            variant="secondary"
+            size="s"
+            label="Retry output settings"
+            aria-label="Retry output settings"
+            onClick={retryConfig}
+          />
+        </Row>
       ) : null}
 
       <Row gap="8" wrap vertical="center">

@@ -104,6 +104,7 @@ export function FindingsTab({ runId }: FindingsTabProps) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
+  const [configReloadToken, setConfigReloadToken] = useState(0);
   const [reloadToken, setReloadToken] = useState(0);
   const requestIdRef = useRef(0);
 
@@ -134,7 +135,12 @@ export function FindingsTab({ runId }: FindingsTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, config, dispatch, runId]);
+  }, [api, config, configReloadToken, dispatch, runId]);
+
+  function retryConfig() {
+    setConfigError(null);
+    setConfigReloadToken((current) => current + 1);
+  }
 
   useEffect(() => {
     const next = searchInput.trim();
@@ -236,7 +242,9 @@ export function FindingsTab({ runId }: FindingsTabProps) {
         setError(describeError(caught));
       }
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestIdRef.current) {
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -283,9 +291,18 @@ export function FindingsTab({ runId }: FindingsTabProps) {
       />
 
       {configError ? (
-        <Text textVariant="body-default-xs" onBackground="warning-medium">
-          Could not load pattern-set filter options: {configError}
-        </Text>
+        <Row gap="8" wrap vertical="center">
+          <Text textVariant="body-default-xs" onBackground="warning-medium">
+            Could not load pattern-set filter options: {configError}
+          </Text>
+          <Button
+            variant="secondary"
+            size="s"
+            label="Retry filter options"
+            aria-label="Retry filter options"
+            onClick={retryConfig}
+          />
+        </Row>
       ) : null}
 
       {patternSetNames.length > 0 ? (

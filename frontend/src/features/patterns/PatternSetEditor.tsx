@@ -26,6 +26,8 @@ import {
 
 export { REGEX_INLINE_CASE_HELP, REGEX_SYNTAX_HELP } from "./PatternRow";
 
+export const DUPLICATE_ROW_ERROR = "Duplicate pattern row.";
+
 export interface PatternSetValidationErrors {
   name?: string;
   patterns?: string;
@@ -63,7 +65,7 @@ export function validatePatternSetDraft(
       row.kind === "literal" ? row.case_sensitive : false;
     const key = rowKey(row.kind, row.pattern, effectiveCaseSensitive);
     if (seen.has(key)) {
-      errors.rows[row.id] = "Duplicate pattern row.";
+      errors.rows[row.id] = DUPLICATE_ROW_ERROR;
     } else {
       seen.add(key);
     }
@@ -215,16 +217,31 @@ export function PatternSetEditor({
 
   function clearRowError(rowId: string) {
     setErrors((current) => {
-      if (!(rowId in current.rows) && !current.patterns) {
+      let changed = false;
+      const nextRows = { ...current.rows };
+      if (rowId in nextRows) {
+        delete nextRows[rowId];
+        changed = true;
+      }
+      // Editing, changing the kind of, adding, or removing a row changes
+      // duplicate relationships for every row, so sibling duplicate errors
+      // are stale and must clear too.
+      for (const [id, message] of Object.entries(nextRows)) {
+        if (message === DUPLICATE_ROW_ERROR) {
+          delete nextRows[id];
+          changed = true;
+        }
+      }
+      if (current.patterns) {
+        changed = true;
+      }
+      if (!changed) {
         return current;
       }
-      const nextRows = { ...current.rows };
-      delete nextRows[rowId];
       const next = { ...current, rows: nextRows };
-      if (!current.patterns) {
-        return next;
+      if (current.patterns) {
+        delete next.patterns;
       }
-      delete next.patterns;
       return next;
     });
     setFormError(null);

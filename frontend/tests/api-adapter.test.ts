@@ -646,6 +646,101 @@ describe("MockApi", () => {
     });
   });
 
+  it("keeps run snapshots and match state per-run and validates site pattern-set references", async () => {
+    const api = new MockApi();
+    const started = await api.startRun({ site_id: fixtureSiteDocs.site_id });
+    const completedId = fixtureRunIds.completed;
+    const originalCompleted = await api.getRunConfig(completedId);
+    expect(originalCompleted.pattern_sets[0]?.name).toBe(fixturePatternSet.name);
+
+    await api.savePatternSet({
+      pattern_set_id: fixturePatternSet.pattern_set_id,
+      name: "Edited after run",
+      patterns: [
+        { kind: "literal", pattern: "edited-later", case_sensitive: false },
+      ],
+    });
+    const siteEdit = {
+      site_id: fixtureSiteDocs.site_id,
+      name: "Edited site",
+      root_url: fixtureSiteDocs.root_url,
+      per_site_concurrency: fixtureSiteDocs.per_site_concurrency,
+      request_delay_ms: fixtureSiteDocs.request_delay_ms,
+      max_depth: fixtureSiteDocs.max_depth,
+      max_pages: fixtureSiteDocs.max_pages,
+      url_include_patterns: fixtureSiteDocs.url_include_patterns,
+      url_exclude_patterns: fixtureSiteDocs.url_exclude_patterns,
+      respect_robots_txt: fixtureSiteDocs.respect_robots_txt,
+      js_mode: "never" as const,
+      save_raw_responses: true,
+      mirror_site: true,
+      browser_fallback_enabled: fixtureSiteDocs.browser_fallback_enabled,
+      pattern_set_ids: fixtureSiteDocs.pattern_set_ids,
+    };
+    await api.saveSite(siteEdit);
+
+    for (const runId of [
+      started.run.run_id,
+      fixtureRunIds.primary,
+      completedId,
+    ]) {
+      const config = await api.getRunConfig(runId);
+      expect(config.pattern_sets.map((set) => set.name)).toEqual([
+        fixturePatternSet.name,
+      ]);
+      expect(config.js_mode).toBe("auto");
+      expect(config.save_raw_responses).toBe(false);
+      expect(config.mirror_site).toBe(false);
+    }
+
+    const primaryBefore = await api.listRunMatches(fixtureRunIds.primary);
+    const completedBefore = await api.listRunMatches(completedId);
+    expect(
+      primaryBefore.items.some((row) => row.host === "blog.example.test"),
+    ).toBe(true);
+    expect(
+      completedBefore.items.some((row) => row.host === "blog.example.test"),
+    ).toBe(true);
+    await api.excludeSubdomain(fixtureRunIds.primary, "blog.example.test");
+    expect(
+      (await api.listRunMatches(fixtureRunIds.primary)).items.some(
+        (row) => row.host === "blog.example.test",
+      ),
+    ).toBe(false);
+    expect(
+      (await api.listRunMatches(completedId)).items.some(
+        (row) => row.host === "blog.example.test",
+      ),
+    ).toBe(true);
+
+    const emptyRun = await api.startRun({ site_id: fixtureSiteIds.xss });
+    const emptyMatches = await api.listRunMatches(emptyRun.run.run_id);
+    expect(emptyMatches.items).toEqual([]);
+    expect(emptyMatches.coverage.pages_scanned).toBe(0);
+
+    await expect(
+      api.saveSite({
+        ...siteEdit,
+        pattern_set_ids: [
+          fixturePatternSet.pattern_set_id,
+          fixturePatternSet.pattern_set_id,
+        ],
+      }),
+    ).rejects.toMatchObject({
+      code: "validation_error",
+      field: "pattern_set_ids",
+    });
+    await expect(
+      api.saveSite({
+        ...siteEdit,
+        pattern_set_ids: ["missing-pattern-set"],
+      }),
+    ).rejects.toMatchObject({
+      code: "validation_error",
+      field: "pattern_set_ids",
+    });
+  });
+
   it("uses first 8 run-id characters in MockApi run directories and enum scopes", async () => {
     const api = new MockApi();
     const started = await api.startRun({ site_id: fixtureSiteIds.xss });

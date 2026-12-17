@@ -12,6 +12,8 @@ import { FindingsTab } from "@/features/runs/FindingsTab";
 import {
   FIXTURE_XSS_NAME,
   fixtureMatchRow,
+  fixturePatternSet,
+  fixtureRunConfigSnapshot,
   fixtureRunIds,
 } from "@/lib/ipc/fixtures";
 import { MockApi } from "@/lib/ipc/mock-api";
@@ -358,6 +360,159 @@ describe("FindingsTab", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 350));
     expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed configuration snapshot load to recover pattern-set filter options", async () => {
+    const api = new MockApi();
+    const configSpy = vi
+      .spyOn(api, "getRunConfig")
+      .mockRejectedValueOnce({
+        code: "storage_error",
+        message: "config unavailable",
+        field: null,
+      });
+    renderFindings(api);
+
+    expect(
+      await screen.findByText(
+        /Could not load pattern-set filter options: config unavailable/,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("group", { name: "Pattern set filter" }),
+    ).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry filter options" }),
+    );
+    const filterGroup = await screen.findByRole("group", {
+      name: "Pattern set filter",
+    });
+    expect(
+      within(filterGroup).getByRole("button", {
+        name: fixtureMatchRow.pattern_set,
+      }),
+    ).toBeTruthy();
+    expect(configSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a stale load-more response clear a newer pending load-more state", async () => {
+    const api = new MockApi();
+    vi.spyOn(api, "getRunConfig").mockResolvedValue({
+      ...fixtureRunConfigSnapshot,
+      pattern_sets: [
+        fixturePatternSet,
+        {
+          ...fixturePatternSet,
+          pattern_set_id: "0193f0c0-0000-7000-8000-000000000102",
+          name: "Other set",
+        },
+      ],
+    });
+    const rowA = matchRow({
+      url: "https://docs.example.test/first",
+      match: "first",
+      context: "first context",
+    });
+    const rowB = matchRow({
+      url: "https://docs.example.test/other",
+      match: "other",
+      context: "other context",
+    });
+    const rowC = matchRow({
+      url: "https://docs.example.test/stale",
+      match: "stale",
+      context: "stale context",
+    });
+    const rowD = matchRow({
+      url: "https://docs.example.test/newer",
+      match: "newer",
+      context: "newer context",
+    });
+    let resolveStale!: (page: MatchPage) => void;
+    let resolveNewer!: (page: MatchPage) => void;
+    const stalePromise = new Promise<MatchPage>((resolve) => {
+      resolveStale = resolve;
+    });
+    const newerPromise = new Promise<MatchPage>((resolve) => {
+      resolveNewer = resolve;
+    });
+    const listSpy = vi
+      .spyOn(api, "listRunMatches")
+      .mockImplementation(
+        async (_runId: string, query?: MatchQuery): Promise<MatchPage> => {
+          if (query?.cursor === "cursor-1") {
+            return stalePromise;
+          }
+          if (query?.cursor === "cursor-2") {
+            return newerPromise;
+          }
+          if (query?.pattern_set === "Other set") {
+            return {
+              items: [rowB],
+              next_cursor: "cursor-2",
+              coverage: fullCoverage,
+            };
+          }
+          return {
+            items: [rowA],
+            next_cursor: "cursor-1",
+            coverage: fullCoverage,
+          };
+        },
+      );
+    renderFindings(api);
+
+    expect(await screen.findByText("first context")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
+        cursor: "cursor-1",
+      });
+    });
+
+    const filterGroup = await screen.findByRole("group", {
+      name: "Pattern set filter",
+    });
+    fireEvent.click(
+      within(filterGroup).getByRole("button", { name: "Other set" }),
+    );
+    expect(await screen.findByText("other context")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(fixtureRunIds.primary, {
+        pattern_set: "Other set",
+        cursor: "cursor-2",
+      });
+    });
+    expect(
+      (screen.getByRole("button", { name: "Load more" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      resolveStale({
+        items: [rowC],
+        next_cursor: null,
+        coverage: fullCoverage,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("stale context")).toBeNull();
+    });
+    expect(
+      (screen.getByRole("button", { name: "Load more" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      resolveNewer({
+        items: [rowD],
+        next_cursor: null,
+        coverage: fullCoverage,
+      });
+    });
+    expect(await screen.findByText("newer context")).toBeTruthy();
   });
 
   it("shows a load error with retry", async () => {

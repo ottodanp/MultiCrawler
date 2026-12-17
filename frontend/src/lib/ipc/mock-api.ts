@@ -17,7 +17,6 @@ import {
   fixtureRunConfigSnapshot,
   fixtureRunIds,
   fixtureRunSummary,
-  fixtureScanCoverage,
   fixtureSessionStatus,
   fixtureSiteDocs,
   fixtureSiteXss,
@@ -192,6 +191,7 @@ export class MockApi implements MultiCrawlerApi {
   ]);
   private configs = new Map<string, RunConfigSnapshot>([
     [fixtureRunSummary.run_id, clone(fixtureRunConfigSnapshot)],
+    [completedRunFixture().run_id, clone(fixtureRunConfigSnapshot)],
   ]);
   private subdomains = new Map<string, SubdomainList>([
     [fixtureRunSummary.run_id, clone(fixtureSubdomainList)],
@@ -205,7 +205,10 @@ export class MockApi implements MultiCrawlerApi {
     external: { items: [externalLinkFixture()], next_cursor: null },
     excluded: { items: [excludedLinkFixture()], next_cursor: null },
   };
-  private matches: MatchPage = clone(fixtureMatchPage);
+  private matches = new Map<string, MatchPage>([
+    [fixtureRunSummary.run_id, clone(fixtureMatchPage)],
+    [completedRunFixture().run_id, clone(fixtureMatchPage)],
+  ]);
   private files: FileListing = clone(fixtureFileListing);
   private nextSequence = 1000;
   private subscriber: ((event: AppEvent) => void) | null = null;
@@ -243,6 +246,26 @@ export class MockApi implements MultiCrawlerApi {
       this.failure("not_found", `Pattern set not found: ${patternSetId}`, "pattern_set_id");
     }
     return set;
+  }
+
+  private matchesForRun(runId: string): MatchPage {
+    const existing = this.matches.get(runId);
+    if (existing) {
+      return existing;
+    }
+    const empty: MatchPage = {
+      items: [],
+      next_cursor: null,
+      coverage: {
+        pages_scanned: 0,
+        pages_partial: 0,
+        non_text_skipped: 0,
+        scan_failed: 0,
+        matches_truncated: 0,
+      },
+    };
+    this.matches.set(runId, empty);
+    return empty;
   }
 
   private validateGlobalConcurrency(value: number | undefined): void {
@@ -457,6 +480,28 @@ export class MockApi implements MultiCrawlerApi {
         "max_pages must be an integer between 0 and 1000000",
         "max_pages",
       );
+    }
+    const seenPatternSetIds = new Set<string>();
+    for (const patternSetId of input.pattern_set_ids) {
+      if (seenPatternSetIds.has(patternSetId)) {
+        this.failure(
+          "validation_error",
+          "pattern_set_ids must not contain duplicates",
+          "pattern_set_ids",
+        );
+      }
+      seenPatternSetIds.add(patternSetId);
+      if (
+        !this.patternSets.some(
+          (set) => set.pattern_set_id === patternSetId,
+        )
+      ) {
+        this.failure(
+          "validation_error",
+          `Unknown pattern set referenced: ${patternSetId}`,
+          "pattern_set_ids",
+        );
+      }
     }
     const existing = input.site_id
       ? this.sites.find((site) => site.site_id === input.site_id)
@@ -822,12 +867,10 @@ export class MockApi implements MultiCrawlerApi {
       };
     }
 
-    // Excluded-host matches are withheld from active findings views; committed
-    // evidence stays stored in the run rather than being reported here.
-    this.matches = {
-      ...this.matches,
-      items: this.matches.items.filter((row) => row.host !== host),
-    };
+    // Excluded-host matches are withheld from active findings views for this
+    // run only; committed evidence stays stored rather than being reported.
+    const runMatches = this.matchesForRun(runId);
+    runMatches.items = runMatches.items.filter((row) => row.host !== host);
 
     const run = this.runs.find((candidate) => candidate.run_id === runId);
     if (run?.pending_verification?.host === host) {
@@ -862,7 +905,8 @@ export class MockApi implements MultiCrawlerApi {
 
   async listRunMatches(runId: string, query?: MatchQuery): Promise<MatchPage> {
     this.requireRun(runId);
-    let items = clone(this.matches.items);
+    const runMatches = this.matchesForRun(runId);
+    let items = clone(runMatches.items);
     if (query?.pattern_set) {
       items = items.filter((row) => row.pattern_set === query.pattern_set);
     }
@@ -881,7 +925,7 @@ export class MockApi implements MultiCrawlerApi {
     return {
       items: page.items,
       next_cursor: page.next_cursor,
-      coverage: clone(fixtureScanCoverage),
+      coverage: clone(runMatches.coverage),
     };
   }
 
