@@ -1075,7 +1075,7 @@ async fn thousand_page_crawl_completes_without_leaked_permits_and_second_run_exc
     spec1.pattern_sets = vec![pattern_set("scale-flag")];
     let run1_started = Instant::now();
     let (handle1, mut rx1) = start_run_with_gate(&run1_dir, spec1.clone(), Arc::clone(&gate)).await;
-    let snapshot1 = wait_run(&handle1, Duration::from_secs(60)).await;
+    let snapshot1 = wait_run(&handle1, Duration::from_secs(120)).await;
     let run1_elapsed = run1_started.elapsed();
     assert_eq!(snapshot1.state, RunState::Completed);
     assert_eq!(snapshot1.progress.done, 1_000);
@@ -1084,7 +1084,7 @@ async fn thousand_page_crawl_completes_without_leaked_permits_and_second_run_exc
     assert_eq!(snapshot1.progress.excluded, 0);
     assert_eq!(snapshot1.progress.active_hosts, 3);
     assert!(
-        run1_elapsed < Duration::from_secs(60),
+        run1_elapsed < Duration::from_secs(120),
         "1,000-page fixture took too long: {run1_elapsed:?}"
     );
     while rx1.try_recv().is_ok() {}

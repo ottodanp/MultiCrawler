@@ -44,7 +44,8 @@ Re-exported from the crate root:
   `matches(MatchQuery)`, `files(Option<&str>)`, `logs(cursor, limit)`.
 - `RunReader::open(run_dir)`: read-only access without a supervisor. Exposes
   `snapshot`, `config`, `subdomains`, `links`, `matches`, `files`, `logs`.
-  Never writes or migrates.
+  Never writes run data or runs migrations; opening SQLite read-only in WAL
+  mode may still transiently create `-wal`/`-shm` sidecar files.
 - `RequestGate` / `RequestPermit`: app-wide adjustable concurrency gate shared
   across runs. `new(limit)`, `set_limit(limit)`, `acquire()`. Lowering affects
   new acquisitions as permits release; raising wakes waiters immediately.
@@ -56,7 +57,10 @@ Re-exported from the crate root:
   RunFinished, VerificationRequired, VerificationResolved}` with strictly
   increasing per-run `seq` assigned by the crawler, including after
   resume/recovery. Progress/data hints are coalesced at most about four times
-  per second; lifecycle/finish/verification events use bounded reliable sends.
+  per second. All event sends are bounded best-effort; lifecycle/finish/
+  verification events use a bounded wait then fallback send, and every event
+  is persisted in `run_events` so subscribers can reconstruct state through
+  store/queries when a channel is saturated or an event is dropped.
 - DTOs: `RunSnapshot`, `RunProgress`, `PendingVerification`,
   `SubdomainList`/`SubdomainRecord`, `LinkQuery`/`LinkPage`/`LinkRow`,
   `ExclusionReason`, `LinkClassification`, `LinkKind`,
@@ -194,11 +198,12 @@ Internal tables and notable columns (schema v6):
   redacted at append and event boundaries: known values replace globally,
   short values are scrubbed only inside cookie/header/secret contexts, and
   `Cookie:`/`Set-Cookie:`/`Authorization:` lines are redacted by marker.
-- Browser profiles live outside run directories at the client-supplied
-  `%LOCALAPPDATA%\MultiCrawler\browser-profiles\<site-key>` path where
-  `<site-key>` is lowercase hex SHA-256 of the normalized registrable domain
-  (or exact start host for IP/localhost starts). One browser process per
-  profile is enforced by an in-process actor plus OS advisory file lock.
+- Browser profiles live outside run directories at the crawler-derived path
+  `%LOCALAPPDATA%\MultiCrawler\browser-profiles\<site-key>` (tests may override
+  the root through a hidden hook), where `<site-key>` is lowercase hex SHA-256
+  of the normalized registrable domain (or exact start host for IP/localhost
+  starts). One browser process per profile is enforced by an in-process actor
+  plus OS advisory file lock.
   `prepare_profile_preferences` disables password storage and autofill before
   launch while preserving unrelated settings. The gateway never invokes CDP
   `clear_cookies`/cookie-clearing calls. Cookies are exported through CDP
