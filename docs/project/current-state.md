@@ -2,6 +2,7 @@
 
 **Last updated:** 2026-12-17 (after Go 5-hour usage limit stopped all active subagents)
 **Purpose:** the always-current handoff snapshot for a new orchestrator. Verify live repo/worktree state before acting; update this file after every agent return/failure/review/fix/merge/gate/build.
+**Fresh manager:** start with [handover-for-new-manager.md](handover-for-new-manager.md) — the copy/paste brief with the complete recovery queue and working rules.
 
 ## Right Now — No Active Subagents
 
@@ -15,8 +16,15 @@ All three running OpenCode Go subagents hit the provider's **5-hour usage limit 
 
 1. **Crawler worktree (`...\mc-worktrees\crawler`, branch `crawler`, last commit `825f53b`/merge `2934205`, unpushed/uncommitted Stage 2):**
    - `git status` shows extensive uncommitted work: modified `Cargo.toml/Cargo.lock`, `src/api.rs`, `http.rs`, `lib.rs`, `outputs/{manifest,mod}.rs`, `run.rs`, `store/{mod,queries,schema}.rs`, `url_scope.rs`, fixture/stage1 tests; untracked `src/extract/`, `src/frontier.rs`, `src/robots.rs`, `tests/{robots,stage2_exclusion,stage2_links_exclusion,url_scope}.rs`.
-   - This likely contains most/all of U4–U6 plus Stage 0–1 review fixes, but it is **unverified/uncommitted and was interrupted mid-work**. Do not reset, delete, or trust it. Inspect the diff, compile, run fmt/clippy/tests, finish/repair missing pieces, confirm review-fix items, commit on `crawler`, then review and merge.
-   - Review-fix asks sent to that agent: `CrawlHandle::wait` lost completion, retry parking/`next_attempt_at`, lease-fenced attempts/links, multi-hop redirect source/canonicalization, first non-empty anchor merge, delay/include-exclude enforcement, terminal-before-export consistency. Verify which landed.
+   - **Verified during recovery scan:** in the crawler worktree, `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test` all currently pass (79 tests: 5+7+13+9+17+8+5+8+7; includes new robots/url_scope/stage2 links/exclusion suites). Dependencies added: `robotxt =0.7.0` (chosen after evaluation; texting_robots failed percent normalization) and `scraper =0.29.0`. Stage 2 includes extract/frontier/robots modules, per-origin pacer/filters, subdomain stats/exclusion, cancel, link/CSV queries, and link inserts are already inside the lease-fenced `commit_page_result` transaction.
+   - **Still missing from the Stage 0–1 review-fix list (confirmed by inspection; uncommitted/unfinished):**
+     - `CrawlHandle::wait` race remains: `run.rs` still calls `let _ = completion_tx.send(Some(result));` (~line 288) and drops receiver; use `send_replace`/retained receiver + regression test where run completes before `wait()`.
+     - `record_attempt` remains unfenced (`queries.rs` ~872 and run helper ~1444 update URL/attempts without lease/state check); add lease fencing and handle stale returns without further mutation.
+     - Retry still sleeps in `process_claim` (run.rs ~1100 via `wait_duration`); proper parking back to `queued` with `next_attempt_at`/persisted retry state is not implemented. Defer to Stage 4/U11 if a safe redesign would risk Stage 2; record explicitly.
+     - External redirect `LinkRow` still uses `claim.canonical_url`/`claim.host` (~run.rs 918) instead of current hop `current_url`/`current_host`; fix + multi-hop test.
+     - `insert_link_row_count` still uses `ON CONFLICT DO NOTHING` (~queries.rs 940); change to preserve first non-empty anchor when first is empty + test.
+     - Delay/include/exclude enforcement and robots/Stage 2 queries/cancel are present; verify via tests. Terminal-before-export consistency remains as tracked risk (U11).
+   - Do not reset, delete, or assume the work is done. Finish the above, run full checks, commit on `crawler`, independent-review the diff, merge, then update docs.
 2. **Frontend hotfix agent (worktree `...\mc-worktrees\frontend`, branch `frontend`):** stopped before committing; worktree is clean at `db7c5bc` (docs only) / latest frontend code `74b0cb1` already merged. **None of the requested Stage 0–1 fixes landed:** C1 bootstrap missing commands, numeric `contract_version`, pre-snapshot event race, resubscribe await/error visibility, >500 log older-page loss, MockApi scope enum/run-dir suffix, plain-string errors. These remain open and must be re-delegated (prefer free/cheap model) or fixed directly.
 3. **Senior cross-branch reviewer (`gemini-4-argon#high`):** terminated by Go usage limit before producing a final report; cost `$2.2389`. Partial findings extracted and persisted in [reviews/2026-12-17-senior-review-partial.md](reviews/2026-12-17-senior-review-partial.md) — **do not rerun this expensive agent**. Its leads need cheap verification/tests.
 4. **Client:** worktree `...\mc-worktrees\client` clean at Stage 1 `f8edd82`; Stage 2 (U4) never started (blocked on crawler Stage 2 APIs).

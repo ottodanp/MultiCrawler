@@ -23,7 +23,7 @@
 | Frontend tests | `npm.cmd --prefix frontend run test` | Passed on `main`: 13 files, 82 tests | Orchestrator on `main` |
 | Frontend static build | `npm.cmd --prefix frontend run build` | Passed (Next 16.5.2 Turbopack) | Orchestrator on `main` |
 | Export scan | `npm.cmd --prefix frontend run check:export` | Passed: 4 HTML, 4 CSS, 19 JS; 84 local asset refs; no remote refs | Orchestrator on `main` |
-| Crawler Stage 2 checks | fmt / clippy / test | Pending agent submission | — |
+| Crawler Stage 2 recovery inspection | fmt / clippy / test in `...\mc-worktrees\crawler\crawler` while uncommitted | Passed on 2026-12-17: fmt/clippy clean; 79 tests (5+7+13+9+17+8+5+8+7), 0 failed. Still uncommitted/needs missing review fixes before merge. | Orchestrator recovery scan |
 | Client Stage 2 checks | fmt / clippy / test | Not started | — |
 | Tauri build + Stage 2 smoke | debug build + live UI/client flow | Pending client Stage 2 | — |
 
