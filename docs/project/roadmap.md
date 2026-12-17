@@ -42,7 +42,7 @@ This is the persistent source of truth for project status, active work, blockers
 ## Active Work
 
 **Stage 4 implementation in progress (3 agents in parallel, one writer per branch):**
-- crawler U10 returned at `88a00e7` (session bridge/challenge/browser-only/schema v5, 194 passed + 3 ignored real-browser passed); independent review running; U11 next.
+- crawler U10 returned at `88a00e7` (session bridge/challenge/browser-only/schema v5, 194 passed + 3 ignored real-browser passed); independent review found 1 HIGH (close-failure desync), 5 MEDIUM (retry-exhaustion stuck awaiting, untagged commands/hangs, global harvested-name suppression, browser-only false challenge blocks, missing cross-process profile lock), 5 LOW; fix agent running; U11 next.
 - client: U6 batch/gate/pause-resume/cancel/reconciliation/shutdown/history/DPAPI + tests (running).
 - frontend U7 returned at `eacb260` (21 files/183 tests); independent review found 1 HIGH (list_runs refresh merge ordering/resurrection), 3 MEDIUM (refresh state repair, waiting/outcome race, stale failed banner), 2 LOW; fix agent running, U8 next.
 
